@@ -4,6 +4,12 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.11 — 2026-11-26
+
+### New stuff
+
+- `!status` and `!status admin` stay "All systems operational" when Palworld is just offline/idle. The Palworld offline indicator uses a neutral white dot instead of red.
+
 ## v2.8.10 — 2026-11-26
 
 ### New stuff

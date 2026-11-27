@@ -459,8 +459,6 @@ class General(Cog):
             return True
         if lavalink["enabled"] and lavalink["wavelink"] != "connected":
             return True
-        if pal["loaded"] and not pal["online"]:
-            return True
         return False
 
     def _public_image_line(self, image: dict) -> str:
@@ -489,7 +487,7 @@ class General(Cog):
         if not pal["loaded"]:
             return "⚪ **Palworld** — Not loaded"
         if not pal["online"]:
-            return "🔴 **Palworld** — Offline"
+            return "⚪ **Palworld** — Offline"
         return f"🟢 **Palworld** — Online · {pal['players']} players"
 
     def _admin_queue(self, image: dict) -> str:
@@ -562,7 +560,7 @@ class General(Cog):
         if pal["online"]:
             state = f"{self._status_dot('healthy')} **Online** ({pal['players']} players)"
         else:
-            state = f"{self._status_dot('down')} **Offline** ({pal['players']} players)"
+            state = f"{self._status_dot('disabled')} **Offline** ({pal['players']} players)"
         return f"Palworld: {state}  •  {tail}"
 
     async def build_public_status_embed(self) -> discord.Embed:

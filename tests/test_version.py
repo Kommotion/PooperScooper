@@ -1,4 +1,4 @@
-"""Version is 2.8.10 and stays in one place."""
+"""Version is 2.8.11 and stays in one place."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION_ATTR = "cogs.utils.constants.VERSION"
 
 
-def test_version_constant_is_2_8_10():
-    assert constants.VERSION == "2.8.10"
+def test_version_constant_is_2_8_11():
+    assert constants.VERSION == "2.8.11"
     assert constants.__version__ == constants.VERSION
 
 
@@ -308,3 +308,88 @@ def test_status_admin_requires_admin_check_and_shows_diagnostics():
     assert healthy_embed.footer.text == f"PooperScooper v{VERSION} • Admin Diagnostics"
     assert healthy_embed.footer.text.endswith("Admin Diagnostics")
     assert healthy_embed.colour == __import__("discord").Colour.from_rgb(88, 101, 242)
+
+
+def test_status_unhealthy_treats_offline_palworld_as_healthy():
+    from cogs.general import General
+
+    cog = General(_status_bot(None))
+    healthy_image = {"loaded": True, "running": True}
+    offline_pal = {"loaded": True, "online": False, "players": 0}
+    online_pal = {"loaded": True, "online": True, "players": 2}
+
+    assert cog._status_unhealthy(
+        healthy_image,
+        {"enabled": False, "online": False, "wavelink": "disabled"},
+        offline_pal,
+    ) is False
+    assert cog._status_unhealthy(
+        healthy_image,
+        {"enabled": True, "online": True, "wavelink": "connected"},
+        offline_pal,
+    ) is False
+    assert cog._status_unhealthy(
+        {"loaded": True, "running": False},
+        {"enabled": False, "online": False, "wavelink": "disabled"},
+        online_pal,
+    ) is True
+    assert cog._status_unhealthy(
+        healthy_image,
+        {"enabled": True, "online": False, "wavelink": "disconnected"},
+        online_pal,
+    ) is True
+    assert cog._status_unhealthy(
+        healthy_image,
+        {"enabled": True, "online": True, "wavelink": "disconnected"},
+        online_pal,
+    ) is True
+
+
+def test_palworld_status_lines_use_neutral_dot_when_offline():
+    from cogs.general import General
+
+    cog = General(_status_bot(None))
+    offline_pal = {"loaded": True, "online": False, "players": 0}
+    online_pal = {"loaded": True, "online": True, "players": 3}
+
+    assert cog._public_pal_line(offline_pal) == "⚪ **Palworld** — Offline"
+    assert cog._public_pal_line(online_pal) == "🟢 **Palworld** — Online · 3 players"
+
+    admin_offline = cog._admin_pal_value(offline_pal, {"loaded": True})
+    assert "⚪ **Offline** (0 players)" in admin_offline
+    assert "🔴" not in admin_offline
+
+
+def test_build_public_status_embed_operational_when_palworld_offline():
+    import asyncio
+    from unittest.mock import AsyncMock, patch
+
+    import discord
+
+    from cogs.general import General
+
+    cog = General(_status_bot(None))
+    with (
+        patch.object(
+            cog,
+            "_image_facts",
+            AsyncMock(return_value={"loaded": True, "running": True, "queue_depth": 0, "queue_max": 4}),
+        ),
+        patch.object(
+            cog,
+            "_lavalink_facts",
+            return_value={"enabled": True, "online": True, "wavelink": "connected"},
+        ),
+        patch.object(
+            cog,
+            "_palworld_facts",
+            AsyncMock(return_value={"loaded": True, "online": False, "players": 0}),
+        ),
+    ):
+        embed = asyncio.run(cog.build_public_status_embed())
+
+    assert embed.description is not None
+    assert embed.description.startswith("🟢 **All systems operational**")
+    assert embed.colour == discord.Colour.from_rgb(46, 204, 113)
+    services = embed.fields[1].value
+    assert "⚪ **Palworld** — Offline" in services
