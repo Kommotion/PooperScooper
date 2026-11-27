@@ -4,6 +4,20 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.9 — 2026-11-26
+
+### New stuff
+
+- Black Friday turkey hunt is a 50-drop stampede: randomized times, all inside 5:00 AM–10:00 PM PT, 15 minutes to grab one, and a guaranteed Golden on the last slot.
+- Black Friday odds are their own table: Regular 50%, Plump 22%, Doorbuster 15%, Golden 13%. Every other day keeps Regular 75% / Plump 20% / Golden 5%.
+- New mid-tier turkey: Doorbuster (🏷️, 60 points). The Monday winner wrap-up counts them when any were caught.
+- `splice_day_schedule` can replace one day's pending slots without touching the rest of the hunt book.
+
+### Background
+
+- Rarity is rolled with `items_for_day` at post time, so tonight's remaining Thanksgiving drops stay on the original three-tier table. The live Nov 27 schedule is spliced at deploy; other days, scores, and catches are left alone.
+
+
 ## v2.8.8 — 2026-11-26
 
 ### New stuff

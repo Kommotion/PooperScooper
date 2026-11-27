@@ -147,15 +147,15 @@ The public slash command is `/turkeys`, registered for Menaces to Sobriety and t
 | `late_start` / `late_end` | string | Every regular day gets a drop in this range. Defaults: `20:00` and `22:00`. |
 | `sunday_last_drop` | string | Last drop on the finale date (the local date of `drops_end`, Sunday 2026-11-29). Default: `21:30`. Sunday 2026-11-22 is a regular day and may drop through `22:00`. |
 | `recap_time` | string | Local `HH:MM` daily recap, including the finale Sunday. Default: `22:30`. |
-| `min_gap_minutes` / `max_gap_minutes` | int | Inclusive gap between drops on the same day. Defaults: `20` and `180`. |
+| `min_gap_minutes` / `max_gap_minutes` | int | Inclusive gap between drops on the same day. Defaults: `20` and `180`. Black Friday uses its own 8-minute minimum and does not follow `min_gap_minutes`. |
 | `cluster_gap_minutes` | int | A cluster is a gap at or under this many minutes. Every day has at least one. Default: `30`. |
 | `lifetime_minutes` | int | How long a turkey stays up. Default: `45`. |
 | `thanksgiving_lifetime_minutes` | int | Lifetime on `thanksgiving_date`. Default: `30`. |
-| `regular_low` / `regular_high` / `regular_weights` | int / int / number[] | Count range and bias for days that are not Thanksgiving and not the finale. Defaults: `6`, `10`, `[1, 2, 4, 6, 5]`. |
+| `regular_low` / `regular_high` / `regular_weights` | int / int / number[] | Count range and bias for days that are not Thanksgiving, not Black Friday (2026-11-27, exactly 50 turkeys, 15-minute lifetime), and not the finale. Defaults: `6`, `10`, `[1, 2, 4, 6, 5]`. |
 | `thanksgiving_date` | string | `YYYY-MM-DD`. Default: `2026-11-26`. |
 | `thanksgiving_low` / `thanksgiving_high` / `thanksgiving_weights` | int / int / number[] | Defaults: `18`, `22`, `[1, 2, 5, 2, 1]`. |
 | `finale_low` / `finale_high` / `finale_weights` | int / int / number[] | The `drops_end` date. Defaults: `8`, `10`, `[2, 5, 3]`. |
-| `target_total` | int | The planner nudges the biased draw onto this total when it sits inside the raw low/high bound. Default: `100`. The raw bound for these ranges is 74–112. |
+| `target_total` | int | The planner nudges the biased draw onto this total when it sits inside the raw low/high bound. Default: `140`. The raw bound for these ranges is 118–152. Black Friday is a fixed 50 and is not nudged. |
 | `regular_weight` / `plump_weight` / `golden_weight` | float | Appearance odds, `0`–`1`. Defaults: `0.75`, `0.20`, `0.05`. |
 | `regular_points` / `plump_points` / `golden_points` | int | Defaults: `10`, `30`, `100`. |
 | `grease_chance` | float | Slip chance on Regular turkeys only. Default: `0.1`. |

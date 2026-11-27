@@ -82,7 +82,7 @@
     "finale_low": 8,
     "finale_high": 10,
     "finale_weights": [2, 5, 3],
-    "target_total": 100,
+    "target_total": 140,
     "regular_points": 10,
     "plump_points": 30,
     "golden_points": 100,

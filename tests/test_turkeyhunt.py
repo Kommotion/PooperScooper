@@ -13,13 +13,14 @@ import sys
 import threading
 import time
 from dataclasses import replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
 
 import discord
+import pytest
 from discord.ext import commands
 from discord.ext.commands.view import StringView
 
@@ -35,6 +36,7 @@ from cogs.hunt import load_theme
 from cogs.hunt.book import DeleteRef, HuntBook, closed_shell_keeps_winner
 from cogs.hunt.copy import (
     catch_dm,
+    catch_public,
     drop_text,
     is_deletable_hunt_message,
     kickoff_text,
@@ -54,7 +56,7 @@ from cogs.hunt.ctl import (
 from cogs.hunt.engine import HuntEngine
 from cogs.hunt.halloween import HalloweenTheme
 from cogs.hunt.rolls import choose_item, slipped
-from cogs.hunt.schedule import build_schedule, draw_counts, raw_bounds
+from cogs.hunt.schedule import build_schedule, draw_counts, raw_bounds, splice_day_schedule
 from cogs.hunt.thanksgiving import (
     DOCUMENTED_RAW_TOTAL_BOUND,
     DOCUMENTED_TARGET_TOTAL,
@@ -440,59 +442,85 @@ def test_halloween_theme_does_not_run_the_live_engine(tmp_path):
 def test_schedule_hits_ranges_windows_gaps_and_clusters():
     settings = TurkeySettings()
     plans = settings.day_plans()
-    assert raw_bounds(plans) == DOCUMENTED_RAW_TOTAL_BOUND == (74, 112)
-    assert settings.target_total == DOCUMENTED_TARGET_TOTAL == 100
+    assert raw_bounds(plans) == DOCUMENTED_RAW_TOTAL_BOUND == (118, 152)
+    assert settings.target_total == DOCUMENTED_TARGET_TOTAL == 140
+    assert settings.min_gap == timedelta(minutes=20)
     by_day = {plan.day.isoformat(): plan for plan in plans}
     assert by_day["2026-11-22"].window_end.hour == 22
     assert by_day["2026-11-29"].window_end.hour == 21
     assert by_day["2026-11-29"].window_end.minute == 30
     assert by_day["2026-11-26"].lifetime == timedelta(minutes=30)
     assert by_day["2026-11-22"].lifetime == timedelta(minutes=45)
+    assert (by_day["2026-11-27"].low, by_day["2026-11-27"].high) == (50, 50)
+    assert by_day["2026-11-27"].lifetime == timedelta(minutes=15)
+    assert by_day["2026-11-27"].min_gap == timedelta(minutes=8)
+    assert by_day["2026-11-27"].guarantee_key == "golden"
+    assert by_day["2026-11-27"].window_end.hour == 22
+    assert by_day["2026-11-27"].window_end.minute == 0
+    assert by_day["2026-11-27"].late_end.hour == 21
+    assert by_day["2026-11-27"].late_end.minute == 45
     nov22_after = False
     seen = []
     for seed in range(12):
-        slots = build_schedule(plans, random.Random(seed), zone=PT, target_total=100)
+        slots = build_schedule(plans, random.Random(seed), zone=PT, target_total=settings.target_total)
         seen.append(tuple(slot["at"] for slot in slots))
         grouped: dict[str, list[datetime]] = {}
         for slot in slots:
             grouped.setdefault(slot["day"], []).append(datetime.fromisoformat(slot["at"]))
-        assert sum(len(moments) for moments in grouped.values()) == 100
+        assert sum(len(moments) for moments in grouped.values()) == 140
+        assert len(grouped["2026-11-27"]) == 50
         for plan in plans:
-            moments = sorted(grouped[plan.day.isoformat()])
+            day_key = plan.day.isoformat()
+            moments = sorted(grouped[day_key])
             assert plan.low <= len(moments) <= plan.high
             gaps = _gaps(moments)
             assert gaps
-            assert min(gaps) >= 20
+            floor = 8 if day_key == "2026-11-27" else 20
+            assert min(gaps) >= floor
             assert max(gaps) <= 180
             assert any(gap <= 30 for gap in gaps)
             assert any(gap < 180 for gap in gaps)
             assert all((moments[index] - moments[index - 1]).total_seconds() % 60 == 0 for index in range(1, len(moments)))
             assert 5 * 60 <= _minutes(moments[0]) <= 8 * 60
-            late_end = 21 * 60 + 30 if plan.day.isoformat() == "2026-11-29" else 22 * 60
+            if day_key == "2026-11-29":
+                late_end = 21 * 60 + 30
+            elif day_key == "2026-11-27":
+                late_end = 21 * 60 + 45
+            else:
+                late_end = 22 * 60
             assert 20 * 60 <= _minutes(moments[-1]) <= late_end
             assert all(5 * 60 <= _minutes(moment) <= late_end for moment in moments)
-            life = 30 if plan.day.isoformat() == "2026-11-26" else 45
-            assert all(
-                slot["lifetime_seconds"] == life * 60
-                for slot in slots
-                if slot["day"] == plan.day.isoformat()
-            )
+            if day_key == "2026-11-26":
+                life = 30 * 60
+            elif day_key == "2026-11-27":
+                life = 15 * 60
+            else:
+                life = 45 * 60
+            assert all(slot["lifetime_seconds"] == life for slot in slots if slot["day"] == day_key)
         assert _minutes(grouped["2026-11-29"][-1]) <= 21 * 60 + 30
         if _minutes(grouped["2026-11-22"][-1]) > 21 * 60 + 30:
             nov22_after = True
-        last_thanks = [slot for slot in slots if slot["day"] == "2026-11-26"][-1]
-        assert last_thanks["guarantee_key"] == "golden"
-        assert all(slot["guarantee_key"] is None for slot in slots if slot["id"] != last_thanks["id"] or slot["day"] != "2026-11-26")
+        for day_key in ("2026-11-26", "2026-11-27"):
+            day_slots = [slot for slot in slots if slot["day"] == day_key]
+            assert day_slots[-1]["guarantee_key"] == "golden"
+            assert all(slot["guarantee_key"] is None for slot in day_slots[:-1])
+        assert all(slot["guarantee_key"] is None for slot in slots if slot["day"] not in {"2026-11-26", "2026-11-27"})
     assert nov22_after
     assert len(set(seen)) == len(seen)
 
 
-def test_unadjusted_draw_lands_near_one_hundred():
+def test_unadjusted_draw_lands_inside_the_raw_bound():
     plans = TurkeySettings().day_plans()
-    totals = [sum(draw_counts(plans, random.Random(seed))) for seed in range(200)]
-    assert min(totals) >= 74
-    assert max(totals) <= 112
-    assert 95 <= (sum(totals) / len(totals)) <= 102
+    assert raw_bounds(plans) == DOCUMENTED_RAW_TOTAL_BOUND == (118, 152)
+    bf_index = next(index for index, plan in enumerate(plans) if plan.day.isoformat() == "2026-11-27")
+    totals = []
+    for seed in range(200):
+        drawn = draw_counts(plans, random.Random(seed))
+        assert drawn[bf_index] == 50
+        totals.append(sum(drawn))
+    assert min(totals) >= 118
+    assert max(totals) <= 152
+    assert 136 <= (sum(totals) / len(totals)) <= 144
 
 
 def test_kickoff_lists_odds_lifetime_grease_and_the_clocks():
@@ -1915,3 +1943,293 @@ def test_ctl_session_status_schedule_and_bad_files_do_not_crash_or_save(tmp_path
         assert list((cog.ctl_root / "inbox").glob("*.json")) == []
 
     asyncio.run(run())
+
+
+def _assert_black_friday_slots(slots: list[dict]) -> None:
+    assert len(slots) == 50
+    moments = [datetime.fromisoformat(slot["at"]) for slot in slots]
+    assert moments == sorted(moments)
+    start = datetime(2026, 11, 27, 5, 0, tzinfo=PT)
+    end = datetime(2026, 11, 27, 22, 0, tzinfo=PT)
+    late = datetime(2026, 11, 27, 21, 45, tzinfo=PT)
+    for slot, moment in zip(slots, moments):
+        assert moment.tzinfo is not None
+        assert moment.utcoffset() == timedelta(hours=-8)
+        assert start <= moment <= end
+        assert moment <= late
+        assert slot["day"] == "2026-11-27"
+        assert slot["lifetime_seconds"] == 900
+        assert slot["status"] == "pending"
+    assert 5 * 60 <= _minutes(moments[0]) <= 8 * 60
+    assert 20 * 60 <= _minutes(moments[-1]) <= 21 * 60 + 45
+    assert slots[-1]["guarantee_key"] == "golden"
+    assert all(slot["guarantee_key"] is None for slot in slots[:-1])
+    gaps = _gaps(moments)
+    assert min(gaps) >= 8
+    assert max(gaps) <= 180
+    assert any(gap <= 30 for gap in gaps)
+    assert len(set(gaps)) > 1
+
+
+def test_items_for_day_adds_doorbuster_only_on_black_friday():
+    settings = TurkeySettings()
+    assert settings.validate() is True
+    black_friday = settings.items_for_day("2026-11-27")
+    assert [item.key for item in black_friday] == ["regular", "plump", "doorbuster", "golden"]
+    assert [item.weight for item in black_friday] == [0.50, 0.22, 0.15, 0.13]
+    assert sum(item.weight for item in black_friday) == 1.0
+    doorbuster = black_friday[2]
+    assert (doorbuster.name, doorbuster.points, doorbuster.grease_chance, doorbuster.emoji) == (
+        "Doorbuster",
+        60,
+        0.0,
+        "🏷️",
+    )
+    assert black_friday[0].points == 10 and black_friday[0].grease_chance == 0.10
+    assert black_friday[1].points == 30 and black_friday[1].grease_chance == 0.0
+    assert black_friday[3].points == 100 and black_friday[3].grease_chance == 0.0
+    for day in ("2026-11-26", "2026-11-28", date(2026, 11, 29)):
+        normal = settings.items_for_day(day)
+        assert [item.key for item in normal] == ["regular", "plump", "golden"]
+        assert [item.weight for item in normal] == [0.75, 0.20, 0.05]
+        assert sum(item.weight for item in normal) == 1.0
+        assert all(item.key != "doorbuster" for item in normal)
+    assert [item.key for item in settings.items()] == ["regular", "plump", "golden"]
+    assert settings.item_by_key("doorbuster") == doorbuster
+    assert settings.item_by_key("regular").weight == 0.75
+    assert settings.item_by_key("plump").weight == 0.20
+    assert settings.item_by_key("golden").weight == 0.05
+    assert "Doorbuster" not in kickoff_text(settings)
+    assert "🏷️" not in kickoff_text(settings)
+
+
+def test_black_friday_schedule_is_fifty_randomized_drops():
+    settings = TurkeySettings()
+    plan = next(item for item in settings.day_plans() if item.day.isoformat() == "2026-11-27")
+    assert plan.min_gap == timedelta(minutes=8)
+    assert settings.min_gap == timedelta(minutes=20)
+    first = build_schedule([plan], random.Random(1), zone=PT, target_total=50)
+    second = build_schedule([plan], random.Random(99), zone=PT, target_total=50)
+    _assert_black_friday_slots(first)
+    _assert_black_friday_slots(second)
+    assert [slot["at"] for slot in first] != [slot["at"] for slot in second]
+    assert len({slot["id"] for slot in first}) == 50
+
+
+def test_black_friday_post_rolls_doorbuster_and_other_days_do_not(tmp_path):
+    when = datetime(2026, 11, 27, 12, 0, tzinfo=PT)
+    book = _book(tmp_path, rng=ScriptedRng([0.80]))
+    book.state["schedule_built"] = True
+    book.state["kickoff_done"] = True
+    book.state["avatar_apply_attempted"] = True
+    book.state["schedule"] = [_slot(when, "bf000001", lifetime_min=15)]
+
+    async def post_friday():
+        plan = await book.prepare_live(when + timedelta(minutes=1), avatar_exists=False)
+        return plan
+
+    plan = asyncio.run(post_friday())
+    assert [post.item_key for post in plan.posts] == ["doorbuster"]
+    drop = book.state["drops"]["bf000001"]
+    assert (drop["name"], drop["emoji"], drop["points"]) == ("Doorbuster", "🏷️", 60)
+    assert drop["expires_at"].startswith("2026-11-27T12:15")
+
+    thanks = _book(tmp_path / "thanks", rng=ScriptedRng([0.80]))
+    thanks_at = datetime(2026, 11, 26, 12, 0, tzinfo=PT)
+    thanks.state["schedule_built"] = True
+    thanks.state["kickoff_done"] = True
+    thanks.state["avatar_apply_attempted"] = True
+    thanks.state["schedule"] = [_slot(thanks_at, "tg000001", lifetime_min=30)]
+
+    async def post_thanks():
+        posted = await thanks.prepare_live(thanks_at + timedelta(minutes=1), avatar_exists=False)
+        return posted
+
+    posted = asyncio.run(post_thanks())
+    assert [post.item_key for post in posted.posts] == ["plump"]
+
+    guaranteed = _book(tmp_path / "gold", rng=ScriptedRng([0.0]))
+    last = datetime(2026, 11, 27, 21, 30, tzinfo=PT)
+    guaranteed.state["schedule_built"] = True
+    guaranteed.state["kickoff_done"] = True
+    guaranteed.state["avatar_apply_attempted"] = True
+    guaranteed.state["schedule"] = [_slot(last, "bfgold01", lifetime_min=15, guarantee="golden")]
+
+    async def post_gold():
+        posted = await guaranteed.prepare_live(last + timedelta(minutes=1), avatar_exists=False)
+        return posted
+
+    gold = asyncio.run(post_gold())
+    assert [post.item_key for post in gold.posts] == ["golden"]
+
+
+def test_doorbuster_copy_renders_from_the_item():
+    settings = TurkeySettings()
+    item = settings.item_by_key("doorbuster")
+    assert item is not None
+    when = datetime(2026, 11, 27, 12, tzinfo=PT)
+    posted = drop_text(item, when + timedelta(minutes=15), test=False, drops_end=settings.drops_end)
+    public = catch_public("Ada", item, 60, test=False)
+    note = catch_dm("Ada", item, 60, 1, test=False)
+    slip = slip_text(item)
+    for text in (posted, public, note, slip):
+        assert "Doorbuster" in text
+        assert "🏷️" in text
+        assert not contains_role_ping(text)
+    assert "🏷️ Doorbuster" in posted
+    assert "60 points" in posted
+    assert "🏷️ Doorbuster" in public
+    assert "60 points" in public
+    assert "60 points" in note
+    catches = [
+        {"user_id": "5", "type_key": "doorbuster", "name": "Doorbuster", "points": 60, "day": "2026-11-27"}
+    ]
+    recap = recap_text(settings, when.date(), {"5": 60}, {"5": "Ada"}, catches)
+    assert "Ada — Doorbuster — 60" in recap
+
+
+def test_winner_text_counts_doorbusters_only_when_any_were_caught():
+    settings = TurkeySettings()
+    catches = [
+        {"user_id": "5", "type_key": "doorbuster", "name": "Doorbuster", "points": 60},
+        {"user_id": "6", "type_key": "doorbuster", "name": "Doorbuster", "points": 60},
+        {"user_id": "5", "type_key": "plump", "name": "Plump", "points": 30},
+        {"user_id": "5", "type_key": "golden", "name": "Golden", "points": 100},
+    ]
+    text = winner_text(settings, {"5": 190, "6": 60}, {"5": "Ada", "6": "Bea"}, catches, 1)
+    assert "Doorbuster turkeys caught: 2" in text
+    assert "Plump turkeys caught: 1" in text
+    assert "Golden turkeys caught: 1" in text
+    assert "Greased getaways: 1" in text
+    quiet = winner_text(settings, {"5": 9, "6": 4}, {"5": "Ada", "6": "Bea"}, [], 0)
+    assert "Doorbuster" not in quiet
+    assert "Ada wins the turkey hunt" in quiet
+    assert "Plump turkeys caught: 0" in quiet
+    assert "Golden turkeys caught: 0" in quiet
+
+
+def _live_shaped_state() -> dict:
+    schedule = [
+        _slot(datetime(2026, 11, 26, 6, 0, tzinfo=PT), "tgposted", lifetime_min=30),
+        _slot(datetime(2026, 11, 26, 18, 0, tzinfo=PT), "tgpend", lifetime_min=30),
+    ]
+    schedule[0]["status"] = "posted"
+    for hour, drop_id in (
+        (6, "bfpend01"),
+        (8, "bfpend02"),
+        (10, "bfpend03"),
+        (12, "bfpend04"),
+        (14, "bfpend05"),
+        (16, "bfpend06"),
+        (18, "bfpend07"),
+        (20, "bfpend08"),
+        (21, "bfpend09"),
+    ):
+        schedule.append(_slot(datetime(2026, 11, 27, hour, 0, tzinfo=PT), drop_id, lifetime_min=45))
+    schedule.append(_slot(datetime(2026, 11, 28, 12, 0, tzinfo=PT), "satpend1"))
+    schedule.append(_slot(datetime(2026, 11, 29, 12, 0, tzinfo=PT), "sunpend1", lifetime_min=45))
+    return {
+        "version": 1,
+        "schedule_built": True,
+        "schedule": schedule,
+        "drops": {
+            "tgposted": {
+                "id": "tgposted",
+                "type_key": "regular",
+                "name": "Regular",
+                "points": 10,
+                "day": "2026-11-26",
+                "status": "caught",
+            }
+        },
+        "scores": {"5": 40},
+        "names": {"5": "Ada"},
+        "catches": [
+            {"user_id": "5", "type_key": "regular", "name": "Regular", "points": 10, "day": "2026-11-26"}
+        ],
+        "slips": 2,
+        "test_scores": {"9": 1},
+        "test_names": {"9": "Cam"},
+        "test_catches": [{"user_id": "9", "type_key": "plump", "name": "Plump", "points": 30}],
+        "test_slips": 0,
+        "test_drops": {"testdrop": {"id": "testdrop", "type_key": "regular", "status": "open"}},
+        "recaps": {"2026-11-26": {"channel_id": 1, "message_id": 9}},
+        "recap_done": {"2026-11-26": True, "2026-11-27": False},
+        "kickoff_done": True,
+        "kickoff_message": {"channel_id": GENERAL_ID, "message_id": 3},
+        "avatar_applied": True,
+        "avatar_backup": "leave-this-alone",
+    }
+
+
+def test_splice_day_schedule_replaces_only_pending_black_friday_slots():
+    settings = TurkeySettings()
+    state = _live_shaped_state()
+    before = json.loads(json.dumps(state))
+    result = splice_day_schedule(state, "2026-11-27", settings, rng=random.Random(1))
+    again = splice_day_schedule(state, date(2026, 11, 27), settings, rng=random.Random(2))
+    assert state == before
+
+    def others(slots: list[dict]) -> list[dict]:
+        return [slot for slot in slots if slot.get("day") != "2026-11-27"]
+
+    assert others(result["schedule"]) == others(before["schedule"])
+    assert [slot["at"] for slot in result["schedule"]] == sorted(slot["at"] for slot in result["schedule"])
+    fresh = [slot for slot in result["schedule"] if slot["day"] == "2026-11-27"]
+    _assert_black_friday_slots(fresh)
+    old_ids = {slot["id"] for slot in before["schedule"]}
+    old_ids.update(before["drops"])
+    old_ids.update(before["test_drops"])
+    assert {slot["id"] for slot in fresh}.isdisjoint(old_ids)
+    for key in (
+        "drops",
+        "scores",
+        "names",
+        "catches",
+        "slips",
+        "test_scores",
+        "test_names",
+        "test_catches",
+        "test_slips",
+        "test_drops",
+        "recaps",
+        "recap_done",
+        "kickoff_done",
+        "kickoff_message",
+        "avatar_applied",
+        "avatar_backup",
+        "schedule_built",
+    ):
+        assert result[key] == before[key]
+    assert [slot["at"] for slot in fresh] != [
+        slot["at"] for slot in again["schedule"] if slot["day"] == "2026-11-27"
+    ]
+
+    kept = json.loads(json.dumps(before))
+    kept["schedule"][2]["status"] = "posted"
+    kept["schedule"][3]["status"] = "missed"
+    spliced = splice_day_schedule(kept, "2026-11-27", settings, rng=random.Random(3))
+    survivors = [
+        slot
+        for slot in spliced["schedule"]
+        if slot["day"] == "2026-11-27" and slot["status"] != "pending"
+    ]
+    assert survivors == [kept["schedule"][2], kept["schedule"][3]]
+    pending = [slot for slot in spliced["schedule"] if slot["day"] == "2026-11-27" and slot["status"] == "pending"]
+    _assert_black_friday_slots(pending)
+    assert others(spliced["schedule"]) == others(kept["schedule"])
+
+    posted_only = json.loads(json.dumps(before))
+    for slot in posted_only["schedule"]:
+        if slot["day"] == "2026-11-27":
+            slot["status"] = "posted"
+    with pytest.raises(ValueError, match="no pending slots"):
+        splice_day_schedule(posted_only, "2026-11-27", settings, rng=random.Random(4))
+    assert posted_only["schedule"] == [
+        slot if slot["day"] != "2026-11-27" else {**slot, "status": "posted"}
+        for slot in before["schedule"]
+    ]
+    with pytest.raises(ValueError, match="no day plan"):
+        splice_day_schedule(before, "2026-12-01", settings, rng=random.Random(0))
+    with pytest.raises(ValueError, match="unknown hunt day"):
+        splice_day_schedule(before, "not-a-day", settings, rng=random.Random(0))

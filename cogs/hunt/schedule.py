@@ -1,15 +1,16 @@
 """Day-by-day hunt schedule.
 
 Gaps are whole minutes. A cluster is a gap at or under the day's ``cluster_gap``
-(the Thanksgiving default is 30 minutes, next to the 20-minute minimum). Every
-day with two or more drops gets at least one cluster. The count draw is biased,
-then nudged until the total equals the target when that target sits inside the
-raw low/high bound.
+(the Thanksgiving default is 30 minutes, next to the 20-minute minimum). Each
+day plan carries its own ``min_gap``. Every day with two or more drops gets at
+least one cluster. The count draw is biased, then nudged until the total equals
+the target when that target sits inside the raw low/high bound.
 """
 
 from __future__ import annotations
 
 import random
+from copy import deepcopy
 from dataclasses import dataclass
 from datetime import date, datetime, time, timedelta
 from zoneinfo import ZoneInfo
@@ -184,6 +185,32 @@ def new_drop_id(rng: random.Random, existing: set[str]) -> str:
     raise RuntimeError("could not mint a hunt id")
 
 
+def _slots_for_day(
+    day: DayPlan,
+    count: int,
+    rng: random.Random,
+    zone: ZoneInfo,
+    existing: set[str],
+) -> list[dict]:
+    """Pending slots for one day. ``existing`` gains the new ids."""
+    minutes = place_minutes(day, count, rng)
+    last_index = len(minutes) - 1
+    slots: list[dict] = []
+    for index, minute in enumerate(minutes):
+        moment = at_minute(day.day, minute, zone)
+        slots.append(
+            {
+                "id": new_drop_id(rng, existing),
+                "at": moment.isoformat(),
+                "day": day.day.isoformat(),
+                "lifetime_seconds": int(day.lifetime.total_seconds()),
+                "status": "pending",
+                "guarantee_key": day.guarantee_key if index == last_index else None,
+            }
+        )
+    return slots
+
+
 def build_schedule(
     days: tuple[DayPlan, ...] | list[DayPlan],
     rng: random.Random,
@@ -196,19 +223,83 @@ def build_schedule(
     existing: set[str] = set()
     slots: list[dict] = []
     for day, count in zip(days, counts):
-        minutes = place_minutes(day, count, rng)
-        last_index = len(minutes) - 1
-        for index, minute in enumerate(minutes):
-            moment = at_minute(day.day, minute, zone)
-            slots.append(
-                {
-                    "id": new_drop_id(rng, existing),
-                    "at": moment.isoformat(),
-                    "day": day.day.isoformat(),
-                    "lifetime_seconds": int(day.lifetime.total_seconds()),
-                    "status": "pending",
-                    "guarantee_key": day.guarantee_key if index == last_index else None,
-                }
-            )
+        slots.extend(_slots_for_day(day, count, rng, zone, existing))
     slots.sort(key=lambda slot: slot["at"])
     return slots
+
+
+def _coerce_schedule_day(day: date | datetime | str) -> date:
+    if isinstance(day, datetime):
+        return day.date()
+    if isinstance(day, date):
+        return day
+    try:
+        return date.fromisoformat(str(day))
+    except ValueError as exc:
+        raise ValueError(f"unknown hunt day {day}") from exc
+
+
+def _plan_for_day(settings, day: date | str) -> DayPlan:
+    wanted = _coerce_schedule_day(day)
+    for plan in settings.day_plans():
+        if plan.day == wanted:
+            return plan
+    raise ValueError(f"no day plan for {wanted.isoformat()}")
+
+
+def _pending_on(slot: object, day_key: str) -> bool:
+    return (
+        isinstance(slot, dict)
+        and str(slot.get("day")) == day_key
+        and slot.get("status") == "pending"
+    )
+
+
+def _known_drop_ids(state: dict) -> set[str]:
+    found: set[str] = set()
+    for slot in state.get("schedule") or []:
+        if isinstance(slot, dict) and slot.get("id") not in (None, ""):
+            found.add(str(slot["id"]))
+    for bucket in ("drops", "test_drops"):
+        raw = state.get(bucket)
+        if not isinstance(raw, dict):
+            continue
+        for key, drop in raw.items():
+            found.add(str(key))
+            if isinstance(drop, dict) and drop.get("id") not in (None, ""):
+                found.add(str(drop["id"]))
+    return found
+
+
+def splice_day_schedule(
+    state: dict,
+    day: date | str,
+    settings,
+    rng: random.Random | None = None,
+) -> dict:
+    """Replace one day's pending slots with a fresh plan for that day only.
+
+    Returns a new state. Does not write a file. Posted, missed, and any other
+    non-pending slots on that day stay. Drops, scores, catches, and every
+    other field stay as they were. Raises when the day has no plan, or when
+    it has no pending slots to replace.
+    """
+    if not isinstance(state, dict):
+        raise ValueError("hunt state must be a dict")
+    plan = _plan_for_day(settings, day)
+    day_key = plan.day.isoformat()
+    schedule = state.get("schedule") or []
+    if not any(_pending_on(slot, day_key) for slot in schedule):
+        raise ValueError(f"no pending slots on {day_key}")
+    roller = rng if rng is not None else random.Random()
+    count = plan.low if plan.low == plan.high else draw_counts([plan], roller)[0]
+    new_state = deepcopy(state)
+    fresh = _slots_for_day(plan, count, roller, settings.zone, _known_drop_ids(new_state))
+    if len(fresh) != count:
+        raise RuntimeError(f"refusing to splice {day_key} with {len(fresh)} slots, wanted {count}")
+    kept = [slot for slot in (new_state.get("schedule") or []) if not _pending_on(slot, day_key)]
+    merged = list(kept)
+    merged.extend(fresh)
+    merged.sort(key=lambda slot: str(slot.get("at")) if isinstance(slot, dict) else "")
+    new_state["schedule"] = merged
+    return new_state

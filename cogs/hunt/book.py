@@ -404,7 +404,12 @@ class HuntBook:
             guarantee = slot.get("guarantee_key")
             if isinstance(guarantee, str) and guarantee not in appeared.get(day, set()):
                 force = guarantee
-            item = choose_item(self.settings.items(), self.rng, force_key=force)
+            items = (
+                self.settings.items_for_day(day)
+                if hasattr(self.settings, "items_for_day")
+                else self.settings.items()
+            )
+            item = choose_item(items, self.rng, force_key=force)
             expires = at + lifetime
             drop = self._new_drop(
                 slot_id=str(slot["id"]),

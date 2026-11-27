@@ -8,11 +8,17 @@ The drop channel default is MTS #general, the same id documented in
 ``cogs/candyhunt.py`` (``MAIN_DROP_CHANNEL_ID = 932057681307512924``).
 The live cog looks that channel up by id only.
 
-Raw daily ranges sum to 74–112. The planner nudges the biased draw onto
-``target_total`` (100) so a saved schedule lands on that total whenever it
-fits in the raw bound. A cluster is a gap at or under ``cluster_gap``
-(30 minutes). Sunday Nov 22 is a regular day. The finale Sunday, the local
-date of ``drops_end``, caps its last drop at ``sunday_last_drop`` (21:30).
+Raw daily ranges sum to 118–152. Black Friday 2026-11-27 is a fixed 50,
+so the planner cannot nudge it back to a regular 6–10 day. The planner
+nudges the biased draw onto ``target_total`` (140) so a saved schedule
+lands on that total whenever it fits in the raw bound. A cluster is a gap
+at or under ``cluster_gap`` (30 minutes). Sunday Nov 22 is a regular day.
+The finale Sunday, the local date of ``drops_end``, caps its last drop at
+``sunday_last_drop`` (21:30). Black Friday keeps the 05:00–22:00 window,
+uses an 8-minute minimum gap, and caps its last drop at 21:45 so a
+15-minute turkey is gone by 22:00. Other days keep Regular 75% / Plump 20%
+/ Golden 5%. Black Friday rolls Regular 50% / Plump 22% / Doorbuster 15%
+/ Golden 13%.
 """
 
 from __future__ import annotations
@@ -37,8 +43,8 @@ from cogs.utils.constants import DATA_DIR, PROJECT_ROOT
 log = logging.getLogger(__name__)
 
 # Documented for tests and operators. ``raw_bounds(day_plans())`` is the source of truth.
-DOCUMENTED_RAW_TOTAL_BOUND = (74, 112)
-DOCUMENTED_TARGET_TOTAL = 100
+DOCUMENTED_RAW_TOTAL_BOUND = (118, 152)
+DOCUMENTED_TARGET_TOTAL = 140
 
 
 def _pt() -> ZoneInfo:
@@ -76,24 +82,38 @@ class TurkeySettings:
     finale_low: int = 8
     finale_high: int = 10
     finale_weights: tuple[float, ...] = (2, 5, 3)
+    black_friday_date: date = date(2026, 11, 27)
+    black_friday_count: int = 50
+    black_friday_weights: tuple[float, ...] = (1.0,)
+    black_friday_lifetime: timedelta = timedelta(minutes=15)  # 900 seconds
+    black_friday_min_gap: timedelta = timedelta(minutes=8)
+    black_friday_late_end: time = time(21, 45)
+    black_friday_regular_weight: float = 0.50
+    black_friday_plump_weight: float = 0.22
+    black_friday_golden_weight: float = 0.13
     lifetime: timedelta = timedelta(minutes=45)
     thanksgiving_lifetime: timedelta = timedelta(minutes=30)
     target_total: int = DOCUMENTED_TARGET_TOTAL
     regular_key: str = "regular"
     plump_key: str = "plump"
+    doorbuster_key: str = "doorbuster"
     guarantee_key: str = "golden"
     regular_name: str = "Regular"
     plump_name: str = "Plump"
+    doorbuster_name: str = "Doorbuster"
     golden_name: str = "Golden"
     regular_points: int = 10
     plump_points: int = 30
+    doorbuster_points: int = 60
     golden_points: int = 100
     regular_weight: float = 0.75
     plump_weight: float = 0.20
+    doorbuster_weight: float = 0.15
     golden_weight: float = 0.05
     grease_chance: float = 0.10
     regular_emoji: str = "🦃"
     plump_emoji: str = "🍗"
+    doorbuster_emoji: str = "🏷️"
     golden_emoji: str = "✨"
     recap_time: time = time(22, 30)
     prize_line: str = ""
@@ -138,8 +158,53 @@ class TurkeySettings:
             ),
         )
 
+    def _black_friday_items(self) -> tuple[HuntItem, ...]:
+        return (
+            HuntItem(
+                self.regular_key,
+                self.regular_name,
+                self.regular_points,
+                self.black_friday_regular_weight,
+                self.grease_chance,
+                self.regular_emoji,
+            ),
+            HuntItem(
+                self.plump_key,
+                self.plump_name,
+                self.plump_points,
+                self.black_friday_plump_weight,
+                0.0,
+                self.plump_emoji,
+            ),
+            HuntItem(
+                self.doorbuster_key,
+                self.doorbuster_name,
+                self.doorbuster_points,
+                self.doorbuster_weight,
+                0.0,
+                self.doorbuster_emoji,
+            ),
+            HuntItem(
+                self.guarantee_key,
+                self.golden_name,
+                self.golden_points,
+                self.black_friday_golden_weight,
+                0.0,
+                self.golden_emoji,
+            ),
+        )
+
+    def items_for_day(self, day: date | str) -> tuple[HuntItem, ...]:
+        """Rarity table for one calendar day. Black Friday adds Doorbuster."""
+        if _coerce_day(day) == self.black_friday_date:
+            return self._black_friday_items()
+        return self.items()
+
     def item_by_key(self, key: str) -> HuntItem | None:
         for item in self.items():
+            if item.key == key:
+                return item
+        for item in self._black_friday_items():
             if item.key == key:
                 return item
         return None
@@ -158,20 +223,30 @@ class TurkeySettings:
         finale = self.drops_end.astimezone(self.zone).date()
         plans: list[DayPlan] = []
         for day in self.event_dates():
+            min_gap = self.min_gap
+            window_end = self.window_end
+            late_end = self.late_end
             if day == self.thanksgiving_date:
                 low, high, weights = self.thanksgiving_low, self.thanksgiving_high, self.thanksgiving_weights
                 lifetime = self.thanksgiving_lifetime
                 guarantee = self.guarantee_key
+            elif day == self.black_friday_date:
+                low = high = self.black_friday_count
+                weights = self.black_friday_weights
+                lifetime = self.black_friday_lifetime
+                guarantee = self.guarantee_key
+                min_gap = self.black_friday_min_gap
+                late_end = self.black_friday_late_end
             elif day == finale:
                 low, high, weights = self.finale_low, self.finale_high, self.finale_weights
                 lifetime = self.lifetime
                 guarantee = None
+                window_end = self.sunday_last_drop
+                late_end = self.sunday_last_drop
             else:
                 low, high, weights = self.regular_low, self.regular_high, self.regular_weights
                 lifetime = self.lifetime
                 guarantee = None
-            window_end = self.sunday_last_drop if day == finale else self.window_end
-            late_end = self.sunday_last_drop if day == finale else self.late_end
             if _minutes(late_end) > _minutes(window_end):
                 late_end = window_end
             span = high - low + 1
@@ -191,7 +266,7 @@ class TurkeySettings:
                     early_end=self.early_end,
                     late_start=self.late_start,
                     late_end=late_end,
-                    min_gap=self.min_gap,
+                    min_gap=min_gap,
                     max_gap=self.max_gap,
                     cluster_gap=self.cluster_gap,
                     guarantee_key=guarantee,
@@ -213,9 +288,25 @@ class TurkeySettings:
             return False
         if self.thanksgiving_date == end.date():
             return False
+        if self.black_friday_date not in set(self.event_dates()):
+            return False
+        if self.black_friday_date in {self.thanksgiving_date, end.date()}:
+            return False
+        if self.black_friday_count < 2:
+            return False
+        if self.doorbuster_key in {self.regular_key, self.plump_key, self.guarantee_key}:
+            return False
         if self.min_gap > self.cluster_gap or self.cluster_gap > self.max_gap:
             return False
-        if self.lifetime <= timedelta(0) or self.thanksgiving_lifetime <= timedelta(0):
+        if self.black_friday_min_gap <= timedelta(0):
+            return False
+        if self.black_friday_min_gap > self.cluster_gap or self.black_friday_min_gap > self.max_gap:
+            return False
+        if (
+            self.lifetime <= timedelta(0)
+            or self.thanksgiving_lifetime <= timedelta(0)
+            or self.black_friday_lifetime <= timedelta(0)
+        ):
             return False
         if _minutes(self.early_start) > _minutes(self.early_end):
             return False
@@ -223,9 +314,21 @@ class TurkeySettings:
             return False
         if _minutes(self.sunday_last_drop) > _minutes(self.window_end):
             return False
+        if _minutes(self.late_start) > _minutes(self.black_friday_late_end):
+            return False
+        if _minutes(self.black_friday_late_end) > _minutes(self.window_end):
+            return False
         if sum(item.weight for item in self.items()) <= 0:
             return False
-        if self.regular_points < 0 or self.plump_points < 0 or self.golden_points < 0:
+        bf_items = self.items_for_day(self.black_friday_date)
+        if abs(sum(item.weight for item in bf_items) - 1.0) > 1e-9:
+            return False
+        if (
+            self.regular_points < 0
+            or self.plump_points < 0
+            or self.golden_points < 0
+            or self.doorbuster_points < 0
+        ):
             return False
         if not 0 <= self.grease_chance <= 1:
             return False
@@ -260,6 +363,14 @@ class TurkeySettings:
 
 def _minutes(value: time) -> int:
     return value.hour * 60 + value.minute
+
+
+def _coerce_day(day: date | datetime | str) -> date:
+    if isinstance(day, datetime):
+        return day.date()
+    if isinstance(day, date):
+        return day
+    return date.fromisoformat(str(day))
 
 
 @dataclass(frozen=True)

@@ -324,14 +324,19 @@ def winner_text(settings, scores: dict, names: dict | None, catches: list[dict],
     else:
         prize_line = f"Prize: {safe_label(prize)}"
     guarantee = settings.guarantee_key
+    doorbuster_key = getattr(settings, "doorbuster_key", None)
     player_ids = {uid for _score, ids in groups for uid in ids}
     stats = [
         f"Turkeys caught: {_count_catches(catches)}",
         f"Greased getaways: {int(slips)}",
         f"Golden turkeys caught: {_count_catches(catches, guarantee)}",
         f"Plump turkeys caught: {_count_catches(catches, settings.plump_key)}",
-        f"Players: {len(player_ids)}",
     ]
+    if doorbuster_key:
+        doorbusters = _count_catches(catches, doorbuster_key)
+        if doorbusters:
+            stats.append(f"Doorbuster turkeys caught: {doorbusters}")
+    stats.append(f"Players: {len(player_ids)}")
     parts = [
         WINNER_MARKER,
         "",

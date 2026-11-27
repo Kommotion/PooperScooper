@@ -25,11 +25,11 @@ Live drops go only to MTS #general, channel id `932057681307512924`. That id is 
 Times are `America/Los_Angeles`.
 
 - Friday 2026-11-20 05:00: kickoff, then drops start. The kickoff lists Regular, Plump, and Golden odds and points, the 45-minute lifetime (30 minutes on Thanksgiving), the greased-feather slip on regulars, and the end times.
-- Drops land at random times from 05:00 to 22:00, with gaps from 20 minutes to 3 hours. A cluster is a gap of 30 minutes or less. Every day has at least one cluster, one drop from 05:00–08:00, and one from 20:00–22:00.
-- Regular days, including Sunday 2026-11-22, plan 6–10 turkeys. Thanksgiving 2026-11-26 plans 18–22, and those live 30 minutes. Sunday 2026-11-29 plans 8–10, and the last one is by 21:30.
-- The raw ranges add up to 74–112. The planner nudges a biased draw onto 100, which is inside that bound.
-- About 1 in 10 grabs of a Regular turkey slip. The turkey stays up. The score does not move. Plump and Golden do not grease.
-- Odds when a turkey appears: Regular 75% / 10 points, Plump 20% / 30 points, Golden 5% / 100 points. If Thanksgiving Day has not rolled a Golden yet, the last Nov 26 drop is Golden. Missed slots are not replaced.
+- Drops land at random times from 05:00 to 22:00, with gaps from 20 minutes to 3 hours. A cluster is a gap of 30 minutes or less. Every day has at least one cluster, one drop from 05:00–08:00, and one from 20:00–22:00. Black Friday 2026-11-27 uses an 8-minute minimum gap so its 50 drops stay random inside that window, and its last drop is by 21:45.
+- Regular days, including Sunday 2026-11-22, plan 6–10 turkeys. Thanksgiving 2026-11-26 plans 18–22, and those live 30 minutes. Black Friday 2026-11-27 plans exactly 50, and those live 15 minutes. Sunday 2026-11-29 plans 8–10, and the last one is by 21:30.
+- The raw ranges add up to 118–152. The planner nudges a biased draw onto 140, which is inside that bound. Black Friday stays at 50.
+- About 1 in 10 grabs of a Regular turkey slip. The turkey stays up. The score does not move. Plump, Doorbuster, and Golden do not grease.
+- Odds when a turkey appears: Regular 75% / 10 points, Plump 20% / 30 points, Golden 5% / 100 points. If Thanksgiving Day has not rolled a Golden yet, the last Nov 26 drop is Golden. On Black Friday the odds are Regular 50% / 10 points, Plump 22% / 30 points, Doorbuster 15% / 60 points, and Golden 13% / 100 points. The last Nov 27 drop is Golden when that day has not rolled one yet. Missed slots are not replaced.
 - Daily recap at 22:30 in #general, including Sunday Nov 29 (after the 22:00 close).
 - Sunday 2026-11-29 22:00: open turkeys are closed or deleted. Nothing can be caught after that instant.
 - Monday 2026-11-30 10:00: winner post with the top 10, fun stats, and an explicit tie line when places are shared, including a tie for first. The prize line is empty by default (`Prize: (not set yet)`). Nick can set `turkey_hunt.prize_line` later.
