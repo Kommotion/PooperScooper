@@ -4,6 +4,12 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.12 — 2026-11-27
+
+### New stuff
+
+- Two Turkey Hunt Golden Hours today (3:00–4:00 PM PT and 7:00–8:00 PM PT): each hour announces once in `#general` and drops 5 forced Golden turkeys (✨, 100 points) with a 5-minute lifetime. Normal Black Friday drops that would collide are deferred cleanly around those hours, still before the daily cutoff.
+
 ## v2.8.11 — 2026-11-26
 
 ### New stuff

@@ -378,6 +378,8 @@ class TurkeyHunt(commands.Cog):
             await self.apply_avatar()
         elif plan.avatar == "skip_missing":
             log.warning("turkey avatar file missing; kickoff continues without an avatar change")
+        for announcement in plan.golden_hour_announcements:
+            await self._send_golden_hour(announcement)
         for post in plan.posts:
             await self._send_live_drop(post)
         for recap in plan.recaps:
@@ -422,6 +424,21 @@ class TurkeyHunt(commands.Cog):
             self.book.undo_kickoff()
             return False
         self.book.note_kickoff(int(channel.id), int(message.id))
+        return True
+
+    async def _send_golden_hour(self, announcement) -> bool:
+        channel = await self._channel(announcement.channel_id)
+        if not isinstance(channel, discord.abc.Messageable):
+            log.info("turkey golden hour announcement skipped reason=no_channel window=%s", announcement.window_id)
+            self.book.undo_golden_hour(announcement.window_id)
+            return False
+        try:
+            message = await channel.send(announcement.text, allowed_mentions=_NONE)
+        except Exception:
+            log.exception("turkey golden hour announcement send failed window=%s", announcement.window_id)
+            self.book.undo_golden_hour(announcement.window_id)
+            return False
+        self.book.note_golden_hour(announcement.window_id, int(channel.id), int(message.id))
         return True
 
     async def _send_live_drop(self, post) -> None:

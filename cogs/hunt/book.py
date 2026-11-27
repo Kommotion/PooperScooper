@@ -1,8 +1,12 @@
 """Persisted turkey-hunt state.
 
-The schedule is written once. Later ticks never add slots. A drop that is due
-and still inside its original lifetime is posted; a drop whose lifetime has
-already ended is marked missed. Nothing is posted at or after ``drops_end``.
+The base schedule is written once; later ticks never add normal slots. The
+Black Friday Golden Hours (2026-11-27, 3:00–4:00 PM & 7:00–8:00 PM PT) are
+deliberate, idempotent exceptions: each window's five golden slots are injected
+once (guarded per window under ``golden_hours``) while conflicting normal pending
+slots are deferred. A drop that is due and still inside its original lifetime is
+posted; a drop whose lifetime has already ended is marked missed. Nothing is
+posted at or after ``drops_end``.
 """
 
 from __future__ import annotations
@@ -17,6 +21,13 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from cogs.hunt import copy as hunt_copy
+from cogs.hunt.golden_hour import (
+    GOLDEN_HOUR_WINDOWS,
+    arm_golden_hour_state,
+    default_golden_hours_state,
+    golden_hour_announcement_text,
+    golden_hour_window,
+)
 from cogs.hunt.rolls import choose_item, slipped
 from cogs.hunt.schedule import build_schedule
 from cogs.hunt.theme import HuntItem
@@ -56,6 +67,7 @@ def default_state() -> dict:
         "test_session": None,
         "kickoff_done": False,
         "kickoff_message": None,
+        "golden_hours": default_golden_hours_state(),
         "recaps": {},
         "recap_done": {},
         "winner_message": None,
@@ -120,6 +132,23 @@ def normalize_state(raw: object) -> dict:
         state["test_session"] = dict(raw["test_session"])
     if isinstance(raw.get("kickoff_message"), dict):
         state["kickoff_message"] = dict(raw["kickoff_message"])
+    raw_gh = raw.get("golden_hours")
+    if isinstance(raw_gh, dict):
+        for wid, default_entry in state["golden_hours"].items():
+            entry = raw_gh.get(wid)
+            if isinstance(entry, dict):
+                default_entry["armed"] = bool(entry.get("armed"))
+                default_entry["announced"] = bool(entry.get("announced"))
+                if isinstance(entry.get("message"), dict):
+                    default_entry["message"] = dict(entry["message"])
+    else:
+        first_id = GOLDEN_HOUR_WINDOWS[0].id
+        if raw.get("golden_hour_armed"):
+            state["golden_hours"][first_id]["armed"] = True
+        if raw.get("golden_hour_announced"):
+            state["golden_hours"][first_id]["announced"] = True
+        if isinstance(raw.get("golden_hour_message"), dict):
+            state["golden_hours"][first_id]["message"] = dict(raw["golden_hour_message"])
     if isinstance(raw.get("winner_message"), dict):
         state["winner_message"] = dict(raw["winner_message"])
     backup = raw.get("avatar_backup")
@@ -169,11 +198,19 @@ class RecapPlan:
 
 
 @dataclass
+class GoldenHourAnnouncementPlan:
+    window_id: str
+    channel_id: int
+    text: str
+
+
+@dataclass
 class LivePlan:
     posts: list[PostPlan] = field(default_factory=list)
     deletes: list[DeleteRef] = field(default_factory=list)
     kickoff_text: str | None = None
     kickoff_channel_id: int | None = None
+    golden_hour_announcements: list[GoldenHourAnnouncementPlan] = field(default_factory=list)
     recaps: list[RecapPlan] = field(default_factory=list)
     final_text: str | None = None
     final_channel_id: int | None = None
@@ -186,6 +223,7 @@ class LivePlan:
             self.posts
             or self.deletes
             or self.kickoff_text
+            or self.golden_hour_announcements
             or self.recaps
             or self.final_text
             or self.avatar != "none"
@@ -240,6 +278,14 @@ def due_summary(state: dict, settings, now: datetime) -> str:
     moment = as_utc(now)
     if not state.get("kickoff_done") and start <= moment < end:
         lines.append("Kickoff would post.")
+    gh_map = state.get("golden_hours") or {}
+    for window in GOLDEN_HOUR_WINDOWS:
+        entry = gh_map.get(window.id) if isinstance(gh_map, dict) else None
+        if isinstance(entry, dict) and entry.get("announced"):
+            continue
+        gh_start, gh_end = golden_hour_window(window, settings)
+        if as_utc(gh_start) <= moment < min(as_utc(gh_end), end):
+            lines.append(f"Golden Hour ({window.id}) announcement would post.")
     due = 0
     missed = 0
     for slot in state.get("schedule") or []:
@@ -332,9 +378,15 @@ class HuntBook:
                 self._close_live(now, plan)
                 mutated = True
         else:
+            if self._maybe_arm_golden_hour(now):
+                mutated = True
             if self._expire_open(now, plan):
                 mutated = True
+            if self._close_open_for_golden_hour(now, plan):
+                mutated = True
             if self._maybe_kickoff(now, plan):
+                mutated = True
+            if self._maybe_golden_hour_announcement(now, plan):
                 mutated = True
             if self._post_due(now, plan):
                 mutated = True
@@ -421,9 +473,12 @@ class HuntBook:
                 continue
             day = str(slot.get("day"))
             force = None
-            guarantee = slot.get("guarantee_key")
-            if isinstance(guarantee, str) and guarantee not in appeared.get(day, set()):
-                force = guarantee
+            if slot.get("golden_hour"):
+                force = self.settings.guarantee_key
+            else:
+                guarantee = slot.get("guarantee_key")
+                if isinstance(guarantee, str) and guarantee not in appeared.get(day, set()):
+                    force = guarantee
             items = (
                 self.settings.items_for_day(day)
                 if hasattr(self.settings, "items_for_day")
@@ -440,6 +495,8 @@ class HuntBook:
                 day=day,
                 test=False,
                 posted_at=now,
+                golden_hour=bool(slot.get("golden_hour")),
+                golden_hour_id=str(slot["golden_hour_id"]) if slot.get("golden_hour_id") else None,
             )
             self.state["drops"][drop["id"]] = drop
             slot["status"] = "posted"
@@ -468,8 +525,10 @@ class HuntBook:
         day: str,
         test: bool,
         posted_at: datetime,
+        golden_hour: bool = False,
+        golden_hour_id: str | None = None,
     ) -> dict:
-        return {
+        drop = {
             "id": slot_id,
             "channel_id": int(channel_id),
             "message_id": None,
@@ -486,6 +545,70 @@ class HuntBook:
             "day": day,
             "test": bool(test),
         }
+        if golden_hour:
+            drop["golden_hour"] = True
+        if golden_hour_id:
+            drop["golden_hour_id"] = golden_hour_id
+        return drop
+
+    def _maybe_arm_golden_hour(self, now: datetime) -> bool:
+        if arm_golden_hour_state(self.state, self.settings, now):
+            log.info("turkey golden hour armed")
+            return True
+        return False
+
+    def _close_open_for_golden_hour(self, now: datetime, plan: LivePlan) -> bool:
+        moment = as_utc(now)
+        in_window = any(
+            as_utc(gh_start) <= moment < as_utc(gh_end)
+            for gh_start, gh_end in (golden_hour_window(window, self.settings) for window in GOLDEN_HOUR_WINDOWS)
+        )
+        if not in_window:
+            return False
+        gh_ids = {
+            str(slot["id"])
+            for slot in self.state.get("schedule") or []
+            if isinstance(slot, dict) and slot.get("golden_hour") and slot.get("id")
+        }
+        changed = False
+        for drop in self.state["drops"].values():
+            if drop.get("status") != "open":
+                continue
+            if drop.get("golden_hour") or str(drop.get("id")) in gh_ids:
+                continue
+            drop["status"] = "closed"
+            changed = True
+            ref = _message_ref(drop, "close")
+            if ref is not None:
+                plan.deletes.append(ref)
+            log.info("turkey drop closed id=%s reason=golden_hour", drop.get("id"))
+        return changed
+
+    def _maybe_golden_hour_announcement(self, now: datetime, plan: LivePlan) -> bool:
+        if self.state.get("closed"):
+            return False
+        moment = as_utc(now)
+        if moment >= as_utc(self.settings.drops_end):
+            return False
+        gh_map = self.state.setdefault("golden_hours", default_golden_hours_state())
+        changed = False
+        for window in GOLDEN_HOUR_WINDOWS:
+            entry = gh_map.setdefault(window.id, {"armed": False, "announced": False, "message": None})
+            if entry.get("announced"):
+                continue
+            gh_start, gh_end = golden_hour_window(window, self.settings)
+            if moment < as_utc(gh_start) or moment >= as_utc(gh_end):
+                continue
+            entry["announced"] = True
+            plan.golden_hour_announcements.append(
+                GoldenHourAnnouncementPlan(
+                    window_id=window.id,
+                    channel_id=int(self.settings.drop_channel_id),
+                    text=golden_hour_announcement_text(window, self.settings),
+                )
+            )
+            changed = True
+        return changed
 
     def _maybe_kickoff(self, now: datetime, plan: LivePlan) -> bool:
         if self.state.get("kickoff_done") or self.state.get("closed"):
@@ -612,9 +735,16 @@ class HuntBook:
             if ref.channel_id in set(self.settings.cleanup_skip_channel_ids):
                 continue
             refs.append(ref)
+        protected_ids: set[object] = set()
         kickoff = self.state.get("kickoff_message") or {}
-        kickoff_id = kickoff.get("message_id")
-        return [ref for ref in refs if ref.message_id != kickoff_id]
+        if kickoff.get("message_id") is not None:
+            protected_ids.add(kickoff.get("message_id"))
+        for entry in (self.state.get("golden_hours") or {}).values():
+            if isinstance(entry, dict):
+                msg = entry.get("message")
+                if isinstance(msg, dict) and msg.get("message_id") is not None:
+                    protected_ids.add(msg.get("message_id"))
+        return [ref for ref in refs if ref.message_id not in protected_ids]
 
     def note_message(self, drop_id: str, message_id: int, *, test: bool = False) -> None:
         bucket = self.state["test_drops"] if test else self.state["drops"]
@@ -628,12 +758,24 @@ class HuntBook:
         self.state["kickoff_message"] = {"channel_id": int(channel_id), "message_id": int(message_id)}
         self.save()
 
+    def note_golden_hour(self, window_id: str, channel_id: int, message_id: int) -> None:
+        gh_map = self.state.setdefault("golden_hours", default_golden_hours_state())
+        entry = gh_map.setdefault(str(window_id), {"armed": False, "announced": False, "message": None})
+        entry["message"] = {"channel_id": int(channel_id), "message_id": int(message_id)}
+        self.save()
+
     def note_recap(self, day: str, channel_id: int, message_id: int) -> None:
         self.state["recaps"][str(day)] = {"channel_id": int(channel_id), "message_id": int(message_id)}
         self.save()
 
     def undo_kickoff(self) -> None:
         self.state["kickoff_done"] = False
+        self.save()
+
+    def undo_golden_hour(self, window_id: str) -> None:
+        gh_map = self.state.setdefault("golden_hours", default_golden_hours_state())
+        entry = gh_map.setdefault(str(window_id), {"armed": False, "announced": False, "message": None})
+        entry["announced"] = False
         self.save()
 
     def undo_recap(self, day: str) -> None:

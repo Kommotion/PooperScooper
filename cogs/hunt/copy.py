@@ -18,6 +18,7 @@ DROP_MARKER = "A turkey waddled into the channel."
 RECAP_MARKER = "Turkey tally"
 KICKOFF_MARKER = "The turkey hunt is on."
 WINNER_MARKER = "Turkey hunt champion"
+GOLDEN_HOUR_MARKER = "✨ Golden Hour is on!"
 
 
 def safe_label(name: object) -> str:
@@ -36,10 +37,10 @@ def guard_copy(text: str) -> str:
 
 
 def is_deletable_hunt_message(text: str) -> bool:
-    """Drop prompts and daily recaps can be removed. The kickoff and the winner stay."""
+    """Drop prompts and daily recaps can be removed. Kickoff, Golden Hour, and winner stay."""
     if not text:
         return False
-    if WINNER_MARKER in text or KICKOFF_MARKER in text:
+    if WINNER_MARKER in text or KICKOFF_MARKER in text or GOLDEN_HOUR_MARKER in text:
         return False
     return DROP_MARKER in text or RECAP_MARKER in text
 
@@ -112,6 +113,21 @@ def kickoff_text(settings) -> str:
             "No role pings. Just turkeys.",
         ]
     )
+    return guard_copy("\n".join(lines))
+
+
+def golden_hour_text(settings=None, *, count: int = 5, lifetime_minutes: int = 5) -> str:
+    points = int(getattr(settings, "golden_points", 100)) if settings is not None else 100
+    emoji = str(getattr(settings, "golden_emoji", "✨")) if settings is not None else "✨"
+    lines = [
+        GOLDEN_HOUR_MARKER,
+        "",
+        f"For the next hour, the flock is going all gold — {count} {emoji} Golden turkeys "
+        f"are sneaking into the channel, worth {points} {point_word(points)} each.",
+        f"Each one sticks around for {lifetime_minutes} minutes before waddling off. "
+        "No greased feathers, no cooldown, no catch limit.",
+        "Eyes peeled and fingers ready — first grab takes the gold!",
+    ]
     return guard_copy("\n".join(lines))
 
 
