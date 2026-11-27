@@ -48,9 +48,9 @@ def test_illuminaughty_role_id_is_allowed():
     assert asyncio.run(check_admin_or_illuminaughty(ctx)) is True
 
 
-def test_illuminaughty_role_name_is_allowed():
+def test_illuminaughty_role_name_is_not_enough():
     ctx = _ctx(roles=[_role(5, "Illuminaughty")])
-    assert asyncio.run(check_admin_or_illuminaughty(ctx)) is True
+    assert asyncio.run(check_admin_or_illuminaughty(ctx)) is False
 
 
 def test_ordinary_member_is_denied():

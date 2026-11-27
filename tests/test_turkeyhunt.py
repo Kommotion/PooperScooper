@@ -2233,3 +2233,78 @@ def test_splice_day_schedule_replaces_only_pending_black_friday_slots():
         splice_day_schedule(before, "2026-12-01", settings, rng=random.Random(0))
     with pytest.raises(ValueError, match="unknown hunt day"):
         splice_day_schedule(before, "not-a-day", settings, rng=random.Random(0))
+
+def test_send_recap_does_not_undo_on_http_400(tmp_path):
+    from cogs.hunt.book import RecapPlan
+
+    cog, bot = _cog(tmp_path, enabled=True)
+    channel = _wire(cog, bot)
+    day = "2026-11-27"
+    cog.book.state["recap_done"][day] = True
+    cog.book.save()
+
+    async def fail(content=None, **kwargs):
+        response = SimpleNamespace(status=400, reason="Bad Request", headers={})
+        raise discord.HTTPException(response, "Must be 2000 or fewer in length.")
+
+    channel.send = fail
+    recap = RecapPlan(day=day, channel_id=channel.id, text="Turkey tally short")
+    asyncio.run(cog._send_recap(recap))
+    assert cog.book.state["recap_done"].get(day) is True
+
+
+def test_send_recap_undoes_on_http_500(tmp_path):
+    from cogs.hunt.book import RecapPlan
+
+    cog, bot = _cog(tmp_path, enabled=True)
+    channel = _wire(cog, bot)
+    day = "2026-11-27"
+    cog.book.state["recap_done"][day] = True
+    cog.book.save()
+    channel.fail_send = True
+    recap = RecapPlan(day=day, channel_id=channel.id, text="Turkey tally short")
+    asyncio.run(cog._send_recap(recap))
+    assert day not in cog.book.state["recap_done"]
+
+
+def test_tick_finishes_avatar_revert_after_winner_commit(tmp_path):
+    settings = TurkeySettings()
+    cog, bot = _cog(tmp_path, enabled=True, settings=settings, clock=lambda: settings.final_at + timedelta(minutes=1))
+    channel = _wire(cog, bot)
+    cog.book.state["avatar_applied"] = True
+    cog.book.state["avatar_revert_attempted"] = False
+    cog.book.state["had_global_avatar"] = False
+    cog.book.state["drops"]["abcd1234"] = {
+        "channel_id": channel.id,
+        "message_id": 44,
+        "status": "open",
+        "test": False,
+    }
+    channel.preseed(44, "A turkey waddled into the channel.", bot.user)
+    should_revert = cog.book.commit_final(90, channel.id, settings.final_at)
+    assert should_revert is True
+    assert cog.book.state["final_done"] is True
+    assert cog.book.needs_final_cleanup() is True
+    asyncio.run(cog.tick(settings.final_at + timedelta(minutes=1)))
+    assert cog.book.state["avatar_revert_attempted"] is True
+    assert cog.book.state["cleanup_pending"] is False
+    assert 44 not in channel.messages
+    assert all("Turkey hunt champion" not in (row.get("content") or "") for row in channel.sent)
+    bot.user.edit.assert_awaited()
+
+
+def test_tick_does_not_revert_avatar_mid_hunt(tmp_path):
+    settings = TurkeySettings()
+    mid_hunt = settings.event_start + timedelta(minutes=5)
+    cog, bot = _cog(tmp_path, enabled=True, settings=settings, clock=lambda: mid_hunt)
+    _wire(cog, bot)
+    cog.book.state["kickoff_done"] = True
+    cog.book.state["avatar_applied"] = True
+    cog.book.state["avatar_revert_attempted"] = False
+    cog.book.state["final_done"] = False
+    assert cog.book.needs_final_cleanup() is False
+    asyncio.run(cog.tick(mid_hunt))
+    assert cog.book.state["avatar_revert_attempted"] is False
+    bot.user.edit.assert_not_awaited()
+
+

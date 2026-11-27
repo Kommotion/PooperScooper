@@ -497,6 +497,7 @@ class StatsStore:
         self._conn = sqlite3.connect(self.path, timeout=timeout_s, isolation_level=None)
         if busy_timeout_ms:
             self._conn.execute(f"PRAGMA busy_timeout={int(busy_timeout_ms)}")
+        self._conn.execute("PRAGMA journal_mode=WAL")
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._migrate_command_counts()
@@ -560,7 +561,11 @@ class StatsStore:
             self._conn.execute("ROLLBACK")
             raise
         else:
-            self._conn.execute("COMMIT")
+            try:
+                self._conn.execute("COMMIT")
+            except Exception:
+                self._conn.execute("ROLLBACK")
+                raise
 
     def record_message(self, guild_id: int, channel_id: int, user_id: int, when: datetime) -> bool:
         """Count one message toward the channel total and the activity heatmap.

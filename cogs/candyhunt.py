@@ -4060,12 +4060,9 @@ class CandyHunt(Cog):
         except Exception:
             log.exception("candy commands synced failed")
             return
-        if not self._guilds_synced:
-            self._guilds_synced = True
-            try:
-                await self.sync_candy_guild_commands()
-            except Exception:
-                log.exception("candy commands synced failed")
+        # Do not auto-run tree.sync(guild=...). That replaces the guild
+        # command set and can drop other cogs' guild commands (e.g. /turkeys).
+        # Use !sync_commands when a publish is needed.
         try:
             await self._consume_autostart()
         except asyncio.CancelledError:

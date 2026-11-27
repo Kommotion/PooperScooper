@@ -1,11 +1,18 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import os
 import random
+import tempfile
 
+import matplotlib
+
+matplotlib.use("Agg")
 import matplotlib.patheffects as path_effects
-import matplotlib.pyplot as plt
 import pandas as pd
+from matplotlib.backends.backend_agg import FigureCanvasAgg
+from matplotlib.figure import Figure
 from matplotlib.patches import Rectangle
 
 import discord
@@ -115,8 +122,21 @@ class Bingo(Cog):
         config = get_guild_config(interaction.guild_id)
         card_title = config.bingo_card_title if config else "BINGO"
         bingo_card = self._generate_bingo_card(prompts)
-        filename = self._save_bingo_card_as_image(bingo_card, title=card_title)
-        await interaction.response.send_message(file=discord.File(filename), ephemeral=True)
+        await interaction.response.defer(ephemeral=True)
+        filename = None
+        try:
+            filename = await asyncio.to_thread(
+                self._save_bingo_card_as_image,
+                bingo_card,
+                title=card_title,
+            )
+            await interaction.followup.send(file=discord.File(filename), ephemeral=True)
+        finally:
+            if filename:
+                try:
+                    os.remove(filename)
+                except OSError:
+                    pass
 
     def _generate_bingo_card(self, prompts: list[str]) -> list[list[str]]:
         selected_items = random.sample(prompts, BINGO_CARD_SIZE)
@@ -128,60 +148,68 @@ class Bingo(Cog):
         card: list[list[str]],
         *,
         title: str = "BINGO",
-        filename: str = "bingo_card.png",
+        filename: str | None = None,
+        dpi: int = 300,
     ) -> str:
+        if filename is None:
+            handle, filename = tempfile.mkstemp(prefix="bingo_card_", suffix=".png")
+            os.close(handle)
         df = pd.DataFrame(card)
         background_color = "#1e1e2f"
         title_color = "#bdb722"
 
-        fig, ax = plt.subplots(figsize=(10, 10), facecolor=background_color)
-        plt.title(
-            title,
-            fontsize=36,
-            color=title_color,
-            weight="bold",
-            pad=20,
-            backgroundcolor=background_color,
-            alpha=0.9,
-        )
+        fig = Figure(figsize=(10, 10), facecolor=background_color)
+        FigureCanvasAgg(fig)
+        try:
+            ax = fig.add_subplot(111)
+            ax.set_title(
+                title,
+                fontsize=36,
+                color=title_color,
+                weight="bold",
+                pad=20,
+                backgroundcolor=background_color,
+                alpha=0.9,
+            )
 
-        table = ax.table(cellText=df.values, cellLoc="center", loc="center", edges="closed")
-        table.auto_set_font_size(False)
-        table.set_fontsize(21)
-        table.scale(2.1, 10)
+            table = ax.table(cellText=df.values, cellLoc="center", loc="center", edges="closed")
+            table.auto_set_font_size(False)
+            table.set_fontsize(21)
+            table.scale(2.1, 10)
 
-        background_colors = ["#f0f8ff", "#e6f0fa"]
-        edge_color = "#2c2f33"
-        text_color = "#000000"
+            background_colors = ["#f0f8ff", "#e6f0fa"]
+            edge_color = "#2c2f33"
+            text_color = "#000000"
 
-        for i in range(len(df)):
-            for j in range(len(df.columns)):
-                cell = table[i, j]
-                cell.set_facecolor(background_colors[(i + j) % 2])
-                cell.set_edgecolor(edge_color)
-                cell.set_linewidth(2)
-                cell.set_text_props(fontsize=21, color=text_color, weight="bold", ha="center", va="center")
-                cell.get_text().set_path_effects([
-                    path_effects.withStroke(linewidth=3, foreground="#696969", alpha=0.3)
-                ])
+            for i in range(len(df)):
+                for j in range(len(df.columns)):
+                    cell = table[i, j]
+                    cell.set_facecolor(background_colors[(i + j) % 2])
+                    cell.set_edgecolor(edge_color)
+                    cell.set_linewidth(2)
+                    cell.set_text_props(fontsize=21, color=text_color, weight="bold", ha="center", va="center")
+                    cell.get_text().set_path_effects([
+                        path_effects.withStroke(linewidth=3, foreground="#696969", alpha=0.3)
+                    ])
 
-        table.set_zorder(10)
-        table_bbox = table.get_window_extent().transformed(ax.transData.inverted())
-        border = Rectangle(
-            (table_bbox.x0 - 0.05, table_bbox.y0 - 0.05),
-            table_bbox.width + 0.1,
-            table_bbox.height + 0.1,
-            fill=False,
-            edgecolor=title_color,
-            linewidth=4,
-            zorder=5,
-        )
-        ax.add_patch(border)
-        ax.axis("off")
-        ax.set_facecolor(background_color)
+            table.set_zorder(10)
+            table_bbox = table.get_window_extent().transformed(ax.transData.inverted())
+            border = Rectangle(
+                (table_bbox.x0 - 0.05, table_bbox.y0 - 0.05),
+                table_bbox.width + 0.1,
+                table_bbox.height + 0.1,
+                fill=False,
+                edgecolor=title_color,
+                linewidth=4,
+                zorder=5,
+            )
+            ax.add_patch(border)
+            ax.axis("off")
+            ax.set_facecolor(background_color)
 
-        plt.savefig(filename, bbox_inches="tight", pad_inches=0.2, dpi=300, facecolor=fig.get_facecolor())
-        plt.close()
+            fig.savefig(filename, bbox_inches="tight", pad_inches=0.2, dpi=dpi, facecolor=fig.get_facecolor())
+        finally:
+            fig.clear()
         return filename
 
 

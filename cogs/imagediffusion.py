@@ -1550,6 +1550,8 @@ class ImageDiffusion(Cog):
         self._generation_in_progress = True
         try:
             await self._image_generation_interaction(image)
+        except Exception:
+            log.exception("image generation worker failed")
         finally:
             self._generation_in_progress = False
 
@@ -1682,7 +1684,7 @@ class ImageDiffusion(Cog):
             else GENERATION_TIMEOUT_SEC
         )
         outer_timeout = budget + GENERATION_CANCEL_GRACE_SEC
-        model = self.models[image.model]
+        model = self.models.get(image.model)
 
         async def _send_generation_error(message: str):
             # Discord message content limit is 2000 chars; keep room for prefix.
@@ -1694,6 +1696,11 @@ class ImageDiffusion(Cog):
                 )
             except Exception as send_error:
                 log.error(f"Failed to send generation error message: {send_error}")
+
+        if model is None:
+            await _send_generation_error(f"Unknown image model: {image.model}")
+            _record_image_result(getattr(self, "bot", None), image, seconds=None, success=False)
+            return
 
         if not comfy_client.is_comfy_running():
             try:
@@ -1742,7 +1749,12 @@ class ImageDiffusion(Cog):
             _record_image_result(getattr(self, "bot", None), image, seconds=time.perf_counter() - started, success=False)
             return
 
-        img = output.images[0]
+        images = getattr(output, "images", None) or []
+        if not images:
+            await _send_generation_error("Image generation produced no images.")
+            _record_image_result(getattr(self, "bot", None), image, seconds=gen_time, success=False)
+            return
+        img = images[0]
         _record_image_result(getattr(self, "bot", None), image, seconds=gen_time, success=True)
         try:
             await post_generation_result(
@@ -1758,10 +1770,7 @@ class ImageDiffusion(Cog):
             )
         except Exception as e:
             log.error(f"Error: {e}")
-            await image.interaction.channel.send(
-                content=f"Some error occurred while image generation:\n{e}",
-                allowed_mentions=discord.AllowedMentions(users=True),
-            )
+            await _send_generation_error(f"Some error occurred while image generation:\n{e}")
         finally:
             del img
             del output

@@ -695,7 +695,10 @@ class WeeklyStats(commands.Cog):
 
     @tasks.loop(seconds=30)
     async def flush_loop(self) -> None:
-        self.store.flush()
+        try:
+            self.store.flush()
+        except Exception:
+            log.exception("weekly stats flush failed")
 
     @flush_loop.before_loop
     async def before_flush_loop(self) -> None:

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import copy
 import logging
 import time
 
@@ -47,12 +48,12 @@ class GameData:
     def dump_json(self) -> None:
         if self.game_data is None:
             return
-        self._store.write(self.game_data)
+        self._store.write(copy.deepcopy(self.game_data))
 
     async def adump_json(self) -> None:
         if self.game_data is None:
             return
-        await self._store.awrite(self.game_data)
+        await self._store.awrite(copy.deepcopy(self.game_data))
 
     @staticmethod
     def _is_global_format(data: dict) -> bool:
@@ -225,8 +226,11 @@ class Gametime(Cog):
         now = time.time()
         if now - self.last_save_time >= SAVE_FREQUENCY or force:
             log.debug("Saving gametime data to storage")
-            await self.game_data.adump_json()
-            self.last_save_time = now
+            try:
+                await self.game_data.adump_json()
+                self.last_save_time = now
+            except Exception:
+                log.exception("Failed to save gametime data")
 
     @staticmethod
     def convert_seconds_to_string(seconds: int) -> str:
@@ -407,8 +411,11 @@ class Gametime(Cog):
     @app_commands.describe(user="Member whose stats will be cleared.")
     @app_commands.default_permissions(manage_guild=True)
     async def gametime_reset(self, interaction: discord.Interaction, user: discord.Member) -> None:
-        if not interaction.user.guild_permissions.manage_guild:
-            await interaction.response.send_message("You need Manage Server to reset gametime.", ephemeral=True)
+        if not await interaction.client.is_owner(interaction.user):
+            await interaction.response.send_message(
+                "Only the bot owner can reset gametime, because playtime is shared across every server.",
+                ephemeral=True,
+            )
             return
 
         removed = await self.game_data.reset_member_data(user.id)

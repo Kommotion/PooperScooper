@@ -256,6 +256,9 @@ def leaderboard_text(scores: dict, names: dict | None, user_id: int, *, test: bo
     return guard_copy(text)
 
 
+DISCORD_CONTENT_LIMIT = 2000
+
+
 def recap_text(
     settings,
     day,
@@ -268,30 +271,67 @@ def recap_text(
     rows = leaderboard_lines(scores, names, limit=5)
     board = "\n".join(rows) if rows else "Nobody has points yet."
     today = [row for row in catches if row.get("day") == day.isoformat()]
-    if today:
-        caught = "\n".join(
-            f"{safe_label((names or {}).get(str(row.get('user_id')), row.get('user_id')))} — "
-            f"{row.get('name')} — {row.get('points')}"
-            for row in today
-        )
-    else:
-        caught = "No turkeys were caught today."
+    catch_lines = [
+        f"{safe_label((names or {}).get(str(row.get('user_id')), row.get('user_id')))} — "
+        f"{row.get('name')} — {row.get('points')}"
+        for row in today
+    ]
     guarantee = settings.guarantee_key
     goldens = [row for row in today if row.get("type_key") == guarantee]
-    if goldens:
-        golden_line = "Goldens today:\n" + "\n".join(
-            f"{safe_label((names or {}).get(str(row.get('user_id')), row.get('user_id')))} caught a "
-            f"{row.get('name')} turkey."
-            for row in goldens
+    golden_lines = [
+        f"{safe_label((names or {}).get(str(row.get('user_id')), row.get('user_id')))} caught a "
+        f"{row.get('name')} turkey."
+        for row in goldens
+    ]
+
+    def render(caught_block: str, golden_block: str) -> str:
+        return (
+            f"{RECAP_MARKER} for {local_day.strftime('%A, %B')} {day.day}\n\n"
+            f"Top 5\n{board}\n\n"
+            f"Today's catches\n{caught_block}\n\n"
+            f"{golden_block}"
         )
-    else:
-        golden_line = "No golden turkey was caught today."
-    text = (
-        f"{RECAP_MARKER} for {local_day.strftime('%A, %B')} {day.day}\n\n"
-        f"Top 5\n{board}\n\n"
-        f"Today's catches\n{caught}\n\n"
-        f"{golden_line}"
+
+    def joined(lines: list[str], empty: str, omitted: int, noun: str) -> str:
+        if not lines and omitted == 0:
+            return empty
+        suffix = ""
+        if omitted:
+            plural = "s" if omitted != 1 else ""
+            suffix = f"\n...and {omitted} more {noun}{plural}."
+        return ("\n".join(lines) + suffix) if lines else empty + suffix
+
+    golden_block = (
+        "Goldens today:\n" + "\n".join(golden_lines)
+        if golden_lines
+        else "No golden turkey was caught today."
     )
+    kept_catches = list(catch_lines)
+    kept_goldens = list(golden_lines)
+    text = render(
+        joined(kept_catches, "No turkeys were caught today.", 0, "catch"),
+        golden_block,
+    )
+    while len(text) > DISCORD_CONTENT_LIMIT and kept_catches:
+        kept_catches.pop()
+        omitted = len(catch_lines) - len(kept_catches)
+        text = render(
+            joined(kept_catches, "No turkeys were caught today.", omitted, "catch"),
+            golden_block,
+        )
+    while len(text) > DISCORD_CONTENT_LIMIT and kept_goldens:
+        kept_goldens.pop()
+        omitted = len(golden_lines) - len(kept_goldens)
+        golden_block = joined(kept_goldens, "No golden turkey was caught today.", omitted, "Golden")
+        if kept_goldens:
+            golden_block = "Goldens today:\n" + golden_block
+        omitted_catches = len(catch_lines) - len(kept_catches)
+        text = render(
+            joined(kept_catches, "No turkeys were caught today.", omitted_catches, "catch"),
+            golden_block,
+        )
+    if len(text) > DISCORD_CONTENT_LIMIT:
+        text = text[: DISCORD_CONTENT_LIMIT - 3] + "..."
     return guard_copy(text)
 
 

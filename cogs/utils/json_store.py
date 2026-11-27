@@ -15,6 +15,9 @@ log = logging.getLogger(__name__)
 
 DEFAULT_LOCK_TIMEOUT = 10.0
 DEFAULT_LOCK_POLL = 0.05
+# Leftover locks from a crashed process should be dropped, but a live
+# holder mid-write must not be stolen. 30s is well above a normal write.
+DEFAULT_LOCK_STALE = 30.0
 
 
 class LockedJsonFile:
@@ -25,12 +28,34 @@ class LockedJsonFile:
         default: Callable[[], Any] | Any = dict,
         indent: int | None = None,
         lock_timeout: float = DEFAULT_LOCK_TIMEOUT,
+        lock_stale: float = DEFAULT_LOCK_STALE,
     ):
         self.path = Path(path)
         self.lock_path = self.path.with_suffix(self.path.suffix + ".lock")
         self._default_factory = default if callable(default) else (lambda: default)
         self.indent = indent
         self.lock_timeout = lock_timeout
+        self.lock_stale = lock_stale
+
+    def _lock_is_stale(self) -> bool:
+        try:
+            age = time.time() - self.lock_path.stat().st_mtime
+        except OSError:
+            return False
+        return age >= self.lock_stale
+
+    def _expire_stale_lock(self) -> bool:
+        if not self._lock_is_stale():
+            return False
+        try:
+            self.lock_path.unlink()
+        except FileNotFoundError:
+            return True
+        except OSError as exc:
+            log.warning("Failed to remove stale lock %s: %s", self.lock_path, exc)
+            return False
+        log.warning("Removed stale lock file %s", self.lock_path)
+        return True
 
     def _acquire_lock(self) -> None:
         deadline = time.monotonic() + self.lock_timeout
@@ -40,6 +65,8 @@ class LockedJsonFile:
                 os.close(fd)
                 return
             except FileExistsError:
+                if self._expire_stale_lock():
+                    continue
                 if time.monotonic() >= deadline:
                     raise TimeoutError(f"Timed out acquiring lock for {self.path}")
                 time.sleep(DEFAULT_LOCK_POLL)

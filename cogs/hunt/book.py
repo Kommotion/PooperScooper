@@ -69,6 +69,8 @@ def default_state() -> dict:
         "had_global_avatar": False,
         "avatar_backup": None,
         "archive_written": False,
+        "cleanup_pending": False,
+        "pending_deletes": [],
     }
 
 
@@ -89,6 +91,7 @@ def normalize_state(raw: object) -> dict:
         "avatar_missing_logged",
         "had_global_avatar",
         "archive_written",
+        "cleanup_pending",
     ):
         state[key] = bool(raw.get(key))
     if isinstance(raw.get("schedule"), list):
@@ -121,6 +124,23 @@ def normalize_state(raw: object) -> dict:
         state["winner_message"] = dict(raw["winner_message"])
     backup = raw.get("avatar_backup")
     state["avatar_backup"] = backup if isinstance(backup, str) else None
+    pending = raw.get("pending_deletes")
+    if isinstance(pending, list):
+        refs = []
+        for item in pending:
+            if not isinstance(item, dict):
+                continue
+            try:
+                refs.append(
+                    {
+                        "channel_id": int(item["channel_id"]),
+                        "message_id": int(item["message_id"]),
+                        "kind": str(item.get("kind") or "drop"),
+                    }
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        state["pending_deletes"] = refs
     return state
 
 
@@ -541,6 +561,31 @@ class HuntBook:
         plan.deletes.extend(self.leftover_deletes())
         return False
 
+    def needs_final_cleanup(self) -> bool:
+        if not self.state.get("final_done"):
+            return False
+        if self.state.get("cleanup_pending"):
+            return True
+        return bool(self.state.get("avatar_applied")) and not bool(self.state.get("avatar_revert_attempted"))
+
+    def pending_cleanup_refs(self) -> list[DeleteRef]:
+        refs: list[DeleteRef] = []
+        for item in self.state.get("pending_deletes") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                refs.append(
+                    DeleteRef(int(item["channel_id"]), int(item["message_id"]), str(item.get("kind") or "drop"))
+                )
+            except (KeyError, TypeError, ValueError):
+                continue
+        return refs
+
+    def note_cleanup_finished(self) -> None:
+        self.state["cleanup_pending"] = False
+        self.state["pending_deletes"] = []
+        self.save()
+
     def leftover_deletes(self) -> list[DeleteRef]:
         """Drops still on the table and daily recap posts. Caught lines and the winner stay."""
         refs: list[DeleteRef] = []
@@ -620,6 +665,10 @@ class HuntBook:
     def commit_final(self, message_id: int, channel_id: int, now: datetime) -> bool:
         """Archive scores, reset the live book, and report whether the avatar should revert."""
         should_revert = bool(self.state.get("avatar_applied")) and not bool(self.state.get("avatar_revert_attempted"))
+        pending = [
+            {"channel_id": int(ref.channel_id), "message_id": int(ref.message_id), "kind": ref.kind}
+            for ref in self.leftover_deletes()
+        ]
         previous = self.state
         payload = {
             "season": self.settings.final_at.astimezone(self.settings.zone).year,
@@ -647,6 +696,8 @@ class HuntBook:
         shell["avatar_backup"] = previous.get("avatar_backup")
         shell["archive_written"] = True
         shell["winner_message"] = {"channel_id": int(channel_id), "message_id": int(message_id)}
+        shell["pending_deletes"] = pending
+        shell["cleanup_pending"] = bool(pending) or should_revert
         self.state = shell
         self.save()
         return should_revert

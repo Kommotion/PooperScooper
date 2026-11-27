@@ -215,6 +215,23 @@ def _subprocess_flags() -> int:
     return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
 
+def _local_address_port(address: str) -> int | None:
+    """Parse the port from a netstat local-address column."""
+    text = (address or "").strip()
+    if not text:
+        return None
+    if text.startswith("[") and "]:" in text:
+        text = text.rsplit(":", 1)[1]
+    elif ":" in text:
+        text = text.rsplit(":", 1)[1]
+    else:
+        return None
+    try:
+        return int(text)
+    except ValueError:
+        return None
+
+
 def _pids_listening_on_port(port: int) -> set[int]:
     """Return PIDs bound to the given TCP listen port."""
     pids: set[int] = set()
@@ -225,13 +242,15 @@ def _pids_listening_on_port(port: int) -> set[int]:
             text=True,
             creationflags=_subprocess_flags(),
         )
-        needle = f":{port}"
         for line in result.stdout.splitlines():
             upper = line.upper()
-            if needle not in line or "LISTENING" not in upper:
+            if "LISTENING" not in upper:
                 continue
             parts = line.split()
-            if not parts:
+            # Proto Local-Address Foreign-Address State PID
+            if len(parts) < 5:
+                continue
+            if _local_address_port(parts[1]) != int(port):
                 continue
             try:
                 pids.add(int(parts[-1]))

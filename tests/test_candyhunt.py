@@ -1729,14 +1729,12 @@ def test_guild_sync_is_once_per_load_and_not_global(tmp_path, caplog, monkeypatc
             await cog.cog_load()
             await cog._startup_task
         try:
-            assert bot.tree.guild_syncs == list(CANDY_GUILD_IDS)
+            assert bot.tree.guild_syncs == []
             assert bot.tree.global_syncs == 0
             assert bot.tree.copy_calls == []
-            bot.tree.guild_syncs.clear()
             cog._ensure_startup_task()
             await asyncio.sleep(0)
             assert bot.tree.guild_syncs == []
-            assert cog._guilds_synced is True
         finally:
             await _stop(cog)
             await cog.cog_unload()

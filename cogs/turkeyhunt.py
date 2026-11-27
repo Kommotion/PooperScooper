@@ -357,6 +357,8 @@ class TurkeyHunt(commands.Cog):
             log.exception("turkey test poll failed")
         if not self.live_enabled():
             return
+        if self.book.needs_final_cleanup():
+            await self._finish_final_cleanup()
         if self.book.state.get("final_done") or self.book.state.get("event_disabled"):
             return
         try:
@@ -445,6 +447,13 @@ class TurkeyHunt(commands.Cog):
             return
         try:
             message = await channel.send(recap.text, allowed_mentions=_NONE)
+        except discord.HTTPException as exc:
+            log.exception("turkey recap send failed day=%s", recap.day)
+            if getattr(exc, "status", None) == 400:
+                # Non-retryable (e.g. message too long). Leave recap_done set.
+                return
+            self.book.undo_recap(recap.day)
+            return
         except Exception:
             log.exception("turkey recap send failed day=%s", recap.day)
             self.book.undo_recap(recap.day)
@@ -461,13 +470,23 @@ class TurkeyHunt(commands.Cog):
         except Exception:
             log.exception("turkey winner send failed")
             return
-        should_revert = self.book.commit_final(int(message.id), int(channel.id), now)
-        for ref in plan.deletes:
-            if ref.message_id == int(message.id):
+        self.book.commit_final(int(message.id), int(channel.id), now)
+        await self._finish_final_cleanup()
+
+    async def _finish_final_cleanup(self) -> None:
+        """Finish leftover deletes and avatar revert after the winner post."""
+        winner = self.book.state.get("winner_message") or {}
+        winner_id = winner.get("message_id")
+        for ref in self.book.pending_cleanup_refs():
+            if winner_id is not None and ref.message_id == int(winner_id):
                 continue
             await self.safe_delete(ref)
+        should_revert = bool(self.book.state.get("avatar_applied")) and not bool(
+            self.book.state.get("avatar_revert_attempted")
+        )
         if should_revert:
             await self.revert_avatar()
+        self.book.note_cleanup_finished()
 
     def _skip_channel(self, channel_id: int, name: str) -> bool:
         try:

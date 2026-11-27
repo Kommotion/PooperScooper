@@ -110,9 +110,6 @@ async def check_admin_or_illuminaughty(ctx: commands.Context) -> bool:
     for role in roles:
         if getattr(role, "id", None) == MTS_ILLUMINAUGHTY_ROLE_ID:
             return True
-        role_name = getattr(role, "name", None)
-        if isinstance(role_name, str) and role_name.casefold() == "illuminaughty":
-            return True
     return False
 
 

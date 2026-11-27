@@ -9,12 +9,14 @@ acknowledges the interaction and posts the payload.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
+from urllib.parse import urlparse
 
 import aiohttp
 import discord
@@ -139,7 +141,10 @@ def _mutate_usage(mutator, path: Path | None = None) -> dict[str, list[int]]:
     store = _usage_store(path)
     try:
         return store.update(lambda data: mutator(_normalize_usage(data)))
-    except (UnicodeError, OSError, TimeoutError, json.JSONDecodeError) as exc:
+    except TimeoutError:
+        log.warning("Grok usage file %s is locked; leaving existing usage unchanged.", store.path)
+        raise
+    except (UnicodeError, OSError, json.JSONDecodeError) as exc:
         log.warning("Grok usage file %s is unusable (%s); starting empty.", store.path, exc)
         users = mutator({})
         try:
@@ -206,7 +211,11 @@ async def grok_slash_allowed(interaction: discord.Interaction) -> bool:
         raise GrokCommandDenied(_OWNER_ONLY)
     if not _has_menace_role(interaction.user):
         raise GrokCommandDenied(_MENACE_ROLE_REQUIRED)
-    _stamps, frees_at = grok_uses_and_block(int(interaction.user.id))
+    try:
+        _stamps, frees_at = await asyncio.to_thread(grok_uses_and_block, int(interaction.user.id))
+    except TimeoutError as exc:
+        log.warning("Grok usage lock timed out: %s", exc)
+        raise GrokCommandDenied("Grok is busy right now. Please try again in a moment.") from exc
     if frees_at is not None:
         raise GrokCommandDenied(_limit_message(frees_at))
     return True
@@ -405,10 +414,17 @@ async def _build_payload(
     return payload
 
 
-def _safe_error_text(exc: BaseException, secret: str) -> str:
+def _safe_error_text(exc: BaseException, secret: str, url: str = "") -> str:
     text = str(exc).strip() or "The Grok webhook request failed."
     if secret:
         text = text.replace(secret, "***")
+    if url:
+        text = text.replace(url, "***")
+        parsed = urlparse(url)
+        if parsed.netloc:
+            text = text.replace(parsed.netloc, "***")
+        if parsed.path and parsed.path not in {"", "/"}:
+            text = text.replace(parsed.path, "***")
     if len(text) > 1800:
         text = text[:1797] + "..."
     return text
@@ -452,6 +468,7 @@ async def _deliver(
     # becomes deferred_message_update and leaves no @original to edit.
     await interaction.response.defer(thinking=True)
     secret = ""
+    url = ""
     try:
         url, secret, headers = _webhook_request()
         payload = await _build_payload(
@@ -486,7 +503,7 @@ async def _deliver(
             except Exception as exc:
                 log.warning("Failed to record Grok usage: %s", exc)
     except Exception as exc:
-        message = _safe_error_text(exc, secret)
+        message = _safe_error_text(exc, secret, url=url)
         log.warning("Grok webhook request failed: %s", message)
         await _dismiss_and_report(interaction, message)
 
@@ -507,7 +524,7 @@ async def _maybe_record_grok_use(interaction: discord.Interaction) -> None:
     when = getattr(interaction, "created_at", None)
     if not isinstance(when, datetime):
         when = datetime.now(timezone.utc)
-    record_grok_use(int(user_id), when)
+    await asyncio.to_thread(record_grok_use, int(user_id), when)
 
 
 def _record_grok_ref(interaction: discord.Interaction) -> None:

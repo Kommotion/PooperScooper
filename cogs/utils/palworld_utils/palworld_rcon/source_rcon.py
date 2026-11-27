@@ -1,15 +1,18 @@
 """Utility for server administration via source rcon."""
 
+from __future__ import annotations
+
+import asyncio
 import socket
 import struct
 import time
-import asyncio
-
 from dataclasses import dataclass
+from enum import Enum
 
 from loguru import logger
 
-from enum import Enum
+SOCKET_TIMEOUT = 10.0
+MAX_PACKET_SIZE = 4096 * 16
 
 
 class RCONPacketType(Enum):
@@ -32,29 +35,65 @@ class RconPacket:
 
     def pack(self):
         body_encoded = (
-                self.body.encode("ascii") + self.terminator
+            self.body.encode("ascii") + self.terminator
         )  # The packet body field is a null-terminated string encoded in ASCII
-        self.size = (
-                len(body_encoded) + 10
-        )  # Only value that can change is the length of the body, so do len(body) + 10.
+        # size is the number of bytes after the size field: id + type + body + 2 nulls.
+        self.size = 8 + len(body_encoded) + 1
         return (
-                struct.pack("<iii", self.size, self.id, self.type.value)
-                + body_encoded
-                + self.terminator
+            struct.pack("<iii", self.size, self.id, self.type.value)
+            + body_encoded
+            + self.terminator
         )
 
     @staticmethod
     def unpack(packet: bytes):
-        if len(packet) < RconPacket.RCON_PACKET_HEADER_LENGTH:
+        """Parse one Source RCON packet, framed on the little-endian size field."""
+        if len(packet) < 4:
             return RconPacket(size=None, id=None, type=None, body="Invalid packet")
+        size = struct.unpack("<i", packet[:4])[0]
+        needed = 4 + size
+        if size < 10 or len(packet) < needed:
+            return RconPacket(size=None, id=None, type=None, body="Invalid packet")
+        request_id, typ = struct.unpack("<ii", packet[4:12])
+        body_bytes = packet[12:needed - 2]
+        body = body_bytes.split(b"\x00", 1)[0].decode("utf-8", errors="replace")
+        return RconPacket(size=size, id=request_id, type=typ, body=body)
 
-        size, request_id, type = struct.unpack(
-            "<iii", packet[: RconPacket.RCON_PACKET_HEADER_LENGTH]
-        )
-        body = packet[
-               RconPacket.RCON_PACKET_HEADER_LENGTH: -RconPacket.RCON_PACKET_TERMINATOR_LENGTH
-               ].decode("utf-8", errors="replace")
-        return RconPacket(size=size, id=request_id, type=type, body=body)
+    @staticmethod
+    def iter_packets(buffer: bytes) -> list["RconPacket"]:
+        """Split a concatenated buffer into framed packets."""
+        packets: list[RconPacket] = []
+        offset = 0
+        while offset + 4 <= len(buffer):
+            size = struct.unpack("<i", buffer[offset:offset + 4])[0]
+            needed = 4 + size
+            if size < 10 or offset + needed > len(buffer):
+                break
+            packets.append(RconPacket.unpack(buffer[offset:offset + needed]))
+            offset += needed
+        return packets
+
+
+def _recv_exact(sock: socket.socket, length: int) -> bytes:
+    chunks = b""
+    while len(chunks) < length:
+        part = sock.recv(length - len(chunks))
+        if not part:
+            break
+        chunks += part
+    return chunks
+
+
+def receive_packet(sock: socket.socket) -> bytes:
+    """Read one size-framed Source RCON packet from the socket."""
+    header = _recv_exact(sock, 4)
+    if len(header) < 4:
+        return header
+    size = struct.unpack("<i", header)[0]
+    if size < 10 or size > MAX_PACKET_SIZE:
+        return header
+    rest = _recv_exact(sock, size)
+    return header + rest
 
 
 class SourceRcon:
@@ -65,19 +104,26 @@ class SourceRcon:
 
         self.AUTH_FAILED_RESPONSE = -1
 
+    def _packet_type_value(self, packet: RconPacket):
+        typ = packet.type
+        if isinstance(typ, RCONPacketType):
+            return typ.value
+        return typ
+
     async def create_packet(
-            self,
-            command: str,
-            request_id: int = 1,
-            type: RCONPacketType = RCONPacketType.SERVERDATA_EXECCOMMAND,
-    ) -> RconPacket:
+        self,
+        command: str,
+        request_id: int = 1,
+        type: RCONPacketType = RCONPacketType.SERVERDATA_EXECCOMMAND,
+    ) -> bytes:
         packet = RconPacket(id=request_id, type=type, body=command)
         final_packet = packet.pack()
 
         logger.debug(f"Final packet: {final_packet}")
         return final_packet
 
-    async def receive_all(self, sock: socket.socket, bytes_in: int = 4096) -> bytes:
+    def _receive_all_sync(self, sock: socket.socket, bytes_in: int = 4096) -> bytes:
+        # Kept for compatibility; framed receive is preferred.
         response = b""
         while True:
             try:
@@ -92,64 +138,93 @@ class SourceRcon:
                 break
         return response
 
+    async def receive_all(self, sock: socket.socket, bytes_in: int = 4096) -> bytes:
+        return await asyncio.to_thread(self._receive_all_sync, sock, bytes_in)
+
+    def _check_auth_response_sync(self, auth_response_packet: bytes) -> bool:
+        packets = RconPacket.iter_packets(auth_response_packet)
+        if not packets:
+            packets = [RconPacket.unpack(auth_response_packet)]
+        for unpacked_packet in packets:
+            if unpacked_packet.size is None:
+                continue
+            if self._packet_type_value(unpacked_packet) != RCONPacketType.SERVERDATA_AUTH_RESPONSE.value:
+                continue
+            return unpacked_packet.id != self.AUTH_FAILED_RESPONSE
+        logger.error("Invalid response or wrong packet type.")
+        return False
+
     async def check_auth_response(self, auth_response_packet: bytes) -> bool:
-        unpacked_packet = RconPacket.unpack(auth_response_packet)
+        return self._check_auth_response_sync(auth_response_packet)
 
-        if (
-                unpacked_packet.size is None
-                or unpacked_packet.type != RCONPacketType.SERVERDATA_AUTH_RESPONSE.value
-        ):
-            logger.error("Invalid response or wrong packet type.")
-            return False
+    def _auth_to_rcon_sync(self, sock: socket.socket) -> bool:
+        logger.debug("Authenticating to server rcon before sending command.")
+        packet = RconPacket(id=1, type=RCONPacketType.SERVERDATA_AUTH, body=self.RCON_PASSWORD)
+        sock.sendall(packet.pack())
 
-        return unpacked_packet.id != self.AUTH_FAILED_RESPONSE
+        collected = b""
+        for _ in range(8):
+            raw = receive_packet(sock)
+            if not raw:
+                break
+            collected += raw
+            if self._check_auth_response_sync(collected):
+                logger.debug("rcon authentication successful.")
+                return True
+            packets = RconPacket.iter_packets(collected)
+            for item in packets:
+                if (
+                    item.size is not None
+                    and self._packet_type_value(item) == RCONPacketType.SERVERDATA_AUTH_RESPONSE.value
+                    and item.id == self.AUTH_FAILED_RESPONSE
+                ):
+                    logger.error("rcon authentication failed.")
+                    return False
+        logger.error("rcon authentication failed.")
+        return False
 
     async def auth_to_rcon(self, socket: socket.socket) -> bool:
-        # Create and send rcon authentication packer
-        logger.debug("Authenticating to server rcon before sending command.")
-        auth_packet = await self.create_packet(
-            self.RCON_PASSWORD, type=RCONPacketType.SERVERDATA_AUTH
-        )
-        socket.sendall(auth_packet)
+        return await asyncio.to_thread(self._auth_to_rcon_sync, socket)
 
-        # Get and parse rcon authentication response
-        auth_response = await self.receive_all(socket)
-        if await self.check_auth_response(auth_response):
-            logger.debug("rcon authentication successful.")
-            return True
-        else:
-            logger.error("rcon authentication failed.")
-            return False
-
-    async def establish_connection(self, socket: socket.socket) -> bool:
+    def _establish_connection_sync(self, sock: socket.socket) -> bool:
         tries = 0
         max_tries = 5
         while tries < max_tries:
             try:
-                socket.connect((self.SERVER_IP, self.RCON_PORT))
+                sock.settimeout(SOCKET_TIMEOUT)
+                sock.connect((self.SERVER_IP, self.RCON_PORT))
                 logger.debug("Socket connection successful.")
                 return True
             except Exception as e:
                 logger.error(f"Failed to connect to socket. Error: {e}")
                 tries += 1
-                await asyncio.sleep(1)
+                if tries < max_tries:
+                    # This sync helper is always run in a worker thread.
+                    time.sleep(1)
         return False
 
-    async def execute_command(self, socket: socket.socket, command: str) -> str:
-        command_packet = await self.create_packet(command)
-        socket.sendall(command_packet)
+    async def establish_connection(self, socket: socket.socket) -> bool:
+        return await asyncio.to_thread(self._establish_connection_sync, socket)
 
-        response = await self.receive_all(socket)
-        unpacked_packet = RconPacket.unpack(response)
+    def _execute_command_sync(self, sock: socket.socket, command: str) -> str:
+        packet = RconPacket(id=1, type=RCONPacketType.SERVERDATA_EXECCOMMAND, body=command)
+        sock.sendall(packet.pack())
+        raw = receive_packet(sock)
+        unpacked_packet = RconPacket.unpack(raw)
         logger.debug(f"Command response: {unpacked_packet.body}")
         return unpacked_packet.body
 
-    async def _send_command(self, command: str, args: list = []) -> str:
-        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
-            if not await self.establish_connection(s):
+    async def execute_command(self, socket: socket.socket, command: str) -> str:
+        return await asyncio.to_thread(self._execute_command_sync, socket, command)
+
+    def _send_command_sync(self, command: str, args: list | None = None) -> str:
+        args = args or []
+        with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as sock:
+            sock.settimeout(SOCKET_TIMEOUT)
+            if not self._establish_connection_sync(sock):
                 return "Failed to establish connection."
 
-            if not await self.auth_to_rcon(s):
+            if not self._auth_to_rcon_sync(sock):
                 return "Authentication failed. not running command."
 
             # if command == "broadcast", replace spaces with \x1F in args[0](broadcast message string expected) to create fake spaces.
@@ -159,7 +234,10 @@ class SourceRcon:
                 command = command + " " + " ".join(args)
 
             logger.debug(f"Sending command: {command}")
-            return await self.execute_command(s, command)
+            return self._execute_command_sync(sock, command)
+
+    async def _send_command(self, command: str, args: list = []) -> str:
+        return await asyncio.to_thread(self._send_command_sync, command, args)
 
     async def send_command(self, command: str, args: list = []) -> str:
         tries = 0
@@ -167,7 +245,17 @@ class SourceRcon:
         response = None
 
         while tries < max_tries:
-            response = await self._send_command(command, args)
+            try:
+                response = await asyncio.wait_for(
+                    self._send_command(command, args),
+                    timeout=SOCKET_TIMEOUT * 8,
+                )
+            except asyncio.TimeoutError:
+                logger.debug("rcon command timed out. Retrying in 5 seconds")
+                await asyncio.sleep(5)
+                tries += 1
+                response = "Failed to establish connection."
+                continue
             if response == "Failed to establish connection.":
                 logger.debug("Failed to establish connection. Retrying in 5 seconds")
                 await asyncio.sleep(5)

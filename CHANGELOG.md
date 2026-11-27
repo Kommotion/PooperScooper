@@ -4,6 +4,26 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.10 — 2026-11-26
+
+### New stuff
+
+- Turkey hunt daily recaps stay under Discord's 2,000-character limit, with a short note if some catches are omitted, and a bad request no longer kicks off a retry loop.
+- Image generation recovers from unknown models, empty outputs, and worker hiccups instead of stalling.
+- Music reconnects more cleanly, and the local Lavalink port check no longer mistakes `:23330` for `:2333`.
+- Birthday announcements keep going if one send fails, and the day's state still gets saved.
+- Bingo card generation no longer blocks the bot, and two cards at once won't smash into each other.
+
+### Background
+
+- Palworld RCON I/O runs off the event loop with a timeout, plus proper packet framing and two-packet auth.
+- Weekly stats roll back a failed `COMMIT`, wrap the flush loop, and use SQLite WAL.
+- Birthday and gametime writes use snapshots/deepcopies; the birthday hourly loop is cancelled on unload; Feb 29 leap-year validation and guild-only/DM guards are fixed; gametime global reset is owner-only.
+- Candy hunt no longer auto-syncs the guild command tree on load.
+- `/grok` error text redacts webhook URL host and path; `json_store` expires stale locks after 30s and lock waits stay off the event loop so a timeout cannot wipe weekly usage.
+- Turkey hunt persists pending deletes and cleanup across ticks, and final avatar revert only runs after the hunt is actually over.
+- Admin access checks use role IDs only.
+
 ## v2.8.9 — 2026-11-26
 
 ### New stuff

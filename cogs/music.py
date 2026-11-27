@@ -1194,7 +1194,9 @@ class Music(Cog):
         return False
 
     def _lavalink_ready(self) -> bool:
-        return bool(wavelink.Pool.nodes)
+        from cogs.utils.lavalink_client import lavalink_is_ready
+
+        return lavalink_is_ready()
 
     def _get_player(self, guild: discord.Guild) -> wavelink.Player | None:
         vc = guild.voice_client
