@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
@@ -66,6 +66,7 @@ class CardNames:
     channels: dict[int, str]
     users: dict[int, str]
     emojis: dict[str, str]
+    avatars: dict[int, bytes] = field(default_factory=dict)
 
 
 def _load_font(size: int) -> ImageFont.ImageFont:
@@ -116,7 +117,8 @@ def _coerce_names(names: CardNames | dict | None) -> CardNames:
     channels = {int(key): str(value) for key, value in (names.get("channels") or {}).items()}
     users = {int(key): str(value) for key, value in (names.get("users") or {}).items()}
     emojis = {str(key): str(value) for key, value in (names.get("emojis") or {}).items()}
-    return CardNames(channels, users, emojis)
+    avatars = {int(key): bytes(value) for key, value in (names.get("avatars") or {}).items() if value}
+    return CardNames(channels, users, emojis, avatars)
 
 
 def _fit(text: str, font: ImageFont.ImageFont, width: int) -> str:

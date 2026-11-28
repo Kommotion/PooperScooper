@@ -1,16 +1,18 @@
 """Weekly stats card for enabled servers.
 
-Tracks aggregate counters and this week's active members only.
-Message text, prompts, and per-person totals are not stored. The card posts
-once a week. The first time an enabled guild has no posted week, the latest
-week that is already due is recorded as a baseline and nothing is posted.
-The week still in progress posts at the next scheduled time. After that, a
-missed Sunday is caught up once.
+Tracks aggregate counters, this week's active members, and per-member activity
+counts (messages with a 30 s cooldown, reactions given, and voice minutes).
+Message text and prompts are never stored. The card posts once a week. The
+first time an enabled guild has no posted week, the latest week that is already
+due is recorded as a baseline and nothing is posted. The week still in progress
+posts at the next scheduled time. After that, a missed Sunday is caught up
+once.
 """
 
 from __future__ import annotations
 
 import logging
+import unicodedata
 from dataclasses import dataclass
 from datetime import datetime
 from io import BytesIO
@@ -244,6 +246,7 @@ class WeeklyStats(commands.Cog):
 
     async def cog_load(self) -> None:
         self._ensure_message_emoji_live_at()
+        self._ensure_member_message_live_at()
         self._start_loops()
 
     def _ensure_message_emoji_live_at(self) -> None:
@@ -252,6 +255,13 @@ class WeeklyStats(commands.Cog):
             if not cfg.enabled:
                 continue
             self.store.ensure_message_emoji_live_at(int(guild_id), now)
+
+    def _ensure_member_message_live_at(self) -> None:
+        now = self._now()
+        for guild_id, cfg in list(self.guilds.items()):
+            if not cfg.enabled:
+                continue
+            self.store.ensure_member_message_live_at(int(guild_id), now)
 
     def cog_unload(self) -> None:
         self.flush_loop.cancel()
@@ -358,7 +368,18 @@ class WeeklyStats(commands.Cog):
         guild_id = getattr(payload, "guild_id", None)
         if not self._enabled(guild_id):
             return
+        user_id = getattr(payload, "user_id", None)
         member = getattr(payload, "member", None)
+        if member is None and user_id is not None:
+            guild = self._guild(int(guild_id))
+            if guild is not None:
+                getter = getattr(guild, "get_member", None)
+                if callable(getter):
+                    member = getter(int(user_id))
+            if member is None:
+                user_getter = getattr(self.bot, "get_user", None)
+                if callable(user_getter):
+                    member = user_getter(int(user_id))
         if member is not None and getattr(member, "bot", False):
             return
         emoji = getattr(payload, "emoji", None)
@@ -376,7 +397,7 @@ class WeeklyStats(commands.Cog):
         when = self._now()
         self.store.record_reaction(
             int(guild_id),
-            getattr(payload, "user_id", None),
+            user_id,
             key,
             name=name,
             is_custom=is_custom,
@@ -623,10 +644,98 @@ class WeeklyStats(commands.Cog):
             emojis[row.emoji_key] = row.name
         return CardNames(channels, {}, emojis)
 
-    async def _send_card(self, destination, stats, names: CardNames, guild_name: str) -> None:
+    async def _resolve_member_identities(self, guild, stats, names: CardNames) -> None:
+        """Resolve display names and 64px static PNG avatars for leaderboard members.
+
+        Names and avatars are passed only to the card renderer and never stored.
+        """
+        if names is None:
+            return
+        user_ids: list[int] = []
+        seen: set[int] = set()
+        for attr in (
+            "top_active_members",
+            "top_active_members_all_time",
+            "top_voice_members",
+            "top_voice_members_all_time",
+        ):
+            for row in getattr(stats, attr, ()) or ():
+                raw_id = getattr(row, "user_id", None)
+                if raw_id is None:
+                    continue
+                try:
+                    uid = int(raw_id)
+                except (TypeError, ValueError):
+                    continue
+                if uid in seen:
+                    continue
+                seen.add(uid)
+                user_ids.append(uid)
+                if len(user_ids) >= 40:
+                    break
+            if len(user_ids) >= 40:
+                break
+
+        for uid in user_ids:
+            member = None
+            if guild is not None:
+                getter = getattr(guild, "get_member", None)
+                if callable(getter):
+                    member = getter(uid)
+                if member is None:
+                    fetcher = getattr(guild, "fetch_member", None)
+                    if callable(fetcher):
+                        try:
+                            member = await fetcher(uid)
+                        except (discord.NotFound, discord.HTTPException, AttributeError):
+                            member = None
+
+            raw_name = None
+            asset = None
+            if member is not None:
+                raw_name = (
+                    getattr(member, "display_name", None)
+                    or getattr(member, "global_name", None)
+                    or getattr(member, "name", None)
+                )
+                asset = getattr(member, "guild_avatar", None) or getattr(member, "display_avatar", None)
+            else:
+                user = None
+                user_getter = getattr(self.bot, "get_user", None)
+                if callable(user_getter):
+                    user = user_getter(uid)
+                if user is None:
+                    user_fetcher = getattr(self.bot, "fetch_user", None)
+                    if callable(user_fetcher):
+                        try:
+                            user = await user_fetcher(uid)
+                        except (discord.NotFound, discord.HTTPException, AttributeError):
+                            user = None
+                if user is not None:
+                    raw_name = getattr(user, "global_name", None) or getattr(user, "name", None)
+                    asset = getattr(user, "display_avatar", None)
+
+            names.users[uid] = _clean_member_name(raw_name)
+            if asset is not None:
+                try:
+                    data = await asset.with_size(64).with_format("png").read()
+                    if data:
+                        names.avatars[uid] = bytes(data)
+                except Exception:
+                    pass
+
+    async def _send_card(self, destination, stats, names: CardNames, guild_name: str, *, guild=None) -> None:
         import asyncio
 
         from cogs.utils.emoji_cache import prefetch
+
+        if guild is None:
+            guild_id = getattr(stats, "guild_id", None)
+            if guild_id is not None:
+                guild = self._guild(int(guild_id))
+            if guild is None:
+                guild = getattr(destination, "guild", None)
+        await self._resolve_member_identities(guild, stats, names)
 
         custom_rows = []
         for attr in (
@@ -700,7 +809,7 @@ class WeeklyStats(commands.Cog):
         names = self._card_names(guild, stats)
         guild_name = str(getattr(guild, "name", None) or guild_id)
         try:
-            await self._send_card(channel, stats, names, guild_name)
+            await self._send_card(channel, stats, names, guild_name, guild=guild)
         except Exception:
             log.exception("weekly stats post failed for guild %s week %s", guild_id, due.isoformat())
             return False
@@ -761,7 +870,53 @@ class WeeklyStats(commands.Cog):
         )
         names = self._card_names(guild, stats)
         guild_name = str(getattr(guild, "name", None) or target)
-        await self._send_card(ctx, stats, names, guild_name)
+        await self._send_card(ctx, stats, names, guild_name, guild=guild)
+
+    @commands.command(name="statswipe")
+    @commands.is_owner()
+    async def statswipe(
+        self,
+        ctx: commands.Context,
+        user: discord.User,
+        guild_id: int | None = None,
+    ) -> None:
+        """Owner-only. Delete stored per-member activity rows for one user."""
+        target = int(guild_id) if guild_id is not None else getattr(getattr(ctx, "guild", None), "id", None)
+        if target is None:
+            await ctx.send("Pass a guild id.", allowed_mentions=discord.AllowedMentions.none())
+            return
+        uid = int(user.id)
+        removed = self.store.wipe_member(target, uid)
+        guild = self._guild(target)
+        if guild is None and getattr(getattr(ctx, "guild", None), "id", None) == target:
+            guild = ctx.guild
+        guild_name = str(getattr(guild, "name", None) or target)
+        display_name = str(getattr(user, "display_name", None) or getattr(user, "name", None) or uid)
+        if removed == 0:
+            content = f"No per-member activity rows found for {display_name} (`{uid}`) in {guild_name}."
+        else:
+            row_word = "row" if removed == 1 else "rows"
+            content = (
+                f"Wiped activity stats for {display_name} (`{uid}`) in {guild_name}: "
+                f"{removed} {row_word} removed."
+            )
+        await ctx.send(content, allowed_mentions=discord.AllowedMentions.none())
+
+
+def _clean_member_name(raw: str | None) -> str:
+    """Strip control characters and collapse whitespace for card rendering."""
+    if raw is None:
+        return "Former member"
+    chars: list[str] = []
+    for ch in str(raw):
+        if ch.isspace():
+            chars.append(" ")
+            continue
+        if unicodedata.category(ch) == "Cc":
+            continue
+        chars.append(ch)
+    cleaned = " ".join("".join(chars).split())
+    return cleaned or "Former member"
 
 
 def _voice_occupants(guild):

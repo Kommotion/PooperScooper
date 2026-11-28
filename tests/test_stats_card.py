@@ -292,3 +292,14 @@ def test_emoji_draw_falls_back_when_the_emoji_font_fails(tmp_path, monkeypatch):
     monkeypatch.setattr(ImageDraw.ImageDraw, "text", boom)
     stats = _sample_stats(tmp_path)
     _open_png(render_stats_card(stats, _sample_names(), "Menaces to Sobriety"))
+
+
+def test_card_names_avatars_default_and_dict_coercion():
+    positional = CardNames({1: "general"}, {7: "Ada"}, {"111": "spark"})
+    assert positional.avatars == {}
+    with_avatars = CardNames({1: "general"}, {7: "Ada"}, {}, {7: b"pngbytes"})
+    assert with_avatars.avatars == {7: b"pngbytes"}
+    coerced = stats_card._coerce_names(
+        {"channels": {1: "general"}, "users": {7: "Ada"}, "emojis": {}, "avatars": {"7": b"abc"}}
+    )
+    assert coerced.avatars == {7: b"abc"}

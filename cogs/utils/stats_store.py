@@ -1,9 +1,13 @@
-"""Aggregate weekly stats. No message text, prompts, or per-person totals.
+"""Weekly stats store. Counts only — never message text or prompts.
 
 Counters live in an in-memory buffer until ``flush`` writes every pending
 delta in one transaction. Weekly columns reset in ``close_week``. All-time
 columns do not. This week's active-member list is cleared with the week.
-Channel, emoji, voice, and heatmap totals have no user id.
+
+Per-member counts are stored in ``member_activity``: messages (with a 30 s
+cooldown), reactions given, and voice minutes. Channel, emoji, voice-channel,
+and heatmap totals have no user id, and closed-week snapshots/card payloads
+never contain user ids.
 """
 
 from __future__ import annotations
@@ -24,6 +28,7 @@ TOP_N = 10
 COMMAND_LIMIT = 5
 DEAD_LIMIT = 15
 IMAGE_TOP_N = 5
+MEMBER_MESSAGE_COOLDOWN_S = 30
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS channel_messages (
@@ -164,6 +169,25 @@ CREATE TABLE IF NOT EXISTS message_emoji_meta (
     guild_id INTEGER PRIMARY KEY,
     live_at TEXT
 );
+CREATE TABLE IF NOT EXISTS member_activity (
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    metric TEXT NOT NULL,
+    weekly INTEGER NOT NULL DEFAULT 0,
+    all_time INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, user_id, metric)
+);
+CREATE TABLE IF NOT EXISTS member_message_span (
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    low_id INTEGER NOT NULL,
+    high_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, channel_id, low_id)
+);
+CREATE TABLE IF NOT EXISTS member_message_meta (
+    guild_id INTEGER PRIMARY KEY,
+    live_at TEXT
+);
 """
 
 _ZERO_TABLES = (
@@ -176,6 +200,7 @@ _ZERO_TABLES = (
     "voice_heatmap",
     "imagegen_counts",
     "imagegen_totals",
+    "member_activity",
 )
 
 
@@ -237,6 +262,18 @@ class DimCount:
     key: str
     weekly: int
     all_time: int
+
+
+@dataclass(frozen=True)
+class MemberCount:
+    user_id: int
+    messages: int
+    reactions: int
+    voice_minutes: int
+
+    @property
+    def activity(self) -> int:
+        return self.messages + self.reactions
 
 
 @dataclass(frozen=True)
@@ -326,6 +363,10 @@ class WeeklyStats:
     top_commands_all_time: tuple[CommandCount, ...] = ()
     bottom_commands_all_time: tuple[CommandCount, ...] = ()
     top_voice_channels_all_time: tuple[ChannelCount, ...] = ()
+    top_active_members: tuple[MemberCount, ...] = ()
+    top_active_members_all_time: tuple[MemberCount, ...] = ()
+    top_voice_members: tuple[MemberCount, ...] = ()
+    top_voice_members_all_time: tuple[MemberCount, ...] = ()
 
     @property
     def week_end(self) -> date:
@@ -361,6 +402,7 @@ class _Buffer:
         self.voice_heatmap: dict[tuple[int, int, int, bool], int] = {}
         self.imagegen: dict[tuple[int, str, str, bool], int] = {}
         self.imagegen_totals: dict[tuple[int, str, bool], float] = {}
+        self.members: dict[tuple[int, int, str, bool], int] = {}
         self.active: set[tuple[int, int]] = set()
 
     def empty(self) -> bool:
@@ -374,6 +416,7 @@ class _Buffer:
             or self.voice_heatmap
             or self.imagegen
             or self.imagegen_totals
+            or self.members
             or self.active
         )
 
@@ -448,6 +491,18 @@ class _Buffer:
     def add_imagegen_total(self, guild_id: int, metric: str, amount: float, *, weekly: bool = True) -> None:
         key = (guild_id, metric, bool(weekly))
         self.imagegen_totals[key] = self.imagegen_totals.get(key, 0.0) + amount
+
+    def add_member(
+        self,
+        guild_id: int,
+        user_id: int,
+        metric: str,
+        amount: int = 1,
+        *,
+        weekly: bool = True,
+    ) -> None:
+        key = (int(guild_id), int(user_id), str(metric), bool(weekly))
+        self.members[key] = self.members.get(key, 0) + int(amount)
 
     def add_active(self, guild_id: int, user_id: int) -> None:
         self.active.add((guild_id, user_id))
@@ -547,6 +602,8 @@ class StatsStore:
         # Earlier builds stored per-person totals. Drop that table if it is still here.
         self._conn.execute("DROP TABLE IF EXISTS user_counters")
         self._buffer = _Buffer()
+        # (guild_id, user_id) -> aware datetime of last counted member message.
+        self._last_member_message: dict[tuple[int, int], datetime] = {}
 
     def _migrate_command_counts(self) -> None:
         """Add app_id to command_counts. Prefix rows are this bot. Old slash stays untagged."""
@@ -613,8 +670,11 @@ class StatsStore:
     def record_message(self, guild_id: int, channel_id: int, user_id: int, when: datetime) -> bool:
         """Count one message toward the channel total and the activity heatmap.
 
-        Every message counts. The author is marked active when the week is open.
-        Returns True.
+        Every message counts toward channels, heatmap, and weekly active members.
+        The member's ``messages`` counter increments only when at least
+        ``MEMBER_MESSAGE_COOLDOWN_S`` seconds have elapsed since their last
+        counted message in this guild (older out-of-order timestamps do not
+        count). Returns True.
         """
         guild_id = int(guild_id)
         channel_id = int(channel_id)
@@ -626,6 +686,11 @@ class StatsStore:
         self._buffer.add_heatmap(guild_id, local.weekday(), local.hour, 1, weekly=weekly)
         if weekly:
             self._buffer.add_active(guild_id, user_id)
+        key = (guild_id, user_id)
+        last = self._last_member_message.get(key)
+        if last is None or (when - last) >= timedelta(seconds=MEMBER_MESSAGE_COOLDOWN_S):
+            self._last_member_message[key] = when
+            self._buffer.add_member(guild_id, user_id, "messages", 1, weekly=weekly)
         return True
 
     def record_reaction(
@@ -646,9 +711,12 @@ class StatsStore:
         self._buffer.add_reaction(guild_id, key, label, bool(is_custom), 1, weekly=weekly)
         local = when.astimezone(LA)
         self._buffer.add_heatmap(guild_id, local.weekday(), local.hour, 1, weekly=weekly)
-        if not weekly or user_id is None:
+        if user_id is None:
             return
-        self._buffer.add_active(guild_id, int(user_id))
+        uid = int(user_id)
+        self._buffer.add_member(guild_id, uid, "reactions", 1, weekly=weekly)
+        if weekly:
+            self._buffer.add_active(guild_id, uid)
 
     def record_message_emoji(
         self,
@@ -718,9 +786,11 @@ class StatsStore:
     ) -> int:
         """Add whole minutes for a closed voice session. Returns minutes stored.
 
-        Channel minutes and the voice heatmap always count. ``user_id`` is the
-        in-memory session owner and is not stored. Voice time does not mark a
-        member active: active members are people who posted or reacted.
+        Channel minutes and the voice heatmap always count. When ``user_id`` is
+        provided, the same open/closed minute split is also added to that
+        member's ``voice_minutes`` counter in ``member_activity``. Voice time
+        does not mark a member active: active members are people who posted or
+        reacted.
         """
         parts = split_voice_minutes(start, end)
         total = sum(minutes for _, _, minutes in parts)
@@ -742,6 +812,12 @@ class StatsStore:
             self._buffer.add_voice_channel(guild_id, channel_id, open_minutes, weekly=True)
         if closed_minutes:
             self._buffer.add_voice_channel(guild_id, channel_id, closed_minutes, weekly=False)
+        if user_id is not None:
+            uid = int(user_id)
+            if open_minutes:
+                self._buffer.add_member(guild_id, uid, "voice_minutes", open_minutes, weekly=True)
+            if closed_minutes:
+                self._buffer.add_member(guild_id, uid, "voice_minutes", closed_minutes, weekly=False)
         return total
 
     def record_imagegen(
@@ -798,6 +874,29 @@ class StatsStore:
         with self._transaction():
             self._write_buffer(self._buffer)
         self._buffer.clear()
+
+    def wipe_member(self, guild_id: int, user_id: int) -> int:
+        """Delete one member's per-user rows in a guild and forget their cooldown.
+
+        Flushes pending deltas first so aggregate totals are preserved and any
+        buffered per-user rows for this member are removed cleanly. Returns the
+        number of rows deleted across ``member_activity`` and ``active_members``.
+        """
+        guild_id = int(guild_id)
+        user_id = int(user_id)
+        self.flush()
+        self._last_member_message.pop((guild_id, user_id), None)
+        with self._transaction():
+            cur1 = self._conn.execute(
+                "DELETE FROM member_activity WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            cur2 = self._conn.execute(
+                "DELETE FROM active_members WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            removed = int(cur1.rowcount or 0) + int(cur2.rowcount or 0)
+        return removed
 
     def backfill_spans(self, guild_id: int, channel_id: int) -> list[tuple[int, int]]:
         rows = self._conn.execute(
@@ -856,6 +955,44 @@ class StatsStore:
                 (guild_id, moment.isoformat()),
             )
         stored = self.recorded_message_emoji_live_at(guild_id)
+        return stored if stored is not None else moment
+
+    def member_message_spans(self, guild_id: int, channel_id: int) -> list[tuple[int, int]]:
+        rows = self._conn.execute(
+            """
+            SELECT low_id, high_id FROM member_message_span
+            WHERE guild_id = ? AND channel_id = ?
+            ORDER BY low_id
+            """,
+            (int(guild_id), int(channel_id)),
+        ).fetchall()
+        return [(int(row["low_id"]), int(row["high_id"])) for row in rows]
+
+    def recorded_member_message_live_at(self, guild_id: int) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT live_at FROM member_message_meta WHERE guild_id = ?",
+            (int(guild_id),),
+        ).fetchone()
+        if row is None or not row["live_at"]:
+            return None
+        parsed = datetime.fromisoformat(str(row["live_at"]))
+        return _as_aware(parsed)
+
+    def ensure_member_message_live_at(self, guild_id: int, when: datetime) -> datetime:
+        guild_id = int(guild_id)
+        existing = self.recorded_member_message_live_at(guild_id)
+        if existing is not None:
+            return existing
+        moment = _as_aware(when).astimezone(LA)
+        with self._transaction():
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO member_message_meta (guild_id, live_at)
+                VALUES (?, ?)
+                """,
+                (guild_id, moment.isoformat()),
+            )
+        stored = self.recorded_member_message_live_at(guild_id)
         return stored if stored is not None else moment
 
     def apply_backfill(
@@ -1169,6 +1306,77 @@ class StatsStore:
             (guild_id, emoji_key, name, 1 if is_custom else 0, weekly, all_time),
         )
 
+    def apply_member_message_backfill(
+        self,
+        guild_id: int,
+        channel_id: int,
+        span: tuple[int, int],
+        counts: dict[int, int],
+    ) -> bool:
+        """Apply one newly fetched inclusive snowflake span for member messages.
+
+        Adds counts only to ``all_time`` ``messages`` in ``member_activity``
+        (weekly stays untouched) and records the span in ``member_message_span``
+        in one transaction. Returns False when that span was already covered.
+        """
+        guild_id = int(guild_id)
+        channel_id = int(channel_id)
+        low, high = int(span[0]), int(span[1])
+        if high < low:
+            return False
+        if self._member_message_span_covered(guild_id, channel_id, low, high):
+            return False
+        with self._transaction():
+            if self._member_message_span_covered(guild_id, channel_id, low, high):
+                return False
+            for raw_user_id, raw_count in (counts or {}).items():
+                count = int(raw_count)
+                if count <= 0:
+                    continue
+                self._upsert_split(
+                    "member_activity",
+                    ("guild_id", "user_id", "metric"),
+                    (guild_id, int(raw_user_id), "messages"),
+                    0,
+                    count,
+                )
+            self._add_member_message_span(guild_id, channel_id, low, high)
+        return True
+
+    def _member_message_span_covered(self, guild_id: int, channel_id: int, low: int, high: int) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM member_message_span
+            WHERE guild_id = ? AND channel_id = ? AND low_id <= ? AND high_id >= ?
+            LIMIT 1
+            """,
+            (guild_id, channel_id, low, high),
+        ).fetchone()
+        return row is not None
+
+    def _add_member_message_span(self, guild_id: int, channel_id: int, low: int, high: int) -> None:
+        rows = self._conn.execute(
+            "SELECT low_id, high_id FROM member_message_span WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, channel_id),
+        ).fetchall()
+        spans = [(int(row["low_id"]), int(row["high_id"])) for row in rows]
+        spans.append((low, high))
+        spans.sort()
+        merged: list[tuple[int, int]] = []
+        for lo, hi in spans:
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        self._conn.execute(
+            "DELETE FROM member_message_span WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, channel_id),
+        )
+        self._conn.executemany(
+            "INSERT INTO member_message_span (guild_id, channel_id, low_id, high_id) VALUES (?, ?, ?, ?)",
+            [(guild_id, channel_id, lo, hi) for lo, hi in merged],
+        )
+
     def _write_backfill_snapshot(self, guild_id: int, week: date, closed_at: datetime) -> None:
         rows = self._conn.execute(
             """
@@ -1365,6 +1573,14 @@ class StatsStore:
                 "imagegen_totals",
                 ("guild_id", "metric"),
                 (guild_id, metric),
+                amount if weekly_on else 0,
+                amount,
+            )
+        for (guild_id, user_id, metric, weekly_on), amount in buffer.members.items():
+            self._upsert_split(
+                "member_activity",
+                ("guild_id", "user_id", "metric"),
+                (guild_id, user_id, metric),
                 amount if weekly_on else 0,
                 amount,
             )
@@ -1784,6 +2000,16 @@ class StatsStore:
             "SELECT COUNT(*) AS n FROM active_members WHERE guild_id = ?",
             (guild_id,),
         ).fetchone()["n"]
+        member_rows = self._conn.execute(
+            """
+            SELECT user_id, metric, weekly, all_time
+            FROM member_activity WHERE guild_id = ?
+            """,
+            (guild_id,),
+        ).fetchall()
+
+        top_active_members, top_voice_members = _top_members(member_rows, column="weekly")
+        top_active_members_all, top_voice_members_all = _top_members(member_rows, column="all_time")
 
         top_channels, bottom_channels, dead_channels = _split_channels(channels, known_channel_ids)
         top_channels_all, bottom_channels_all, _dead_all = _split_channels(
@@ -1860,6 +2086,10 @@ class StatsStore:
             top_commands_all_time=tuple(top_commands_all),
             bottom_commands_all_time=tuple(bottom_commands_all),
             top_voice_channels_all_time=tuple(_channel(row) for row in voice_sorted_all[:TOP_N]),
+            top_active_members=top_active_members,
+            top_active_members_all_time=top_active_members_all,
+            top_voice_members=top_voice_members,
+            top_voice_members_all_time=top_voice_members_all,
         )
         if self.last_posted_week_start(guild_id) == week:
             card = self._load_card_state(guild_id, week)
@@ -3013,6 +3243,34 @@ def _snapshot_imagegens(payload) -> int | None:
 
 def _channel(row) -> ChannelCount:
     return ChannelCount(int(row["channel_id"]), int(row["weekly"]), int(row["all_time"]))
+
+
+def _top_members(rows, column: str = "weekly") -> tuple[tuple[MemberCount, ...], tuple[MemberCount, ...]]:
+    """Top active and top voice members for ``column`` (``weekly`` or ``all_time``)."""
+    by_user: dict[int, list[int]] = {}
+    for row in rows:
+        user_id = int(row["user_id"])
+        metric = str(row["metric"])
+        value = int(row[column])
+        slot = by_user.get(user_id)
+        if slot is None:
+            slot = [0, 0, 0]
+            by_user[user_id] = slot
+        if metric == "messages":
+            slot[0] += value
+        elif metric == "reactions":
+            slot[1] += value
+        elif metric == "voice_minutes":
+            slot[2] += value
+    members = [
+        MemberCount(user_id=uid, messages=counts[0], reactions=counts[1], voice_minutes=counts[2])
+        for uid, counts in by_user.items()
+    ]
+    active = [m for m in members if m.activity > 0]
+    active.sort(key=lambda m: (-m.activity, -m.voice_minutes, m.user_id))
+    voice = [m for m in members if m.voice_minutes > 0]
+    voice.sort(key=lambda m: (-m.voice_minutes, -m.activity, m.user_id))
+    return tuple(active[:TOP_N]), tuple(voice[:TOP_N])
 
 
 def _split_channels(rows, known_channel_ids=None, metric: str = "weekly") -> tuple[list, list, list]:

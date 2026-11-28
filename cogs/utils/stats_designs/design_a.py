@@ -14,6 +14,7 @@ from cogs.utils.stats_designs._common import (
     draw_hour_bars,
     draw_kpi,
     draw_legend,
+    draw_member_rows,
     draw_metric_rows,
     draw_watermark,
     font,
@@ -36,10 +37,11 @@ HEADER = 100
 KPI_H = 122
 CHART_H = 430
 HEAT_H = 268
+MEMBERS_H = 412
 MID_H = 312
 LOW_H = 336
 FOOT = 20
-HEIGHT = M + HEADER + G + KPI_H + G + CHART_H + G + HEAT_H + G + MID_H + G + LOW_H + G + FOOT + M
+HEIGHT = M + HEADER + G + KPI_H + G + CHART_H + G + HEAT_H + G + MEMBERS_H + G + MID_H + G + LOW_H + G + FOOT + M
 SIZE = (WIDTH, HEIGHT)
 
 BG = (9, 11, 16)
@@ -81,6 +83,54 @@ def _rows(canvas, box, rows, title, color, **extra) -> None:
     )
     options.update(extra)
     draw_metric_rows(canvas, box, rows, **options)
+
+
+def _member_rows(canvas, box, rows, title, color, **extra) -> None:
+    options = dict(
+        title=title,
+        title_font=font("semibold", 15),
+        name_font=font("medium", 14),
+        value_font=font("semibold", 14),
+        rank_font=font("semibold", 13),
+        sub_font=font("regular", 11),
+        meta_font=font("regular", 14),
+        ink=INK,
+        muted=MUTED,
+        bar=color,
+        track=TRACK,
+        border=BORDER,
+        title_fill=INK,
+        medal_colors=(GOLD, (192, 198, 210), (205, 127, 50)),
+        pad=14,
+        avatar_size=28,
+        bar_height=7,
+    )
+    options.update(extra)
+    draw_member_rows(canvas, box, rows, **options)
+
+
+def _members_band(canvas: Canvas, y: int, view, active_color) -> None:
+    active_box, voice_box = hsplit((M, y, WIDTH - M, y + MEMBERS_H), [1, 1], G)
+    _panel(canvas, active_box)
+    _panel(canvas, voice_box)
+    _member_rows(
+        canvas,
+        active_box,
+        view.top_active_members,
+        "MOST ACTIVE",
+        active_color,
+        meta="messages + reactions",
+        empty="No activity yet",
+    )
+    _member_rows(
+        canvas,
+        voice_box,
+        view.top_voice_members,
+        "MOST TIME IN VOICE",
+        CYAN,
+        meta="voice time",
+        empty="No voice time yet",
+    )
 
 
 def _reaction_width_samples(canvas, box, rows, *, pad, min_row, max_row):
@@ -335,6 +385,9 @@ def render(stats, names, guild_name: str, *, watermark: str | None = None) -> by
     )
 
     y += HEAT_H + G
+    _members_band(canvas, y, view, ACCENT)
+
+    y += MEMBERS_H + G
     donut, image, voice = hsplit((M, y, WIDTH - M, y + MID_H), [1.05, 1.15, 1.15], G)
     _donut_panel(canvas, donut, view)
     _image_panel(canvas, image, view)
@@ -363,7 +416,7 @@ def render(stats, names, guild_name: str, *, watermark: str | None = None) -> by
         bar_scale=row_bar_max(view.top_commands),
     )
 
-    canvas.text((M, HEIGHT - M), "Aggregate counts only. Message text and prompts are not stored.", font("regular", 12), MUTED, anchor="lb")
+    canvas.text((M, HEIGHT - M), "Counts only. Message text and prompts are not stored.", font("regular", 12), MUTED, anchor="lb")
     return canvas.png()
 
 
@@ -555,6 +608,9 @@ def render_alltime(stats, names, guild_name: str, *, watermark: str | None = Non
     )
 
     y += HEAT_H + G
+    _members_band(canvas, y, view, GOLD)
+
+    y += MEMBERS_H + G
     reactions, emojis, commands = hsplit((M, y, WIDTH - M, y + MID_H), [1, 1, 1], G)
     for box in (reactions, emojis, commands):
         _panel(canvas, box)
@@ -587,5 +643,5 @@ def render_alltime(stats, names, guild_name: str, *, watermark: str | None = Non
     _imagegen_alltime_panel(canvas, image, view)
     _tracking_panel(canvas, voice, "VOICE", view.voice_all_time, "min", view.tracking_since, CYAN)
 
-    canvas.text((M, HEIGHT - M), "Aggregate counts only. Message text and prompts are not stored.", font("regular", 12), MUTED, anchor="lb")
+    canvas.text((M, HEIGHT - M), "Counts only. Message text and prompts are not stored.", font("regular", 12), MUTED, anchor="lb")
     return canvas.png()

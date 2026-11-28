@@ -2,25 +2,33 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from io import BytesIO
+import inspect
 
-from PIL import Image
+from PIL import Image, ImageDraw
 
-from cogs.utils.stats_card import CARD_WIDTH, DEFAULT_CARD_DESIGN, CardNames, render_stats_card
+from cogs.utils.stats_card import CARD_WIDTH, DEFAULT_CARD_DESIGN, CardNames, render_alltime_card, render_stats_card
 from cogs.utils.stats_designs import DESIGN_SIZES, render_design
+import cogs.utils.stats_designs._common as stats_common
 from cogs.utils.stats_designs._common import (
+    FOOTER,
     Canvas,
     Row,
     bar_fill_width,
+    draw_avatar,
     draw_heatmap,
     font,
+    format_voice_duration,
     heat_color,
     heat_geometry,
     metric_peak,
 )
+import cogs.utils.stats_designs.design_a as design_a
+from cogs.utils.stats_designs.design_a import SIZE as DESIGN_A_SIZE
 from cogs.utils.stats_designs.design_a import WIDTH as DESIGN_A_WIDTH
 from cogs.utils.stats_designs.design_a import render_alltime
-from cogs.utils.stats_card import render_alltime_card
+from cogs.utils.stats_store import MemberCount
 from scripts.render_stats_designs import GUILD_NAME, build_preview
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -73,10 +81,9 @@ def test_each_design_renders_full_and_empty_pngs(tmp_path_factory):
     assert stats.imagegen_last_week is not None
     assert stats.active_members_last_week is not None
     assert stats.messages_weekly != stats.messages_last_week
-    hidden = _HiddenNames(names.channels, names.emojis)
     guarded = _Guard(channels=names.channels, emojis=names.emojis, users={7: "LeakUser7"})
     for key, size in DESIGN_SIZES.items():
-        full = render_design(key, stats, hidden, GUILD_NAME, watermark="FAKE DATA")
+        full = render_design(key, stats, names, GUILD_NAME, watermark="FAKE DATA")
         blank = render_design(key, empty, guarded, "Empty guild")
         full_image = _open(full)
         blank_image = _open(blank)
@@ -93,12 +100,13 @@ def test_each_design_renders_full_and_empty_pngs(tmp_path_factory):
             assert full_image.size[1] >= 1400
 
 
-def test_renderers_do_not_read_user_names(tmp_path_factory):
+def test_missing_user_names_and_empty_stats_render_cleanly(tmp_path_factory):
     stats, names, empty = build_preview(tmp_path_factory.mktemp("hidden") / "weekly_stats.sqlite3")
     hidden = _HiddenNames(dict(names.channels), dict(names.emojis))
+    no_users = CardNames(dict(names.channels), {}, dict(names.emojis))
     for key in DESIGN_SIZES:
-        render_design(key, stats, hidden, GUILD_NAME)
-        render_design(key, empty, hidden, GUILD_NAME)
+        _open(render_design(key, stats, no_users, GUILD_NAME))
+        _open(render_design(key, empty, hidden, GUILD_NAME))
     assert render_stats_card(empty, hidden, GUILD_NAME) == render_design("A", empty, hidden, GUILD_NAME)
 
 
@@ -174,12 +182,12 @@ def test_short_lists_share_the_long_list_scale():
 def test_weekly_and_alltime_cards_are_distinct_pngs(tmp_path_factory):
     stats, names, empty = build_preview(tmp_path_factory.mktemp("split") / "weekly_stats.sqlite3")
     hidden = _HiddenNames(names.channels, names.emojis)
-    weekly = _open(render_stats_card(stats, hidden, GUILD_NAME))
-    same = _open(render_design("A", stats, hidden, GUILD_NAME))
+    weekly = _open(render_stats_card(stats, names, GUILD_NAME))
+    same = _open(render_design("A", stats, names, GUILD_NAME))
     assert list(weekly.getdata()) == list(same.getdata())
-    alltime = _open(render_alltime_card(stats, hidden, GUILD_NAME))
+    alltime = _open(render_alltime_card(stats, names, GUILD_NAME))
     blank = _open(render_alltime(empty, hidden, "Empty guild"))
-    assert weekly.size == alltime.size == blank.size
+    assert weekly.size == alltime.size == blank.size == DESIGN_A_SIZE
     assert list(weekly.getdata()) != list(alltime.getdata())
     # Header rule: indigo border on the weekly card, gold on the all-time card.
     assert weekly.getpixel((40, 114))[:3] != alltime.getpixel((40, 114))[:3]
@@ -193,3 +201,124 @@ def test_card_names_mapping_is_not_required_for_users(tmp_path_factory):
     for key in DESIGN_SIZES:
         _open(render_design(key, empty, guarded, "Empty guild"))
         _open(render_design(key, empty, CardNames(names.channels, {7: "LeakUser7"}, names.emojis), "Empty guild"))
+
+
+def _tiny_avatar_png(color: tuple[int, int, int]) -> bytes:
+    img = Image.new("RGB", (32, 32), color)
+    ImageDraw.Draw(img).ellipse((4, 4, 28, 28), fill=(255, 255, 255))
+    buf = BytesIO()
+    img.save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def test_format_voice_duration():
+    assert format_voice_duration(0) == "0m"
+    assert format_voice_duration(42) == "42m"
+    assert format_voice_duration(60) == "1h 00m"
+    assert format_voice_duration(185) == "3h 05m"
+    assert format_voice_duration(60005) == "1,000h 05m"
+
+
+def test_design_a_member_leaderboards_weekly_and_alltime(tmp_path_factory, monkeypatch):
+    stats, names, _empty = build_preview(tmp_path_factory.mktemp("members") / "weekly_stats.sqlite3")
+    active = tuple(
+        MemberCount(100 + i, 500 - i * 35, 100 - i * 8, 200 - i * 15)
+        for i in range(10)
+    )
+    voice = tuple(
+        MemberCount(200 + i, 30 - i * 2, 10 - i, 305 - i * 28)
+        for i in range(10)
+    )
+    alltime_active = tuple(
+        MemberCount(m.user_id, m.messages * 10, m.reactions * 10, m.voice_minutes * 10)
+        for m in active
+    )
+    alltime_voice = tuple(
+        MemberCount(m.user_id, m.messages * 5, m.reactions * 5, m.voice_minutes * 12)
+        for m in voice
+    )
+    populated = replace(
+        stats,
+        top_active_members=active,
+        top_active_members_all_time=alltime_active,
+        top_voice_members=voice,
+        top_voice_members_all_time=alltime_voice,
+    )
+    no_members = replace(
+        stats,
+        top_active_members=(),
+        top_active_members_all_time=(),
+        top_voice_members=(),
+        top_voice_members_all_time=(),
+    )
+    users = {
+        100: "🔥 Commander Shepard ⭐",
+        101: "ExtremelyLongNicknameThatDefinitelyNeedsAnEllipsisToFitInThePanel12345",
+        102: "Ada",
+        103: "Mina",
+        104: "Jax 🍕 Party",
+        105: "Kaelen",
+        106: "Sora",
+        107: "Bramble",
+        108: "Vex",
+        # 109 intentionally omitted -> "Former member"
+        200: "VoiceLeader",
+        201: "LongVoiceNicknameThatAlsoGetsTruncatedCleanlyWithoutClipping12345",
+        202: "🎤 Singer",
+        203: "Niko",
+        204: "Pip",
+        205: "Wren",
+        206: "Rowan",
+        207: "Ash",
+        208: "Lark",
+        209: "Fern",
+    }
+    avatars = {
+        100: _tiny_avatar_png((80, 120, 220)),
+        101: _tiny_avatar_png((200, 80, 120)),
+        102: b"corrupt-avatar-bytes",
+        200: _tiny_avatar_png((40, 180, 190)),
+        202: _tiny_avatar_png((220, 170, 60)),
+    }
+    card_names = CardNames(names.channels, users, names.emojis, avatars)
+
+    weekly_png = render_stats_card(populated, card_names, GUILD_NAME)
+    alltime_png = render_alltime_card(populated, card_names, GUILD_NAME)
+    empty_members_weekly = render_stats_card(no_members, card_names, GUILD_NAME)
+    empty_members_alltime = render_alltime_card(no_members, card_names, GUILD_NAME)
+
+    assert _open(weekly_png).size == DESIGN_A_SIZE
+    assert _open(alltime_png).size == DESIGN_A_SIZE
+    assert _open(empty_members_weekly).size == DESIGN_A_SIZE
+    assert _open(empty_members_alltime).size == DESIGN_A_SIZE
+    assert weekly_png != empty_members_weekly
+    assert alltime_png != empty_members_alltime
+
+    # Also exercise emoji-to-Unicode-name fallback when no emoji font is available.
+    monkeypatch.setattr(stats_common, "emoji_glyph", lambda _cluster, _size: None)
+    fallback_weekly = render_stats_card(populated, card_names, GUILD_NAME)
+    assert _open(fallback_weekly).size == DESIGN_A_SIZE
+
+
+def test_draw_avatar_photo_monogram_and_corrupt():
+    bg = (18, 22, 32)
+    canvas = Canvas((120, 40), bg)
+    draw_avatar(canvas, (4, 6, 32, 34), _tiny_avatar_png((220, 60, 60)), "Ada", 1)
+    draw_avatar(canvas, (44, 6, 72, 34), None, "Ada", 2)
+    draw_avatar(canvas, (84, 6, 112, 34), b"not-an-image", "🔥", 3)
+    # Corners of each 28x28 avatar box stay background (circular crop).
+    assert canvas.image.getpixel((4, 6))[:3] == bg
+    assert canvas.image.getpixel((44, 6))[:3] == bg
+    assert canvas.image.getpixel((84, 6))[:3] == bg
+    # Centers are drawn (not background).
+    assert canvas.image.getpixel((18, 20))[:3] != bg
+    assert canvas.image.getpixel((58, 20))[:3] != bg
+    assert canvas.image.getpixel((98, 20))[:3] != bg
+
+
+def test_design_a_footer_copy():
+    expected = "Counts only. Message text and prompts are not stored."
+    assert FOOTER == expected
+    source = inspect.getsource(design_a)
+    assert expected in source
+    assert "Aggregate counts only." not in source

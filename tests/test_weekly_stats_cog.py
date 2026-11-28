@@ -720,7 +720,7 @@ def test_known_channel_ids_include_forums_and_skip_voice(tmp_path):
         store.close()
 
 
-def test_card_post_does_not_resolve_member_names(tmp_path):
+def test_card_post_resolves_member_identities_with_no_mentions(tmp_path):
     store = StatsStore(tmp_path / "weekly_stats.sqlite3")
     captured = {}
 
@@ -728,7 +728,12 @@ def test_card_post_does_not_resolve_member_names(tmp_path):
         captured["sent"] = kwargs
 
     def get_member(user_id):
-        raise AssertionError(f"resolved member {user_id}")
+        return SimpleNamespace(
+            id=user_id,
+            display_name=f"Member {user_id}",
+            guild_avatar=None,
+            display_avatar=None,
+        )
 
     channel = SimpleNamespace(id=99, name="illuminaughty", send=send)
     guild = SimpleNamespace(
@@ -764,12 +769,11 @@ def test_card_post_does_not_resolve_member_names(tmp_path):
 
     try:
         asyncio.run(scenario())
-        assert captured["names"] == {}
+        assert len(captured["names"]) == 10
+        assert all(name.startswith("Member ") and "<@" not in name for name in captured["names"].values())
         assert captured["active"] == 12
-        assert "Leaderboard" not in captured["sections"]
-        rendered = "\n".join(line for lines in captured["sections"].values() for line in lines)
-        assert "Member" not in rendered
-        assert "<@" not in rendered
+        assert _mentions_are_off(captured["sent"]["allowed_mentions"])
+        assert "<@" not in captured["sent"]["content"]
         card_source = inspect.getsource(WeeklyStats._card_names)
         assert "get_member" not in card_source
         assert "top_channels_all_time" in card_source
@@ -777,6 +781,163 @@ def test_card_post_does_not_resolve_member_names(tmp_path):
         assert "top_voice_channels_all_time" in card_source
         assert "leaderboard" not in card_source
         assert not hasattr(WeeklyStats, "_named_leaderboard")
+    finally:
+        store.close()
+
+
+class _FakeAsset:
+    def __init__(self, payload: bytes | None = None, *, error: Exception | None = None) -> None:
+        self.payload = payload
+        self.error = error
+        self.sizes: list[int] = []
+        self.formats: list[str] = []
+
+    def with_size(self, size: int):
+        self.sizes.append(size)
+        return self
+
+    def with_format(self, fmt_name: str):
+        self.formats.append(fmt_name)
+        return self
+
+    async def read(self) -> bytes:
+        if self.error is not None:
+            raise self.error
+        return self.payload or b""
+
+
+def test_resolve_member_identities_priority_fallback_cleaning_and_errors(tmp_path):
+    from cogs.utils.stats_card import CardNames
+    from cogs.utils.stats_store import MemberCount
+
+    store = StatsStore(tmp_path / "weekly_stats.sqlite3")
+    guild_av = _FakeAsset(b"guild-png")
+    default_av = _FakeAsset(b"default-png")
+    fetched_av = _FakeAsset(b"fetched-png")
+    cached_user_av = _FakeAsset(b"user-png")
+    fetched_user_av = _FakeAsset(b"fetched-user-png")
+    broken_av = _FakeAsset(error=RuntimeError("cdn failure"))
+
+    cached_members = {
+        1: SimpleNamespace(
+            id=1,
+            display_name="  Server\x00Nick\nOne\t ",
+            global_name="GlobalOne",
+            name="userone",
+            guild_avatar=guild_av,
+            display_avatar=default_av,
+        ),
+        6: SimpleNamespace(
+            id=6,
+            display_name="BrokenAvatar",
+            guild_avatar=broken_av,
+            display_avatar=default_av,
+        ),
+    }
+
+    async def fetch_member(uid: int):
+        if uid == 2:
+            return SimpleNamespace(
+                id=2,
+                display_name="FetchedNick",
+                guild_avatar=None,
+                display_avatar=fetched_av,
+            )
+        raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "missing")
+
+    cached_users = {
+        3: SimpleNamespace(
+            id=3,
+            global_name="FormerGlobal",
+            name="former_handle",
+            display_avatar=cached_user_av,
+        ),
+    }
+
+    async def fetch_user(uid: int):
+        if uid == 4:
+            return SimpleNamespace(
+                id=4,
+                global_name=None,
+                name="old_handle",
+                display_avatar=fetched_user_av,
+            )
+        raise discord.HTTPException(SimpleNamespace(status=500, reason="Error"), "boom")
+
+    sent_calls = []
+
+    async def send(**kwargs):
+        sent_calls.append(kwargs)
+
+    guild = SimpleNamespace(
+        id=ENABLED,
+        name="Menaces",
+        get_member=cached_members.get,
+        fetch_member=fetch_member,
+    )
+    bot = SimpleNamespace(
+        get_guild=lambda gid: guild if gid == ENABLED else None,
+        get_user=cached_users.get,
+        fetch_user=fetch_user,
+    )
+
+    # Include duplicates across the 4 lists + >40 distinct IDs to verify dedupe & 40 cap.
+    stats = SimpleNamespace(
+        guild_id=ENABLED,
+        week_start=date(2026, 11, 16),
+        top_active_members=(
+            MemberCount(1, 50, 10, 0),
+            MemberCount(2, 40, 5, 0),
+            MemberCount(3, 30, 5, 0),
+        ),
+        top_active_members_all_time=(
+            MemberCount(1, 100, 20, 0),  # duplicate
+            MemberCount(4, 90, 10, 0),
+            MemberCount(5, 80, 10, 0),  # unresolvable -> "Former member"
+        ),
+        top_voice_members=(
+            MemberCount(6, 0, 0, 120),  # avatar read fails
+        ) + tuple(MemberCount(100 + i, 0, 0, 10) for i in range(20)),
+        top_voice_members_all_time=tuple(MemberCount(200 + i, 0, 0, 10) for i in range(25)),
+        top_reactions=(),
+        least_custom_emojis=(),
+        least_custom_emojis_weekly=(),
+        top_reactions_all_time=(),
+    )
+
+    async def scenario():
+        cog = _cog(store, bot)
+        names = CardNames({}, {}, {})
+        await cog._resolve_member_identities(guild, stats, names)
+
+        # Also verify _send_card resolves and posts with AllowedMentions.none().
+        real_stats = store.build_stats(ENABLED, WHEN)
+        dest = SimpleNamespace(send=send, guild=guild)
+        send_names = CardNames({}, {}, {})
+        await cog._send_card(dest, real_stats, send_names, "Menaces", guild=guild)
+        return names
+
+    try:
+        names = asyncio.run(scenario())
+        assert len(names.users) == 40
+        assert names.users[1] == "ServerNick One"
+        assert names.avatars[1] == b"guild-png"
+        assert guild_av.sizes == [64] and guild_av.formats == ["png"]
+        assert default_av.sizes == []
+        assert names.users[2] == "FetchedNick"
+        assert names.avatars[2] == b"fetched-png"
+        assert fetched_av.sizes == [64] and fetched_av.formats == ["png"]
+        assert names.users[3] == "FormerGlobal"
+        assert names.avatars[3] == b"user-png"
+        assert names.users[4] == "old_handle"
+        assert names.avatars[4] == b"fetched-user-png"
+        assert names.users[5] == "Former member"
+        assert 5 not in names.avatars
+        assert names.users[6] == "BrokenAvatar"
+        assert 6 not in names.avatars
+        assert all("<@" not in name for name in names.users.values())
+        assert len(sent_calls) == 1
+        assert _mentions_are_off(sent_calls[0]["allowed_mentions"])
     finally:
         store.close()
 

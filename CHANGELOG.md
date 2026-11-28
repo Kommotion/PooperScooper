@@ -4,6 +4,22 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.15 — 2026-11-28
+
+### New stuff
+
+- The Sunday stats card now sports two new leaderboards on both the weekly and all-time views: Most active (messages + reactions) and Most time in voice, so everyone can see who actually lives here.
+- Leaderboard entries show your server nickname and server-specific avatar, with zero pings to ruin your Sunday.
+- Admin stats now track per-member messages, reactions given, and voice time to feed those rankings—all-time message counts are already backfilled from day one, while reactions and voice start ticking from this deploy.
+
+### Background
+
+- Per-member stats store counts only, never message text, and messages have a 30-second per-member cooldown so rapid-fire spam can't pad the board.
+- A standalone REST-only history script backfills all-time per-member message counts (resumable with its own checkpoints and the same per-channel cooldown).
+- Added an owner-only `!statswipe <user>` prefix command to wipe one member's stored activity counts (no new slash commands, no tree sync needed).
+- The stats card is taller to fit the new section, and its footer now reads: "Counts only. Message text and prompts are not stored."
+- Member names and avatars are fetched on the fly only when drawing a card and never persisted; closed-week snapshots still contain no user IDs.
+
 ## v2.8.14 — 2026-11-28
 
 ### New stuff

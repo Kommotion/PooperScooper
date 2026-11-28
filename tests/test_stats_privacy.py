@@ -1,6 +1,8 @@
-"""Weekly stats stay aggregate. No message text and no user ids in the snapshot.
+"""Weekly stats privacy invariants: never store message text or prompts, and never leak user ids into snapshots.
 
-The only table that stores a user id is this week's active_members.
+The only tables with a ``user_id`` column are ``active_members`` (this week's
+unique active members) and ``member_activity`` (per-member counts of messages,
+reactions, and voice minutes).
 """
 
 from __future__ import annotations
@@ -85,7 +87,7 @@ def test_weekly_snapshot_json_has_no_user_ids(tmp_path):
         store.close()
 
 
-def test_only_active_members_contain_user_ids(tmp_path):
+def test_only_active_members_and_member_activity_contain_user_ids(tmp_path):
     active_id = 867530986
     other_id = 867530987
     store = StatsStore(tmp_path / "weekly_stats.sqlite3")
@@ -106,7 +108,7 @@ def test_only_active_members_contain_user_ids(tmp_path):
                 if "user" in lowered:
                     assert lowered == "user_id", (name, column["name"])
                     with_user_id.add(name)
-        assert with_user_id == {"active_members"}
+        assert with_user_id == {"active_members", "member_activity"}
 
         store.record_message(1, 10, active_id, WHEN)
         store.record_reaction(1, active_id, "111", name="spark", is_custom=True, when=WHEN)

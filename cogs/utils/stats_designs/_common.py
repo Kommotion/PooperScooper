@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import os
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from pathlib import Path
 
@@ -43,14 +43,30 @@ _EMOJI_FONTS = (
 _EMOJI_JOINERS = frozenset("\u200d\ufe0f\ufe0e\u20e3")
 DAY_NAMES = ("Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun")
 HOUR_TICKS = ((0, "12a"), (3, "3a"), (6, "6a"), (9, "9a"), (12, "12p"), (15, "3p"), (18, "6p"), (21, "9p"))
-FOOTER = "Aggregate counts only. Message text and prompts are not stored."
+FOOTER = "Counts only. Message text and prompts are not stored."
 EMPTY = "No data yet"
 _MODEL_LABELS = {"krea2_identity_edit": "krea2 edit"}
 
 _FONTS: dict[tuple[str, int], ImageFont.ImageFont] = {}
 _EMOJI_FONT: dict[int, ImageFont.ImageFont | None] = {}
 _GLYPHS: dict[tuple[str, int], Image.Image | None] = {}
+_CIRCLE_MASKS: dict[int, Image.Image] = {}
 _MEASURE = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+_AVATAR_PALETTE = (
+    (72, 82, 134),
+    (56, 108, 122),
+    (98, 76, 132),
+    (62, 110, 92),
+    (132, 92, 62),
+    (128, 74, 92),
+    (70, 96, 132),
+    (112, 98, 66),
+)
+_MEDAL_COLORS = (
+    (251, 191, 36),
+    (192, 198, 210),
+    (205, 127, 50),
+)
 
 
 def font(weight: str, size: int) -> ImageFont.ImageFont:
@@ -102,6 +118,14 @@ def fmt(value: int | float | None) -> str:
     if value is None:
         return "—"
     return f"{int(value):,}"
+
+
+def format_voice_duration(minutes: int | float | None) -> str:
+    total = max(0, int(minutes or 0))
+    if total < 60:
+        return f"{total}m"
+    hours, mins = divmod(total, 60)
+    return f"{hours:,}h {mins:02d}m"
 
 
 def fit(text: str, face: ImageFont.ImageFont, width: int) -> str:
@@ -328,6 +352,16 @@ class Row:
 
 
 @dataclass
+class MemberRow:
+    user_id: int
+    name: str
+    value: int
+    value_text: str
+    subtitle: str = ""
+    avatar: bytes | None = None
+
+
+@dataclass
 class Kpi:
     label: str
     current: int
@@ -383,11 +417,12 @@ class View:
     tracking_since: str = ""
     imagegen_since: str = ""
     image_runs_all_time: int = 0
+    top_active_members: list[MemberRow] = field(default_factory=list)
+    top_voice_members: list[MemberRow] = field(default_factory=list)
 
 
 def _attr_map(names, attr: str) -> dict:
-    """Read channels or emojis only. User names are never touched."""
-    if attr not in {"channels", "emojis"} or names is None:
+    if attr not in {"channels", "emojis", "users"} or names is None:
         return {}
     if isinstance(names, dict):
         raw = names.get(attr) or {}
@@ -412,6 +447,53 @@ def _channel_map(names) -> dict[int, str]:
 
 def _emoji_map(names) -> dict[str, str]:
     return {str(key): value for key, value in _attr_map(names, "emojis").items()}
+
+
+def _user_map(names) -> dict[int, str]:
+    found: dict[int, str] = {}
+    for key, value in _attr_map(names, "users").items():
+        try:
+            found[int(key)] = value
+        except (TypeError, ValueError):
+            continue
+    return found
+
+
+def _avatar_map(names) -> dict[int, bytes]:
+    if names is None:
+        return {}
+    if isinstance(names, dict):
+        raw = names.get("avatars") or {}
+    else:
+        raw = getattr(names, "avatars", None) or {}
+    try:
+        items = list(raw.items())
+    except Exception:
+        return {}
+    found: dict[int, bytes] = {}
+    for key, value in items:
+        if not value:
+            continue
+        try:
+            found[int(key)] = bytes(value)
+        except (TypeError, ValueError):
+            continue
+    return found
+
+
+def _clean_display_name(raw: str | None) -> str:
+    if raw is None:
+        return "Former member"
+    chars: list[str] = []
+    for ch in str(raw):
+        if ch.isspace():
+            chars.append(" ")
+            continue
+        if unicodedata.category(ch) == "Cc":
+            continue
+        chars.append(ch)
+    cleaned = " ".join("".join(chars).split())
+    return cleaned or "Former member"
 
 
 def _grid(raw) -> list[list[int]]:
@@ -590,6 +672,36 @@ def prepare(stats, names, guild_name: str, *, scope: str = "weekly", least_metri
             Kpi("Voice minutes", int(stats.voice_minutes), stats.voice_minutes_last_week),
             Kpi("Image gens", int(image.generation_count), stats.imagegen_last_week),
         ]
+    if all_time:
+        active_member_source = getattr(stats, "top_active_members_all_time", None) or ()
+        voice_member_source = getattr(stats, "top_voice_members_all_time", None) or ()
+    else:
+        active_member_source = getattr(stats, "top_active_members", None) or ()
+        voice_member_source = getattr(stats, "top_voice_members", None) or ()
+    users = _user_map(names) if (active_member_source or voice_member_source) else {}
+    avatars = _avatar_map(names) if (active_member_source or voice_member_source) else {}
+    top_active_members = [
+        MemberRow(
+            user_id=int(row.user_id),
+            name=_clean_display_name(users.get(int(row.user_id))),
+            value=int(getattr(row, "activity", int(row.messages) + int(row.reactions))),
+            value_text=fmt(int(getattr(row, "activity", int(row.messages) + int(row.reactions)))),
+            subtitle=f"{fmt(int(row.messages))} msgs · {fmt(int(row.reactions))} reacts",
+            avatar=avatars.get(int(row.user_id)),
+        )
+        for row in active_member_source
+    ]
+    top_voice_members = [
+        MemberRow(
+            user_id=int(row.user_id),
+            name=_clean_display_name(users.get(int(row.user_id))),
+            value=int(row.voice_minutes),
+            value_text=format_voice_duration(int(row.voice_minutes)),
+            subtitle="",
+            avatar=avatars.get(int(row.user_id)),
+        )
+        for row in voice_member_source
+    ]
     return View(
         guild=str(guild_name or "Server"),
         week=_week_label(stats),
@@ -639,6 +751,8 @@ def prepare(stats, names, guild_name: str, *, scope: str = "weekly", least_metri
         tracking_since=_month_day_year(live_since),
         imagegen_since=_month_day_year(imagegen_since) if imagegen_since else "",
         image_runs_all_time=int(getattr(image, "generation_count_all_time", 0) or 0),
+        top_active_members=top_active_members,
+        top_voice_members=top_voice_members,
     )
 
 
@@ -884,6 +998,312 @@ def draw_metric_rows(
     if extra:
         cy = cursor_y + shown * row_h + row_h / 2
         canvas.text((inner_left, cy), f"+{extra} more", label_font, muted, anchor="lm")
+
+
+def _circle_mask(size: int) -> Image.Image:
+    edge = max(1, int(size))
+    cached = _CIRCLE_MASKS.get(edge)
+    if cached is not None:
+        return cached
+    scale = 4
+    hi = Image.new("L", (edge * scale, edge * scale), 0)
+    ImageDraw.Draw(hi).ellipse((0, 0, edge * scale - 1, edge * scale - 1), fill=255)
+    mask = hi.resize((edge, edge), Image.Resampling.LANCZOS)
+    _CIRCLE_MASKS[edge] = mask
+    return mask
+
+
+def _avatar_initial(text: str) -> str:
+    for ch in str(text or ""):
+        if ch.isalnum() and not _is_emoji_char(ch):
+            return ch.upper()
+    return "?"
+
+
+def _avatar_color(seed: int) -> tuple[int, int, int]:
+    idx = ((int(seed) * 2654435761) & 0xFFFFFFFF) % len(_AVATAR_PALETTE)
+    return _AVATAR_PALETTE[idx]
+
+
+def draw_avatar(
+    canvas: Canvas,
+    box,
+    data: bytes | None,
+    fallback_text: str,
+    seed: int,
+    *,
+    ink=(244, 245, 247),
+    border=(42, 49, 66),
+) -> None:
+    """Draw a round anti-aliased avatar into ``box`` with a 1 px border ring."""
+    x0, y0, x1, y1 = [int(round(v)) for v in box]
+    w = max(1, x1 - x0)
+    h = max(1, y1 - y0)
+    size = min(w, h)
+    left = x0 + (w - size) // 2
+    top = y0 + (h - size) // 2
+    mask = _circle_mask(size)
+
+    photo = None
+    if data:
+        try:
+            with Image.open(BytesIO(data)) as raw:
+                raw.load()
+                photo = raw.convert("RGBA")
+        except Exception:
+            photo = None
+
+    if photo is not None:
+        pw, ph = photo.size
+        if pw != ph:
+            side = min(pw, ph)
+            cx, cy = pw // 2, ph // 2
+            photo = photo.crop((cx - side // 2, cy - side // 2, cx - side // 2 + side, cy - side // 2 + side))
+        if photo.size != (size, size):
+            photo = photo.resize((size, size), Image.Resampling.LANCZOS)
+        tile = Image.new("RGBA", (size, size), (28, 34, 48, 255))
+        tile.alpha_composite(photo)
+        tile.putalpha(mask)
+        canvas.image.alpha_composite(tile, (left, top))
+    else:
+        fill = _avatar_color(seed)
+        tile = Image.new("RGBA", (size, size), fill + (255,))
+        tile.putalpha(mask)
+        canvas.image.alpha_composite(tile, (left, top))
+        initial = _avatar_initial(fallback_text)
+        face = font("semibold", max(10, int(round(size * 0.48))))
+        canvas.text((left + size / 2, top + size / 2), initial, face, ink, anchor="mm")
+
+    if border is not None and size >= 4:
+        scale = 4
+        ring_hi = Image.new("RGBA", (size * scale, size * scale), (0, 0, 0, 0))
+        ring_color = tuple(int(c) for c in border[:3]) + (255,)
+        ImageDraw.Draw(ring_hi).ellipse(
+            (0, 0, size * scale - 1, size * scale - 1),
+            outline=ring_color,
+            width=scale,
+        )
+        ring = ring_hi.resize((size, size), Image.Resampling.LANCZOS)
+        canvas.image.alpha_composite(ring, (left, top))
+
+
+def _tokenize_emoji(text: str) -> list[tuple[str, str]]:
+    tokens: list[tuple[str, str]] = []
+    plain: list[str] = []
+
+    def flush() -> None:
+        if plain:
+            tokens.append(("text", "".join(plain)))
+            plain.clear()
+
+    index = 0
+    while index < len(text):
+        cluster = _leading_emoji_cluster(text[index:])
+        if cluster:
+            flush()
+            tokens.append(("emoji", cluster))
+            index += len(cluster)
+            continue
+        plain.append(text[index])
+        index += 1
+    flush()
+    return tokens
+
+
+def draw_mixed_text(
+    canvas: Canvas,
+    xy,
+    text: str,
+    face: ImageFont.ImageFont,
+    fill,
+    *,
+    max_width: int | None = None,
+    anchor: str = "lm",
+) -> None:
+    """Draw text with inline emoji glyph / Unicode-name fallback and ellipsis truncation."""
+    cleaned = " ".join(str(text or "").split()) or "—"
+    tokens = _tokenize_emoji(cleaned)
+    if not any(kind == "emoji" for kind, _val in tokens):
+        canvas.text(xy, cleaned, face, fill, max_width=max_width, anchor=anchor)
+        return
+
+    glyph_size = max(12, int(round(getattr(face, "size", 14) * 1.05)))
+    parts: list[tuple[str, object, float]] = []
+    for kind, val in tokens:
+        if kind == "text":
+            parts.append(("text", val, float(canvas.draw.textlength(val, font=face))))
+            continue
+        glyph = emoji_glyph(val, glyph_size)
+        if glyph is not None:
+            parts.append(("glyph", glyph, float(glyph.size[0] + 2)))
+        else:
+            fallback = emoji_fallback_label(val)
+            if parts and parts[-1][0] == "text" and not str(parts[-1][1]).endswith(" "):
+                fallback = " " + fallback
+            parts.append(("text", fallback, float(canvas.draw.textlength(fallback, font=face))))
+
+    merged: list[tuple[str, object, float]] = []
+    for kind, val, width in parts:
+        if kind == "text" and merged and merged[-1][0] == "text":
+            prev = str(merged[-1][1])
+            nxt = str(val)
+            joiner = "" if (not prev or not nxt or prev.endswith(" ") or nxt.startswith(" ")) else " "
+            combined = prev + joiner + nxt
+            merged[-1] = ("text", combined, float(canvas.draw.textlength(combined, font=face)))
+        else:
+            merged.append((kind, val, width))
+
+    if not any(kind == "glyph" for kind, _val, _w in merged):
+        plain_text = "".join(str(val) for _k, val, _w in merged)
+        canvas.text(xy, plain_text, face, fill, max_width=max_width, anchor=anchor)
+        return
+
+    total_w = sum(width for _k, _v, width in merged)
+    if max_width is not None and total_w > max_width:
+        ellipsis = "…"
+        ell_w = float(canvas.draw.textlength(ellipsis, font=face))
+        limit = max(0.0, float(max_width) - ell_w)
+        trimmed: list[tuple[str, object, float]] = []
+        used = 0.0
+        for kind, val, width in merged:
+            if kind == "glyph":
+                if used + width <= limit:
+                    trimmed.append((kind, val, width))
+                    used += width
+                else:
+                    break
+            else:
+                segment = str(val)
+                if used + width <= limit:
+                    trimmed.append((kind, segment, width))
+                    used += width
+                else:
+                    room = limit - used
+                    lo, hi = 0, len(segment)
+                    while lo < hi:
+                        mid = (lo + hi + 1) // 2
+                        if canvas.draw.textlength(segment[:mid], font=face) <= room:
+                            lo = mid
+                        else:
+                            hi = mid - 1
+                    piece = segment[:lo].rstrip()
+                    if piece:
+                        trimmed.append(("text", piece, float(canvas.draw.textlength(piece, font=face))))
+                    break
+        trimmed.append(("text", ellipsis, ell_w))
+        merged = trimmed
+
+    cur_x = float(xy[0])
+    cy = float(xy[1]) if anchor == "lm" else float(xy[1]) + float(getattr(face, "size", 14)) / 2
+    for kind, val, width in merged:
+        if kind == "text":
+            segment = str(val)
+            canvas.draw.text((int(round(cur_x)), int(round(cy))), segment, font=face, fill=fill, anchor="lm")
+            cur_x += float(canvas.draw.textlength(segment, font=face))
+        else:
+            img = val
+            canvas.paste(img, (int(round(cur_x + 1)), int(round(cy - img.size[1] / 2))))
+            cur_x += width
+
+
+def draw_member_rows(
+    canvas: Canvas,
+    box,
+    rows: list[MemberRow],
+    *,
+    title: str,
+    title_font,
+    name_font,
+    value_font,
+    ink,
+    muted,
+    bar,
+    track,
+    border=None,
+    title_fill=None,
+    rank_font=None,
+    sub_font=None,
+    meta_font=None,
+    medal_colors=_MEDAL_COLORS,
+    meta: str | None = None,
+    empty: str = EMPTY,
+    pad: int = 14,
+    avatar_size: int = 28,
+    bar_height: int = 7,
+    max_rows: int = 10,
+) -> None:
+    """Draw a ranked member leaderboard with round avatars, progress bars, and right-aligned values."""
+    x0, y0, x1, y1 = [int(v) for v in box]
+    title_fill = ink if title_fill is None else title_fill
+    rank_font = rank_font or font("semibold", 13)
+    sub_font = sub_font or font("regular", 11)
+    meta_font = meta_font or font("regular", 14)
+
+    cursor_y = y0 + pad
+    title_w = (x1 - x0) - pad * 2
+    if meta:
+        meta_w = int(canvas.draw.textlength(meta, font=meta_font)) + 8
+        canvas.text((x1 - pad, cursor_y), meta, meta_font, muted, anchor="rt")
+        title_w -= meta_w
+    canvas.text((x0 + pad, cursor_y), title, title_font, title_fill, max_width=max(20, title_w))
+    cursor_y += int(title_font.size) + 8
+
+    visible = list(rows[:max_rows])
+    if not visible:
+        centered(canvas, (x0 + pad, cursor_y, x1 - pad, y1 - pad), empty, name_font, muted)
+        return
+
+    bottom_limit = y1 - max(8, pad - 2)
+    available = max(1, bottom_limit - cursor_y)
+    row_h = min(44.0, available / len(visible))
+    start_y = cursor_y + max(0.0, (available - row_h * len(visible)) / 2)
+
+    inner_left = x0 + pad
+    inner_right = x1 - pad
+    rank_w = max(18, int(canvas.draw.textlength(str(len(visible)), font=rank_font)) + 2)
+    rank_right = inner_left + rank_w
+    avatar_x = rank_right + 10
+    av = min(int(avatar_size), max(16, int(row_h) - 6))
+    name_x = avatar_x + av + 10
+
+    value_w = max((int(canvas.draw.textlength(row.value_text, font=value_font)) for row in visible), default=24) + 6
+    value_left = inner_right - value_w
+    bar_right = value_left - 12
+
+    middle_w = max(40, bar_right - name_x)
+    name_w = max(80, min(280, int(middle_w * 0.52)))
+    bar_x = name_x + name_w + 12
+    bar_w = max(0, bar_right - bar_x)
+    peak = max((int(row.value) for row in visible), default=0) or 1
+
+    for index, row in enumerate(visible):
+        cy = start_y + index * row_h + row_h / 2
+        rank_fill = medal_colors[index] if index < len(medal_colors) else muted
+        canvas.text((rank_right, cy), str(index + 1), rank_font, rank_fill, anchor="rm")
+        av_top = int(round(cy - av / 2))
+        draw_avatar(
+            canvas,
+            (avatar_x, av_top, avatar_x + av, av_top + av),
+            row.avatar,
+            row.name,
+            row.user_id,
+            ink=ink,
+            border=border,
+        )
+        if row.subtitle:
+            draw_mixed_text(canvas, (name_x, cy - 7.5), row.name, name_font, ink, max_width=name_w, anchor="lm")
+            canvas.text((name_x, cy + 8), row.subtitle, sub_font, muted, max_width=name_w, anchor="lm")
+        else:
+            draw_mixed_text(canvas, (name_x, cy), row.name, name_font, ink, max_width=name_w, anchor="lm")
+        if bar_w > 4:
+            by0 = int(round(cy - bar_height / 2))
+            by1 = by0 + bar_height
+            radius = max(1, bar_height // 2)
+            canvas.rounded((bar_x, by0, bar_x + bar_w, by1), radius, track)
+            fill_w = bar_fill_width(int(row.value), peak, bar_w)
+            if fill_w > 1:
+                canvas.rounded((bar_x, by0, bar_x + fill_w, by1), radius, bar)
+        canvas.text((inner_right, cy), row.value_text, value_font, ink, anchor="rm")
 
 
 def draw_kpi(
