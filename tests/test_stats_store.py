@@ -796,3 +796,64 @@ def test_top_reactions_message_only_outranks_reaction_only_and_keeps_unicode(sto
     ]
     assert stats.reactions_weekly == 3
     assert stats.reactions_all_time == 3
+
+
+def test_imagegen_all_time_timing_resolutions_and_steps(store):
+    empty = store.build_stats(1, WHEN)
+    assert empty.imagegen.avg_seconds_all_time is None
+    assert empty.imagegen.resolutions_all_time == ()
+    assert empty.imagegen.steps_all_time == ()
+
+    # Week 1: 6 different resolutions and steps, plus timing.
+    w1_res = [
+        (1024, 1024, 10, 4),
+        (832, 1216, 20, 3),
+        (1216, 832, 30, 2),
+        (768, 1024, 40, 2),
+        (1024, 768, 50, 2),
+        (512, 512, 60, 1),
+    ]
+    for w, h, stp, count in w1_res:
+        for _ in range(count):
+            store.record_imagegen(
+                1,
+                model="krea2",
+                width=w,
+                height=h,
+                steps=stp,
+                seconds=4.0,
+                success=True,
+            )
+    store.close_week(1, WEEK, datetime(2026, 11, 22, 21, 0, tzinfo=LA))
+
+    # Week 2: only 512x512 is used this week with slower timing.
+    w2_when = datetime(2026, 11, 24, 12, 0, tzinfo=LA)
+    for _ in range(2):
+        store.record_imagegen(
+            1,
+            model="krea2",
+            width=512,
+            height=512,
+            steps=60,
+            seconds=11.0,
+            success=True,
+        )
+
+    live = store.build_stats(1, w2_when)
+    # Total runs: 14 * 4.0 + 2 * 11.0 = 78.0 / 16 = 4.875
+    assert live.imagegen.avg_seconds == pytest.approx(11.0)
+    assert live.imagegen.avg_seconds_all_time == pytest.approx(78.0 / 16.0)
+    # 512x512 now has all_time=3, tied with 832x1216 (3); 1024x1024 has 4. Limited to 5 (IMAGE_TOP_N).
+    assert len(live.imagegen.resolutions_all_time) == 5
+    assert live.imagegen.resolutions_all_time[0].key == "1024x1024"
+    assert live.imagegen.resolutions_all_time[0].all_time == 4
+    assert len(live.imagegen.steps_all_time) == 5
+    assert live.imagegen.steps_all_time[0].key == "10"
+    assert all(row.all_time > 0 for row in live.imagegen.resolutions_all_time)
+
+    # Closed-week rebuild preserves live all-time imagegen fields.
+    rebuilt = store.build_stats(1, datetime(2026, 11, 22, 21, 5, tzinfo=LA), week_start=WEEK)
+    assert rebuilt.imagegen.avg_seconds == pytest.approx(4.0)
+    assert rebuilt.imagegen.avg_seconds_all_time == pytest.approx(78.0 / 16.0)
+    assert rebuilt.imagegen.resolutions_all_time == live.imagegen.resolutions_all_time
+    assert rebuilt.imagegen.steps_all_time == live.imagegen.steps_all_time

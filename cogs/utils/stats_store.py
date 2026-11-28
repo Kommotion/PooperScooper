@@ -296,6 +296,9 @@ class ImageGenSummary:
     generation_count_all_time: int = 0
     success_count_all_time: int = 0
     error_count_all_time: int = 0
+    avg_seconds_all_time: float | None = None
+    resolutions_all_time: tuple[DimCount, ...] = ()
+    steps_all_time: tuple[DimCount, ...] = ()
 
 
 def _empty_imagegen() -> ImageGenSummary:
@@ -367,6 +370,7 @@ class WeeklyStats:
     top_active_members_all_time: tuple[MemberCount, ...] = ()
     top_voice_members: tuple[MemberCount, ...] = ()
     top_voice_members_all_time: tuple[MemberCount, ...] = ()
+    active_members_all_time: int = 0
 
     @property
     def week_end(self) -> date:
@@ -2010,6 +2014,7 @@ class StatsStore:
 
         top_active_members, top_voice_members = _top_members(member_rows, column="weekly")
         top_active_members_all, top_voice_members_all = _top_members(member_rows, column="all_time")
+        active_all_time = len({int(row["user_id"]) for row in member_rows if int(row["all_time"]) > 0})
 
         top_channels, bottom_channels, dead_channels = _split_channels(channels, known_channel_ids)
         top_channels_all, bottom_channels_all, _dead_all = _split_channels(
@@ -2090,6 +2095,7 @@ class StatsStore:
             top_active_members_all_time=top_active_members_all,
             top_voice_members=top_voice_members,
             top_voice_members_all_time=top_voice_members_all,
+            active_members_all_time=active_all_time,
         )
         if self.last_posted_week_start(guild_id) == week:
             card = self._load_card_state(guild_id, week)
@@ -3162,6 +3168,9 @@ def _imagegen_from_payload(raw, live: ImageGenSummary) -> ImageGenSummary:
         generation_count_all_time=live.generation_count_all_time,
         success_count_all_time=live.success_count_all_time,
         error_count_all_time=live.error_count_all_time,
+        avg_seconds_all_time=live.avg_seconds_all_time,
+        resolutions_all_time=live.resolutions_all_time,
+        steps_all_time=live.steps_all_time,
     )
 
 
@@ -3620,6 +3629,16 @@ def _imagegen_summary(rows, totals) -> ImageGenSummary:
             if int(row["weekly"]) > 0 or int(row["all_time"]) > 0
         )
 
+    def top_all_time(dimension: str, *, limit: int | None = IMAGE_TOP_N) -> tuple[DimCount, ...]:
+        items = [row for row in grouped.get(dimension, []) if int(row["all_time"]) > 0]
+        items = sorted(items, key=lambda row: (-int(row["all_time"]), -int(row["weekly"]), str(row["item_key"])))
+        if limit is not None:
+            items = items[:limit]
+        return tuple(
+            DimCount(str(row["item_key"]), int(row["weekly"]), int(row["all_time"]))
+            for row in items
+        )
+
     outcomes = {str(row["item_key"]): row for row in grouped.get("outcome", [])}
     followups = {str(row["item_key"]): row for row in grouped.get("followup", [])}
     success = int(outcomes["success"]["weekly"]) if "success" in outcomes else 0
@@ -3630,6 +3649,8 @@ def _imagegen_summary(rows, totals) -> ImageGenSummary:
     by_metric = {str(row["metric"]): row for row in totals}
     seconds = float(by_metric["seconds"]["weekly"]) if "seconds" in by_metric else 0.0
     timed = int(by_metric["timed"]["weekly"]) if "timed" in by_metric else 0
+    seconds_all = float(by_metric["seconds"]["all_time"]) if "seconds" in by_metric else 0.0
+    timed_all = int(by_metric["timed"]["all_time"]) if "timed" in by_metric else 0
     generations = int(by_metric["generations"]["weekly"]) if "generations" in by_metric else 0
     generations_all = int(by_metric["generations"]["all_time"]) if "generations" in by_metric else 0
     success_all = int(outcomes["success"]["all_time"]) if "success" in outcomes else 0
@@ -3653,4 +3674,7 @@ def _imagegen_summary(rows, totals) -> ImageGenSummary:
         generation_count_all_time=generations_all,
         success_count_all_time=success_all,
         error_count_all_time=error_all,
+        avg_seconds_all_time=(seconds_all / timed_all) if timed_all else None,
+        resolutions_all_time=top_all_time("resolution"),
+        steps_all_time=top_all_time("steps"),
     )

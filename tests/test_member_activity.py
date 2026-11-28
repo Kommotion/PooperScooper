@@ -277,6 +277,45 @@ def test_snapshot_and_card_state_have_no_user_ids_and_closed_rebuild_works(store
     )
 
 
+def test_active_members_all_time_distinct_users_and_excluded_from_payloads(store):
+    empty = store.build_stats(1, WHEN)
+    assert empty.active_members_all_time == 0
+
+    # User 101 has all three metrics (should count once); 102 voice only; 103 reaction only.
+    store.record_message(1, 10, 101, WHEN)
+    store.record_reaction(1, 101, "wave", name="wave", is_custom=False, when=WHEN)
+    store.record_voice(1, 70, 101, WHEN, WHEN + timedelta(minutes=10))
+    store.record_voice(1, 70, 102, WHEN, WHEN + timedelta(minutes=5))
+    store.record_reaction(1, 103, "wave", name="wave", is_custom=False, when=WHEN)
+    store.flush()
+    # A zeroed row in member_activity must not be counted.
+    store._conn.execute(
+        "INSERT INTO member_activity (guild_id, user_id, metric, weekly, all_time) VALUES (1, 104, 'messages', 0, 0)"
+    )
+
+    live = store.build_stats(1, WHEN)
+    assert live.active_members_all_time == 3
+
+    closed = store.close_week(1, WEEK, datetime(2026, 11, 22, 21, 0, tzinfo=LA))
+    assert closed is not None
+    assert closed.active_members_all_time == 3
+
+    snap_raw = store._conn.execute(
+        "SELECT summary_json FROM weekly_snapshots WHERE guild_id = 1"
+    ).fetchone()["summary_json"]
+    card_raw = store._conn.execute(
+        "SELECT payload FROM weekly_card_state WHERE guild_id = 1"
+    ).fetchone()["payload"]
+    assert "active_members_all_time" not in snap_raw
+    assert "active_members_all_time" not in card_raw
+
+    # Next week adds another unique member; rebuilding the closed week keeps the live all-time count.
+    next_when = datetime(2026, 11, 24, 12, 0, tzinfo=LA)
+    store.record_message(1, 10, 105, next_when)
+    rebuilt = store.build_stats(1, datetime(2026, 11, 22, 21, 5, tzinfo=LA), week_start=WEEK)
+    assert rebuilt.active_members_all_time == 4
+
+
 def test_ensure_member_message_live_at_is_sticky_and_cog_load_records_enabled_only(tmp_path):
     store = StatsStore(tmp_path / "weekly_stats.sqlite3")
     first = datetime(2026, 11, 27, 16, 0, tzinfo=LA)

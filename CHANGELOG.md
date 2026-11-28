@@ -4,6 +4,21 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.16 — 2026-11-28
+
+### New stuff
+
+- The weekly Sunday card now sports a 12-week trend graph (messages, reactions, and active members), matching the all-time card's look so you can spot the hype waves at a glance.
+- The all-time card now matches the weekly layout too: the same five KPI tiles (messages, reactions, unique members all-time, voice minutes, and image gens), model mix, image-gen panel, and a voice breakdown with channels and hourly bars (voice tracking since Nov 19).
+- The Most active leaderboard tidied up its act: the per-member breakdown hides a count while it's still zero, so no more staring at "0 reacts" until reactions actually start rolling in.
+
+### Background
+
+- Weekly and all-time cards now share a single layout so they stay in sync; dead channels remain weekly-only, and the all-time bottom row is balanced without it.
+- All-time KPI captions use "since" or "tracking since" instead of week-over-week deltas, the all-time Active members tile counts unique members with any stored activity rather than summing weekly actives, and commands moved out of the all-time KPI row into the Top commands panel total.
+- All-time image generation displays runs, average time, model mix, and resolution/steps only; success rate and kept/regen/edit outcomes remain weekly-only because they are not meaningful all-time. Resolution, steps, timing, and voice minutes are tracked since Nov 19, 2026, while image-gen model totals go back further.
+- The Most active subtitle omits a zero messages or reactions count.
+
 ## v2.8.15 — 2026-11-28
 
 ### New stuff

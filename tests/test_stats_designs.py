@@ -14,21 +14,25 @@ import cogs.utils.stats_designs._common as stats_common
 from cogs.utils.stats_designs._common import (
     FOOTER,
     Canvas,
+    Kpi,
     Row,
     bar_fill_width,
     draw_avatar,
     draw_heatmap,
+    draw_kpi,
     font,
+    format_activity_subtitle,
     format_voice_duration,
     heat_color,
     heat_geometry,
     metric_peak,
+    prepare,
 )
 import cogs.utils.stats_designs.design_a as design_a
 from cogs.utils.stats_designs.design_a import SIZE as DESIGN_A_SIZE
 from cogs.utils.stats_designs.design_a import WIDTH as DESIGN_A_WIDTH
 from cogs.utils.stats_designs.design_a import render_alltime
-from cogs.utils.stats_store import MemberCount
+from cogs.utils.stats_store import DimCount, MemberCount, WeekPoint
 from scripts.render_stats_designs import GUILD_NAME, build_preview
 
 PNG_MAGIC = b"\x89PNG\r\n\x1a\n"
@@ -322,3 +326,222 @@ def test_design_a_footer_copy():
     source = inspect.getsource(design_a)
     assert expected in source
     assert "Aggregate counts only." not in source
+
+
+def test_prepare_weekly_and_alltime_view_plumbing(tmp_path):
+    from datetime import date, timedelta
+
+    base_stats, names, _empty = build_preview(tmp_path / "weekly_stats.sqlite3")
+    start = date(2026, 8, 10)
+    history = tuple(
+        WeekPoint(
+            week_start=start + timedelta(weeks=idx),
+            messages=100 + idx,
+            reactions=20 + idx,
+            active_members=10 + idx,
+            commands=5 + idx,
+        )
+        for idx in range(15)
+    )
+    image = replace(
+        base_stats.imagegen,
+        avg_seconds_all_time=6.25,
+        resolutions_all_time=(DimCount("1024x1024", 0, 12), DimCount("832x1216", 3, 8)),
+        steps_all_time=(DimCount("20", 0, 15),),
+    )
+    stats = replace(
+        base_stats,
+        week_start=history[-1].week_start,
+        earliest_week=start,
+        live_since=date(2026, 11, 19),
+        imagegen_since=date(2025, 5, 1),
+        active_members_all_time=87,
+        week_history=history,
+        imagegen=image,
+    )
+
+    weekly_view = prepare(stats, names, GUILD_NAME, scope="weekly")
+    assert len(weekly_view.history_messages) == 12
+    assert len(weekly_view.history_reactions) == 12
+    assert len(weekly_view.history_members) == 12
+    assert weekly_view.history_messages[0] == 103
+    assert weekly_view.history_messages[-1] == 114
+    assert weekly_view.trend_left == "Aug 31, 2026"
+    assert weekly_view.trend_right == weekly_view.week
+    assert weekly_view.commands_total == stats.commands_weekly
+    assert weekly_view.voice_minutes == stats.voice_minutes
+    assert weekly_view.image_timed_since == ""
+
+    alltime_view = prepare(stats, names, GUILD_NAME, scope="all_time")
+    assert len(alltime_view.history_messages) == 15
+    assert alltime_view.trend_left == alltime_view.earliest
+    assert alltime_view.trend_right == alltime_view.week
+    assert alltime_view.commands_total == stats.commands_all_time
+    assert alltime_view.voice_minutes == stats.voice_minutes_all_time
+    assert alltime_view.voice_all_time == stats.voice_minutes_all_time
+    assert alltime_view.avg_seconds == 6.25
+    assert alltime_view.resolutions == [("1024x1024", 12), ("832x1216", 8)]
+    assert alltime_view.steps == [("20", 15)]
+    assert alltime_view.image_runs == image.generation_count_all_time
+    assert alltime_view.image_timed_since == alltime_view.tracking_since
+    assert [kpi.label for kpi in alltime_view.kpis] == [
+        "Messages",
+        "Reactions",
+        "Active members",
+        "Voice minutes",
+        "Image gens",
+    ]
+    assert all(kpi.hide_delta and kpi.delta == "" for kpi in alltime_view.kpis)
+    assert [kpi.current for kpi in alltime_view.kpis] == [
+        stats.messages_all_time,
+        stats.reactions_all_time,
+        87,
+        stats.voice_minutes_all_time,
+        image.generation_count_all_time,
+    ]
+    assert [kpi.caption for kpi in alltime_view.kpis] == [
+        "since Aug 10, 2026",
+        "since Aug 10, 2026",
+        "unique members, all time",
+        "tracking since Nov 19, 2026",
+        "since May 1, 2025",
+    ]
+
+    no_img_since = prepare(replace(stats, imagegen_since=None), names, GUILD_NAME, scope="all_time")
+    assert no_img_since.kpis[4].caption == "tracking since Nov 19, 2026"
+
+
+def test_draw_kpi_caption_rendering():
+    def render_tile(kpi: Kpi) -> bytes:
+        canvas = Canvas((220, 100), (24, 28, 40))
+        draw_kpi(
+            canvas,
+            (0, 0, 220, 100),
+            kpi,
+            label_font=font("medium", 12),
+            value_font=font("bold", 28),
+            delta_font=font("semibold", 13),
+            ink=(240, 240, 240),
+            muted=(150, 155, 165),
+            up=(100, 200, 120),
+            down=(220, 100, 100),
+            accent=(230, 150, 70),
+        )
+        return canvas.png()
+
+    no_cap = render_tile(Kpi("Messages", 1234, None, hide_delta=True))
+    with_cap = render_tile(Kpi("Messages", 1234, None, hide_delta=True, caption="since Jan 10, 2022"))
+    long_cap = render_tile(
+        Kpi("Messages", 1234, None, hide_delta=True, caption="a very long caption that should truncate cleanly")
+    )
+    assert with_cap != no_cap
+    assert long_cap != no_cap
+
+    # Existing KPIs with a delta and no caption render identically.
+    with_delta_a = render_tile(Kpi("Messages", 1234, 1000))
+    with_delta_b = render_tile(Kpi("Messages", 1234, 1000, caption="ignored"))
+    assert with_delta_a == with_delta_b
+
+
+def test_design_a_shared_layout_weekly_and_alltime(tmp_path, monkeypatch):
+    from datetime import date, timedelta
+
+    base_stats, names, _empty = build_preview(tmp_path / "weekly_stats.sqlite3")
+    start = date(2026, 8, 10)
+    history = tuple(
+        WeekPoint(
+            week_start=start + timedelta(weeks=idx),
+            messages=200 + idx * 30,
+            reactions=40 + idx * 5,
+            active_members=15 + idx,
+            commands=10 + idx,
+        )
+        for idx in range(15)
+    )
+    image = replace(
+        base_stats.imagegen,
+        avg_seconds_all_time=21.5,
+        resolutions_all_time=(DimCount("1024x1024", 4, 50), DimCount("832x1216", 2, 20)),
+        steps_all_time=(DimCount("28", 4, 45), DimCount("8", 2, 25)),
+    )
+    populated = replace(
+        base_stats,
+        week_start=history[-1].week_start,
+        earliest_week=start,
+        live_since=date(2026, 11, 19),
+        imagegen_since=date(2025, 5, 1),
+        active_members_all_time=99,
+        week_history=history,
+        imagegen=image,
+    )
+
+    assert len(prepare(populated, names, GUILD_NAME, scope="weekly").kpis) == 5
+    assert len(prepare(populated, names, GUILD_NAME, scope="all_time").kpis) == 5
+
+    weekly_img = _open(render_stats_card(populated, names, GUILD_NAME))
+    alltime_img = _open(render_alltime_card(populated, names, GUILD_NAME))
+    assert weekly_img.size == alltime_img.size == DESIGN_A_SIZE
+
+    # All-time render with no image timing and no voice data still succeeds.
+    no_timing_or_voice = replace(
+        populated,
+        voice_minutes_all_time=0,
+        top_voice_channels_all_time=(),
+        voice_heatmap_all_time=None,
+        imagegen=replace(
+            image,
+            avg_seconds_all_time=None,
+            resolutions_all_time=(),
+            steps_all_time=(),
+        ),
+    )
+    empty_subpanels_img = _open(render_alltime_card(no_timing_or_voice, names, GUILD_NAME))
+    assert empty_subpanels_img.size == DESIGN_A_SIZE
+
+    # Dead channels panel is present on weekly and absent on all-time.
+    assert populated.dead_channels
+    assert prepare(populated, names, GUILD_NAME, scope="all_time").dead_channels == []
+
+    seen_titles: list[tuple[str, str]] = []
+    real_rows = design_a._rows
+
+    def spy_rows(canvas, box, rows, title, color, **extra):
+        seen_titles.append((extra.get("metric", "weekly"), title))
+        return real_rows(canvas, box, rows, title, color, **extra)
+
+    monkeypatch.setattr(design_a, "_rows", spy_rows)
+    _open(render_stats_card(populated, names, GUILD_NAME))
+    weekly_titles = [t for _m, t in seen_titles]
+    seen_titles.clear()
+    _open(render_alltime_card(populated, names, GUILD_NAME))
+    alltime_titles = [t for _m, t in seen_titles]
+
+    assert "DEAD CHANNELS" in weekly_titles
+    assert "DEAD CHANNELS" not in alltime_titles
+    assert "12-WEEK TREND" != "WEEKLY TREND"
+    for shared in ("TOP CHANNELS", "TOP REACTIONS + MESSAGES", "LEAST-USED EMOJIS", "TOP COMMANDS", "QUIET CHANNELS", "LEAST-USED COMMANDS"):
+        assert shared in weekly_titles
+        assert shared in alltime_titles
+
+
+def test_format_activity_subtitle_and_prepare(tmp_path):
+    assert format_activity_subtitle(15289, 12) == "15,289 msgs · 12 reacts"
+    assert format_activity_subtitle(15289, 0) == "15,289 msgs"
+    assert format_activity_subtitle(0, 12) == "12 reacts"
+    assert format_activity_subtitle(0, 0) == ""
+
+    base_stats, names, _empty = build_preview(tmp_path / "preview.sqlite3")
+    stats = replace(
+        base_stats,
+        top_active_members=(
+            MemberCount(user_id=1, messages=15289, reactions=12, voice_minutes=0),
+            MemberCount(user_id=2, messages=15289, reactions=0, voice_minutes=0),
+            MemberCount(user_id=3, messages=0, reactions=12, voice_minutes=0),
+        ),
+    )
+    view = prepare(stats, names, GUILD_NAME, scope="weekly")
+    assert [row.subtitle for row in view.top_active_members] == [
+        "15,289 msgs · 12 reacts",
+        "15,289 msgs",
+        "12 reacts",
+    ]

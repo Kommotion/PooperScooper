@@ -128,6 +128,18 @@ def format_voice_duration(minutes: int | float | None) -> str:
     return f"{hours:,}h {mins:02d}m"
 
 
+def format_activity_subtitle(messages: int, reactions: int) -> str:
+    """Format the Most active per-member breakdown, omitting zero counts."""
+    parts: list[str] = []
+    msg_count = int(messages or 0)
+    react_count = int(reactions or 0)
+    if msg_count > 0:
+        parts.append(f"{fmt(msg_count)} msgs")
+    if react_count > 0:
+        parts.append(f"{fmt(react_count)} reacts")
+    return " · ".join(parts)
+
+
 def fit(text: str, face: ImageFont.ImageFont, width: int) -> str:
     cleaned = " ".join(str(text).split()) or "—"
     if width <= 0:
@@ -367,6 +379,7 @@ class Kpi:
     current: int
     previous: int | None
     hide_delta: bool = False
+    caption: str = ""
 
     @property
     def delta(self) -> str:
@@ -419,6 +432,10 @@ class View:
     image_runs_all_time: int = 0
     top_active_members: list[MemberRow] = field(default_factory=list)
     top_voice_members: list[MemberRow] = field(default_factory=list)
+    trend_left: str = ""
+    trend_right: str = ""
+    image_timed_since: str = ""
+    commands_total: int = 0
 
 
 def _attr_map(names, attr: str) -> dict:
@@ -571,8 +588,12 @@ def _model_label(key: str) -> str:
     return _MODEL_LABELS.get(text, text)
 
 
-def _dim_pairs(rows) -> list[tuple[str, int]]:
-    return [(str(row.key), int(row.weekly)) for row in rows if int(row.weekly) > 0]
+def _dim_pairs(rows, metric: str = "weekly") -> list[tuple[str, int]]:
+    return [
+        (str(row.key), int(getattr(row, metric)))
+        for row in rows
+        if int(getattr(row, metric)) > 0
+    ]
 
 
 def _month_day_year(value) -> str:
@@ -648,6 +669,7 @@ def prepare(stats, names, guild_name: str, *, scope: str = "weekly", least_metri
                 glyph = str(row.name or row.emoji_key or "")
                 reactions.append(Row(_unicode_row_label(glyph), row.weekly, row.all_time, glyph or None))
     history = list(getattr(stats, "week_history", ()) or ())
+    trend_history = history if all_time else history[-12:]
     earliest = getattr(stats, "earliest_week", None) or stats.week_start
     live_since = getattr(stats, "live_since", None)
     if live_since is None:
@@ -655,14 +677,28 @@ def prepare(stats, names, guild_name: str, *, scope: str = "weekly", least_metri
 
         live_since = _date(2026, 11, 19)
     imagegen_since = getattr(stats, "imagegen_since", None)
+    earliest_label = _month_day_year(earliest)
+    week_label = _week_label(stats)
+    tracking_since_label = _month_day_year(live_since)
+    imagegen_since_label = _month_day_year(imagegen_since) if imagegen_since else ""
+    trend_left = earliest_label if all_time else (_month_day_year(trend_history[0].week_start) if trend_history else "")
+    trend_right = week_label
     messages_total = int(stats.messages_all_time)
     reactions_total = int(stats.reactions_all_time)
-    commands_total = int(stats.commands_all_time)
+    commands_total = int(stats.commands_all_time) if all_time else int(stats.commands_weekly)
+    active_members_all_time = int(getattr(stats, "active_members_all_time", 0) or 0)
+    voice_all_time = int(stats.voice_minutes_all_time)
+    image_runs_all_time = int(getattr(image, "generation_count_all_time", 0) or 0)
     if all_time:
+        image_caption = (
+            f"since {imagegen_since_label}" if imagegen_since_label else f"tracking since {tracking_since_label}"
+        )
         kpis = [
-            Kpi("Messages", messages_total, None, hide_delta=True),
-            Kpi("Reactions", reactions_total, None, hide_delta=True),
-            Kpi("Commands", commands_total, None, hide_delta=True),
+            Kpi("Messages", messages_total, None, hide_delta=True, caption=f"since {earliest_label}"),
+            Kpi("Reactions", reactions_total, None, hide_delta=True, caption=f"since {earliest_label}"),
+            Kpi("Active members", active_members_all_time, None, hide_delta=True, caption="unique members, all time"),
+            Kpi("Voice minutes", voice_all_time, None, hide_delta=True, caption=f"tracking since {tracking_since_label}"),
+            Kpi("Image gens", image_runs_all_time, None, hide_delta=True, caption=image_caption),
         ]
     else:
         kpis = [
@@ -686,7 +722,7 @@ def prepare(stats, names, guild_name: str, *, scope: str = "weekly", least_metri
             name=_clean_display_name(users.get(int(row.user_id))),
             value=int(getattr(row, "activity", int(row.messages) + int(row.reactions))),
             value_text=fmt(int(getattr(row, "activity", int(row.messages) + int(row.reactions)))),
-            subtitle=f"{fmt(int(row.messages))} msgs · {fmt(int(row.reactions))} reacts",
+            subtitle=format_activity_subtitle(row.messages, row.reactions),
             avatar=avatars.get(int(row.user_id)),
         )
         for row in active_member_source
@@ -704,7 +740,7 @@ def prepare(stats, names, guild_name: str, *, scope: str = "weekly", least_metri
     ]
     return View(
         guild=str(guild_name or "Server"),
-        week=_week_label(stats),
+        week=week_label,
         kpis=kpis,
         top_channels=[
             Row(_channel_label(channels, row.channel_id, True), row.weekly, row.all_time)
@@ -726,33 +762,39 @@ def prepare(stats, names, guild_name: str, *, scope: str = "weekly", least_metri
             Row(_channel_label(channels, row.channel_id, False), row.weekly, row.all_time)
             for row in voice_rows
         ],
-        voice_minutes=int(stats.voice_minutes),
-        voice_all_time=int(stats.voice_minutes_all_time),
+        voice_minutes=voice_all_time if all_time else int(stats.voice_minutes),
+        voice_all_time=voice_all_time,
         heatmap=heat,
         voice_heatmap=voice_heat,
         daily=[sum(row) for row in heat],
         voice_daily=[sum(row) for row in voice_heat],
         voice_by_hour=[sum(heat_row[hour] for heat_row in voice_heat) for hour in range(24)],
         models=models,
-        resolutions=_dim_pairs(image.resolutions),
-        steps=_dim_pairs(image.steps),
+        resolutions=_dim_pairs(getattr(image, "resolutions_all_time", ()), "all_time")
+        if all_time
+        else _dim_pairs(image.resolutions),
+        steps=_dim_pairs(getattr(image, "steps_all_time", ()), "all_time") if all_time else _dim_pairs(image.steps),
         success_rate=image.success_rate,
-        avg_seconds=image.avg_seconds,
-        image_runs=int(image.generation_count),
+        avg_seconds=getattr(image, "avg_seconds_all_time", None) if all_time else image.avg_seconds,
+        image_runs=image_runs_all_time if all_time else int(image.generation_count),
         image_success=int(image.success_count),
         image_errors=int(image.error_count),
         kept=int(image.kept_first),
         regenerated=int(image.regenerate_count),
         edited=int(image.edit_count),
-        history_messages=[int(point.messages) for point in history],
-        history_reactions=[int(point.reactions) for point in history],
-        history_members=[int(point.active_members) for point in history],
-        earliest=_month_day_year(earliest),
-        tracking_since=_month_day_year(live_since),
-        imagegen_since=_month_day_year(imagegen_since) if imagegen_since else "",
-        image_runs_all_time=int(getattr(image, "generation_count_all_time", 0) or 0),
+        history_messages=[int(point.messages) for point in trend_history],
+        history_reactions=[int(point.reactions) for point in trend_history],
+        history_members=[int(point.active_members) for point in trend_history],
+        earliest=earliest_label,
+        tracking_since=tracking_since_label,
+        imagegen_since=imagegen_since_label,
+        image_runs_all_time=image_runs_all_time,
         top_active_members=top_active_members,
         top_voice_members=top_voice_members,
+        trend_left=trend_left,
+        trend_right=trend_right,
+        image_timed_since=tracking_since_label if all_time else "",
+        commands_total=commands_total,
     )
 
 
@@ -1331,13 +1373,17 @@ def draw_kpi(
         sy = y1 - pad - sh
         if sx > x0 + pad:
             canvas.paste(spark, (sx, sy))
-    if kpi.hide_delta or not kpi.delta:
-        return
-    color = tone_color(kpi.tone, up, down, muted, accent)
     delta_y = y1 - pad - 2
     if spark is not None:
         delta_y = sy - 4
-    canvas.text((x0 + pad, delta_y), kpi.delta, delta_font, color, max_width=x1 - x0 - pad * 2 - (spark.size[0] + 8 if spark is not None else 0), anchor="lb")
+    max_w = x1 - x0 - pad * 2 - (spark.size[0] + 8 if spark is not None else 0)
+    if kpi.hide_delta or not kpi.delta:
+        if kpi.caption:
+            cap_size = max(8, int(getattr(delta_font, "size", 14)) - 1)
+            canvas.text((x0 + pad, delta_y), kpi.caption, font("regular", cap_size), muted, max_width=max_w, anchor="lb")
+        return
+    color = tone_color(kpi.tone, up, down, muted, accent)
+    canvas.text((x0 + pad, delta_y), kpi.delta, delta_font, color, max_width=max_w, anchor="lb")
 
 
 def sparkline(values: list[int], size: tuple[int, int], color, fill) -> Image.Image:
