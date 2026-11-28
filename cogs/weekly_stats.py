@@ -21,6 +21,7 @@ import discord
 from discord.ext import commands, tasks
 
 from cogs.utils.constants import POOPER_APP_ID
+from cogs.utils.message_emoji import parse_custom_emojis
 from cogs.utils.stats_card import CardNames, render_alltime_card, render_stats_card
 from cogs.utils.stats_commands import (
     alias_map_from_bot,
@@ -242,7 +243,15 @@ class WeeklyStats(commands.Cog):
         self._source_command_map: dict[str, str] | None = None
 
     async def cog_load(self) -> None:
+        self._ensure_message_emoji_live_at()
         self._start_loops()
+
+    def _ensure_message_emoji_live_at(self) -> None:
+        now = self._now()
+        for guild_id, cfg in list(self.guilds.items()):
+            if not cfg.enabled:
+                continue
+            self.store.ensure_message_emoji_live_at(int(guild_id), now)
 
     def cog_unload(self) -> None:
         self.flush_loop.cancel()
@@ -321,7 +330,12 @@ class WeeklyStats(commands.Cog):
             name, app_id, bot_name = foreign
             self.store.record_command(int(guild.id), name, "slash", app_id=app_id, bot_name=bot_name)
         author = getattr(message, "author", None)
-        if author is None or getattr(author, "bot", False):
+        if (
+            author is None
+            or getattr(author, "bot", False)
+            or getattr(author, "system", False)
+            or bool(getattr(message, "webhook_id", None))
+        ):
             return
         channel = getattr(message, "channel", None)
         channel_id = _tracked_channel_id(channel)
@@ -330,6 +344,14 @@ class WeeklyStats(commands.Cog):
             return
         when = getattr(message, "created_at", None) or self._now()
         self.store.record_message(guild.id, channel_id, user_id, when)
+        for emoji_id, emoji_name, _animated in parse_custom_emojis(getattr(message, "content", "")):
+            self.store.record_message_emoji(
+                guild.id,
+                emoji_id,
+                name=emoji_name,
+                is_custom=True,
+                when=when,
+            )
 
     @commands.Cog.listener()
     async def on_raw_reaction_add(self, payload: discord.RawReactionActionEvent) -> None:

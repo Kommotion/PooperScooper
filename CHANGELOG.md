@@ -4,6 +4,19 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.13 — 2026-11-27
+
+### New stuff
+
+- Admin weekly stats now track custom server emojis used in messages, not just as reactions, so the least-used and unused emoji list is accurate.
+- A one-time history scan fills in message-emoji use from the start of the server; live tracking continues from this deploy.
+
+### Background
+
+- Message-emoji counts are stored separately from reaction counts; least-used rankings sum both.
+- The history backfill is a standalone REST script with its own checkpoints and does not rewrite reaction totals.
+- Mentions inside code blocks are skipped, and message edits and deletes are ignored (matching reaction removals).
+
 ## v2.8.12 — 2026-11-27
 
 ### New stuff

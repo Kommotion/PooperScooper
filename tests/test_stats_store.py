@@ -347,6 +347,7 @@ def test_schema_columns_do_not_store_content_prompt_or_text(store):
     assert tables
     names = {row["name"] for row in tables}
     assert "user_counters" not in names
+    assert {"message_emoji_counts", "message_emoji_span", "message_emoji_meta"} <= names
     assert _user_id_tables(store._conn) == {"active_members"}
     for row in tables:
         info = store._conn.execute(f"PRAGMA table_info({row['name']})").fetchall()
@@ -653,3 +654,115 @@ def test_closed_week_imagegen_backfill_is_idempotent(store):
     )
     assert payload_again["imagegen_success"] == 3
     assert payload_again["imagegen_error"] == 1
+
+
+def test_message_emoji_recording_flush_and_weekly_reset(store):
+    store.record_message_emoji(1, "111", name="spark", is_custom=True, when=WHEN)
+    store.record_message_emoji(1, "111", name="spark", is_custom=True, when=WHEN, amount=2)
+    store.record_message_emoji(2, "222", name="wave", is_custom=True, when=WHEN)
+
+    assert _outside_count(store.path, "message_emoji_counts") == 0
+    assert _outside_count(store.path, "reaction_counts") == 0
+    assert _outside_count(store.path, "activity_heatmap") == 0
+    assert _outside_count(store.path, "active_members") == 0
+
+    store.flush()
+    assert _outside_count(store.path, "message_emoji_counts") == 2
+    assert _outside_count(store.path, "reaction_counts") == 0
+    assert _outside_count(store.path, "activity_heatmap") == 0
+    assert _outside_count(store.path, "active_members") == 0
+
+    row = store._conn.execute(
+        "SELECT weekly, all_time FROM message_emoji_counts WHERE guild_id = 1 AND emoji_key = '111'"
+    ).fetchone()
+    assert (row["weekly"], row["all_time"]) == (3, 3)
+
+    store.close_week(1, WEEK, datetime(2026, 11, 22, 21, tzinfo=LA))
+    after_close = store._conn.execute(
+        "SELECT weekly, all_time FROM message_emoji_counts WHERE guild_id = 1 AND emoji_key = '111'"
+    ).fetchone()
+    assert (after_close["weekly"], after_close["all_time"]) == (0, 3)
+
+    other_guild = store._conn.execute(
+        "SELECT weekly, all_time FROM message_emoji_counts WHERE guild_id = 2 AND emoji_key = '222'"
+    ).fetchone()
+    assert (other_guild["weekly"], other_guild["all_time"]) == (1, 1)
+
+    late_sunday = datetime(2026, 11, 22, 21, 30, tzinfo=LA)
+    store.record_message_emoji(1, "111", name="spark", is_custom=True, when=late_sunday)
+    store.flush()
+    after_late = store._conn.execute(
+        "SELECT weekly, all_time FROM message_emoji_counts WHERE guild_id = 1 AND emoji_key = '111'"
+    ).fetchone()
+    assert (after_late["weekly"], after_late["all_time"]) == (0, 4)
+
+
+def test_message_emoji_live_at_is_sticky_and_isolated(store):
+    first = datetime(2026, 11, 19, 10, 0, tzinfo=LA)
+    later = datetime(2026, 11, 20, 18, 30, tzinfo=LA)
+
+    assert store.recorded_message_emoji_live_at(1) is None
+    saved = store.ensure_message_emoji_live_at(1, first)
+    assert saved == first
+    assert store.recorded_message_emoji_live_at(1) == first
+    assert store.recorded_live_at(1) is None
+
+    second = store.ensure_message_emoji_live_at(1, later)
+    assert second == first
+    assert store.recorded_message_emoji_live_at(1) == first
+
+    store._conn.execute(
+        "INSERT INTO message_emoji_span (guild_id, channel_id, low_id, high_id) VALUES (1, 10, 100, 200)"
+    )
+    store._conn.execute(
+        "INSERT INTO backfill_span (guild_id, channel_id, low_id, high_id) VALUES (1, 10, 300, 400)"
+    )
+    assert store.message_emoji_spans(1, 10) == [(100, 200)]
+    assert store.backfill_spans(1, 10) == [(300, 400)]
+
+
+def test_least_custom_sums_reactions_and_messages_without_changing_top_reactions(store):
+    prior = WHEN - timedelta(days=7)
+    store.record_reaction(1, 5, "111", name="old_spark", is_custom=True, when=prior)
+    store.record_message_emoji(1, "111", name="old_spark", is_custom=True, when=prior, amount=2)
+    store.record_message_emoji(1, "222", name="msg_only", is_custom=True, when=prior, amount=4)
+    store.record_message_emoji(1, "999", name="deleted", is_custom=True, when=prior, amount=1)
+    store.close_week(1, date(2026, 11, 9), datetime(2026, 11, 15, 21, tzinfo=LA))
+
+    store.record_reaction(1, 5, "111", name="old_spark", is_custom=True, when=WHEN)
+    store.record_message_emoji(1, "111", name="old_spark", is_custom=True, when=WHEN, amount=3)
+    store.record_message_emoji(1, "222", name="msg_only", is_custom=True, when=WHEN, amount=1)
+
+    stats = store.build_stats(
+        1,
+        WHEN,
+        known_custom_emojis=[
+            ("111", "spark"),
+            ("222", "wave"),
+            ("333", "unused"),
+        ],
+    )
+
+    assert [(row.emoji_key, row.weekly, row.all_time) for row in stats.top_reactions] == [
+        ("111", 1, 2),
+    ]
+    assert [(row.emoji_key, row.weekly, row.all_time) for row in stats.top_reactions_all_time] == [
+        ("111", 1, 2),
+    ]
+    assert stats.reactions_weekly == 1
+    assert stats.reactions_all_time == 2
+
+    all_time_rows = [(row.emoji_key, row.name, row.weekly, row.all_time) for row in stats.least_custom_emojis]
+    assert all_time_rows == [
+        ("333", "unused", 0, 0),
+        ("222", "wave", 1, 5),
+        ("111", "spark", 4, 7),
+    ]
+    weekly_rows = [(row.emoji_key, row.name, row.weekly, row.all_time) for row in stats.least_custom_emojis_weekly]
+    assert weekly_rows == [
+        ("333", "unused", 0, 0),
+        ("222", "wave", 1, 5),
+        ("111", "spark", 4, 7),
+    ]
+    assert "999" not in {row.emoji_key for row in stats.least_custom_emojis}
+    assert "999" not in {row.emoji_key for row in stats.least_custom_emojis_weekly}

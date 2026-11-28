@@ -61,12 +61,25 @@ def _cog(store: StatsStore, bot=None) -> WeeklyStats:
     return WeeklyStats(bot or SimpleNamespace(), store=store, guilds=_guilds())
 
 
-def _message(guild_id, user_id, channel_id, *, bot=False, when=WHEN, channel=None):
+def _message(
+    guild_id,
+    user_id,
+    channel_id,
+    *,
+    bot=False,
+    system=False,
+    webhook_id=None,
+    content="",
+    when=WHEN,
+    channel=None,
+):
     return SimpleNamespace(
         guild=None if guild_id is None else SimpleNamespace(id=guild_id),
-        author=SimpleNamespace(id=user_id, bot=bot),
+        author=SimpleNamespace(id=user_id, bot=bot, system=system),
         channel=channel if channel is not None else SimpleNamespace(id=channel_id),
         created_at=when,
+        content=content,
+        webhook_id=webhook_id,
     )
 
 
@@ -1075,5 +1088,86 @@ def test_report_channel_id_resolves_outside_the_stats_guild(tmp_path):
         assert posted.messages_all_time == 1
         assert posted.guild_id == MTS_GUILD_ID
         assert MTS_REPORT_CHANNEL_ID == MTS_ILLUMINAUGHTY_CHANNEL_ID
+    finally:
+        store.close()
+
+
+def test_message_emoji_live_tracking_and_skips(tmp_path):
+    store = StatsStore(tmp_path / "weekly_stats.sqlite3")
+    spark_id = "111111111111111111"
+    wave_id = "222222222222222222"
+    code_id = "333333333333333333"
+    sample = f"<:spark:{spark_id}> <:spark:{spark_id}> <a:wave:{wave_id}> `<:skip:{code_id}>`"
+
+    async def scenario():
+        cog = _cog(store)
+        listener_names = {name for name, _callback in cog.get_listeners()}
+        assert "on_message_edit" not in listener_names
+        assert "on_message_delete" not in listener_names
+
+        await cog.on_message(_message(ENABLED, 5, 10, content=sample))
+        await cog.on_message(_message(ENABLED, 6, 10, bot=True, content=sample))
+        await cog.on_message(_message(ENABLED, 7, 10, system=True, content=sample))
+        await cog.on_message(_message(ENABLED, 8, 10, webhook_id=987654321, content=sample))
+        await cog.on_message(_message(DISABLED, 5, 10, content=sample))
+        await cog.on_message(_message(None, 5, 10, content=sample))
+
+    try:
+        asyncio.run(scenario())
+        store.flush()
+        rows = {
+            row["emoji_key"]: (row["emoji_name"], row["is_custom"], row["weekly"], row["all_time"])
+            for row in store._conn.execute(
+                "SELECT emoji_key, emoji_name, is_custom, weekly, all_time FROM message_emoji_counts WHERE guild_id = ?",
+                (ENABLED,),
+            ).fetchall()
+        }
+        assert rows == {
+            spark_id: ("spark", 1, 2, 2),
+            wave_id: ("wave", 1, 1, 1),
+        }
+        assert store._conn.execute("SELECT COUNT(*) FROM reaction_counts").fetchone()[0] == 0
+        assert store._conn.execute(
+            "SELECT COUNT(*) FROM message_emoji_counts WHERE guild_id = ?",
+            (DISABLED,),
+        ).fetchone()[0] == 0
+
+        stats = store.build_stats(
+            ENABLED,
+            WHEN,
+            known_custom_emojis=[(spark_id, "spark"), (wave_id, "wave"), (code_id, "unused")],
+        )
+        assert stats.messages_weekly == 1
+        assert stats.top_reactions == ()
+        assert [(row.emoji_key, row.weekly, row.all_time) for row in stats.least_custom_emojis] == [
+            (code_id, 0, 0),
+            (wave_id, 1, 1),
+            (spark_id, 2, 2),
+        ]
+    finally:
+        store.close()
+
+
+def test_cog_load_records_sticky_message_emoji_live_at_for_enabled_guilds(tmp_path):
+    store = StatsStore(tmp_path / "weekly_stats.sqlite3")
+    first = datetime(2026, 11, 27, 16, 0, tzinfo=LA)
+    later = datetime(2026, 11, 28, 9, 30, tzinfo=LA)
+
+    async def load_once(now):
+        cog = _cog(store)
+        cog._now = lambda: now
+        try:
+            await cog.cog_load()
+        finally:
+            cog.cog_unload()
+
+    try:
+        asyncio.run(load_once(first))
+        assert store.recorded_message_emoji_live_at(ENABLED) == first
+        assert store.recorded_message_emoji_live_at(DISABLED) is None
+
+        asyncio.run(load_once(later))
+        assert store.recorded_message_emoji_live_at(ENABLED) == first
+        assert store.recorded_message_emoji_live_at(DISABLED) is None
     finally:
         store.close()

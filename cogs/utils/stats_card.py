@@ -385,7 +385,7 @@ def _sections(stats: WeeklyStats, names: CardNames) -> list[tuple[str, list[str]
     return [
         ("Channels", channels),
         ("Reactions", reactions),
-        ("Least-used custom emojis", emojis),
+        ("Least-used custom emojis (reactions + messages)", emojis),
         ("Commands", commands),
         ("Image generation", image_lines),
         ("Active members", [_member_line(stats)]),

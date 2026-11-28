@@ -144,11 +144,32 @@ CREATE TABLE IF NOT EXISTS history_applied (
     message_id INTEGER NOT NULL,
     PRIMARY KEY (guild_id, source, message_id)
 );
+CREATE TABLE IF NOT EXISTS message_emoji_counts (
+    guild_id INTEGER NOT NULL,
+    emoji_key TEXT NOT NULL,
+    emoji_name TEXT NOT NULL,
+    is_custom INTEGER NOT NULL DEFAULT 0,
+    weekly INTEGER NOT NULL DEFAULT 0,
+    all_time INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, emoji_key)
+);
+CREATE TABLE IF NOT EXISTS message_emoji_span (
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    low_id INTEGER NOT NULL,
+    high_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, channel_id, low_id)
+);
+CREATE TABLE IF NOT EXISTS message_emoji_meta (
+    guild_id INTEGER PRIMARY KEY,
+    live_at TEXT
+);
 """
 
 _ZERO_TABLES = (
     "channel_messages",
     "reaction_counts",
+    "message_emoji_counts",
     "command_counts",
     "voice_channels",
     "activity_heatmap",
@@ -332,6 +353,7 @@ class _Buffer:
         # The last key field is whether the amount belongs in the open weekly column.
         self.channels: dict[tuple[int, int, bool], int] = {}
         self.reactions: dict[tuple[int, str, bool], list] = {}
+        self.message_emojis: dict[tuple[int, str, bool], list] = {}
         self.commands: dict[tuple[int, str, str, int, bool], int] = {}
         self.command_bots: dict[tuple[int, str, str, int], str] = {}
         self.voice_channels: dict[tuple[int, int, bool], int] = {}
@@ -345,6 +367,7 @@ class _Buffer:
         return not (
             self.channels
             or self.reactions
+            or self.message_emojis
             or self.commands
             or self.voice_channels
             or self.heatmap
@@ -368,6 +391,18 @@ class _Buffer:
         current = self.reactions.get(key)
         if current is None:
             self.reactions[key] = [amount, name, bool(is_custom)]
+            return
+        current[0] += amount
+        current[1] = name
+        current[2] = bool(is_custom)
+
+    def add_message_emoji(
+        self, guild_id: int, emoji_key: str, name: str, is_custom: bool, amount: int = 1, *, weekly: bool = True
+    ) -> None:
+        key = (guild_id, emoji_key, bool(weekly))
+        current = self.message_emojis.get(key)
+        if current is None:
+            self.message_emojis[key] = [amount, name, bool(is_custom)]
             return
         current[0] += amount
         current[1] = name
@@ -484,6 +519,14 @@ class BackfillPart:
     heatmap: tuple = ()
     active_ids: tuple = ()
     member_delta: int = 0
+
+
+@dataclass(frozen=True)
+class MessageEmojiBackfillPart:
+    """One bucket of message-emoji counts filtered to messages inside a new span."""
+
+    into_current_week: bool
+    emojis: tuple[tuple[str, str, bool, int], ...] = ()
 
 
 class StatsStore:
@@ -606,6 +649,26 @@ class StatsStore:
         if not weekly or user_id is None:
             return
         self._buffer.add_active(guild_id, int(user_id))
+
+    def record_message_emoji(
+        self,
+        guild_id: int,
+        emoji_key: str,
+        *,
+        name: str,
+        is_custom: bool,
+        when: datetime,
+        amount: int = 1,
+    ) -> None:
+        count = int(amount)
+        if count <= 0:
+            return
+        guild_id = int(guild_id)
+        key = _clip(emoji_key, 100) or "?"
+        label = _clip(name or key, 80) or key
+        when = _as_aware(when)
+        weekly = self._weekly_open(guild_id, when)
+        self._buffer.add_message_emoji(guild_id, key, label, bool(is_custom), count, weekly=weekly)
 
     def record_command(
         self,
@@ -756,6 +819,44 @@ class StatsStore:
             return None
         parsed = datetime.fromisoformat(str(row["live_at"]))
         return _as_aware(parsed)
+
+    def message_emoji_spans(self, guild_id: int, channel_id: int) -> list[tuple[int, int]]:
+        rows = self._conn.execute(
+            """
+            SELECT low_id, high_id FROM message_emoji_span
+            WHERE guild_id = ? AND channel_id = ?
+            ORDER BY low_id
+            """,
+            (int(guild_id), int(channel_id)),
+        ).fetchall()
+        return [(int(row["low_id"]), int(row["high_id"])) for row in rows]
+
+    def recorded_message_emoji_live_at(self, guild_id: int) -> datetime | None:
+        row = self._conn.execute(
+            "SELECT live_at FROM message_emoji_meta WHERE guild_id = ?",
+            (int(guild_id),),
+        ).fetchone()
+        if row is None or not row["live_at"]:
+            return None
+        parsed = datetime.fromisoformat(str(row["live_at"]))
+        return _as_aware(parsed)
+
+    def ensure_message_emoji_live_at(self, guild_id: int, when: datetime) -> datetime:
+        guild_id = int(guild_id)
+        existing = self.recorded_message_emoji_live_at(guild_id)
+        if existing is not None:
+            return existing
+        moment = _as_aware(when).astimezone(LA)
+        with self._transaction():
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO message_emoji_meta (guild_id, live_at)
+                VALUES (?, ?)
+                """,
+                (guild_id, moment.isoformat()),
+            )
+        stored = self.recorded_message_emoji_live_at(guild_id)
+        return stored if stored is not None else moment
 
     def apply_backfill(
         self,
@@ -970,6 +1071,104 @@ class StatsStore:
             (guild_id, emoji_key, name, 1 if is_custom else 0, weekly, all_time),
         )
 
+    def apply_message_emoji_backfill(
+        self,
+        guild_id: int,
+        channel_id: int,
+        span: tuple[int, int],
+        parts: list[MessageEmojiBackfillPart] | tuple[MessageEmojiBackfillPart, ...] | list[BackfillPart] | tuple[BackfillPart, ...],
+    ) -> bool:
+        """Apply one newly fetched inclusive snowflake span for message emojis.
+
+        Returns False when that span was already covered. A covered span does
+        not change counters or spans. Current-week parts add to weekly and
+        all_time; historical parts add to all_time only (weekly += 0).
+        """
+        guild_id = int(guild_id)
+        channel_id = int(channel_id)
+        low, high = int(span[0]), int(span[1])
+        if high < low:
+            return False
+        if self._message_emoji_span_covered(guild_id, channel_id, low, high):
+            return False
+        with self._transaction():
+            if self._message_emoji_span_covered(guild_id, channel_id, low, high):
+                return False
+            for part in parts:
+                into_current = bool(part.into_current_week)
+                rows = getattr(part, "emojis", None)
+                if rows is None:
+                    rows = getattr(part, "reactions", ())
+                for raw in rows or ():
+                    key, name, is_custom, count = raw[0], raw[1], raw[2], int(raw[3])
+                    if count <= 0:
+                        continue
+                    emoji_key = _clip(str(key), 100) or "?"
+                    label = _clip(str(name or emoji_key), 80) or emoji_key
+                    weekly_amount = count if into_current else 0
+                    self._upsert_message_emoji(
+                        guild_id, emoji_key, label, bool(is_custom), weekly_amount, count
+                    )
+            self._add_message_emoji_span(guild_id, channel_id, low, high)
+        return True
+
+    def _message_emoji_span_covered(self, guild_id: int, channel_id: int, low: int, high: int) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1 FROM message_emoji_span
+            WHERE guild_id = ? AND channel_id = ? AND low_id <= ? AND high_id >= ?
+            LIMIT 1
+            """,
+            (guild_id, channel_id, low, high),
+        ).fetchone()
+        return row is not None
+
+    def _add_message_emoji_span(self, guild_id: int, channel_id: int, low: int, high: int) -> None:
+        rows = self._conn.execute(
+            "SELECT low_id, high_id FROM message_emoji_span WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, channel_id),
+        ).fetchall()
+        spans = [(int(row["low_id"]), int(row["high_id"])) for row in rows]
+        spans.append((low, high))
+        spans.sort()
+        merged: list[tuple[int, int]] = []
+        for lo, hi in spans:
+            if merged and lo <= merged[-1][1]:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], hi))
+            else:
+                merged.append((lo, hi))
+        self._conn.execute(
+            "DELETE FROM message_emoji_span WHERE guild_id = ? AND channel_id = ?",
+            (guild_id, channel_id),
+        )
+        self._conn.executemany(
+            "INSERT INTO message_emoji_span (guild_id, channel_id, low_id, high_id) VALUES (?, ?, ?, ?)",
+            [(guild_id, channel_id, lo, hi) for lo, hi in merged],
+        )
+
+    def _upsert_message_emoji(
+        self,
+        guild_id: int,
+        emoji_key: str,
+        name: str,
+        is_custom: bool,
+        weekly: int,
+        all_time: int,
+    ) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO message_emoji_counts
+                (guild_id, emoji_key, emoji_name, is_custom, weekly, all_time)
+            VALUES (?, ?, ?, ?, ?, ?)
+            ON CONFLICT(guild_id, emoji_key) DO UPDATE SET
+                weekly = weekly + excluded.weekly,
+                all_time = all_time + excluded.all_time,
+                emoji_name = excluded.emoji_name,
+                is_custom = excluded.is_custom
+            """,
+            (guild_id, emoji_key, name, 1 if is_custom else 0, weekly, all_time),
+        )
+
     def _write_backfill_snapshot(self, guild_id: int, week: date, closed_at: datetime) -> None:
         rows = self._conn.execute(
             """
@@ -1087,6 +1286,20 @@ class StatsStore:
             self._conn.execute(
                 """
                 INSERT INTO reaction_counts
+                    (guild_id, emoji_key, emoji_name, is_custom, weekly, all_time)
+                VALUES (?, ?, ?, ?, ?, ?)
+                ON CONFLICT(guild_id, emoji_key) DO UPDATE SET
+                    weekly = weekly + excluded.weekly,
+                    all_time = all_time + excluded.all_time,
+                    emoji_name = excluded.emoji_name,
+                    is_custom = excluded.is_custom
+                """,
+                (guild_id, emoji_key, name, 1 if is_custom else 0, amount if weekly_on else 0, amount),
+            )
+        for (guild_id, emoji_key, weekly_on), (amount, name, is_custom) in buffer.message_emojis.items():
+            self._conn.execute(
+                """
+                INSERT INTO message_emoji_counts
                     (guild_id, emoji_key, emoji_name, is_custom, weekly, all_time)
                 VALUES (?, ?, ?, ?, ?, ?)
                 ON CONFLICT(guild_id, emoji_key) DO UPDATE SET
@@ -1523,6 +1736,13 @@ class StatsStore:
             """,
             (guild_id,),
         ).fetchall()
+        message_emojis = self._conn.execute(
+            """
+            SELECT emoji_key, emoji_name, is_custom, weekly, all_time
+            FROM message_emoji_counts WHERE guild_id = ?
+            """,
+            (guild_id,),
+        ).fetchall()
         commands = self._conn.execute(
             """
             SELECT command_name, kind, weekly, all_time, app_id, bot_name
@@ -1571,8 +1791,9 @@ class StatsStore:
         )
         top_reactions = _top_reactions(reactions)
         top_reactions_all = _top_reactions(reactions, metric="all_time")
-        least_custom = _least_custom(reactions, known_custom_emojis)
-        least_weekly = _least_custom(reactions, known_custom_emojis, metric="weekly")
+        combined_custom = (*reactions, *message_emojis)
+        least_custom = _least_custom(combined_custom, known_custom_emojis)
+        least_weekly = _least_custom(combined_custom, known_custom_emojis, metric="weekly")
         top_commands, bottom_commands = _split_commands(commands)
         top_commands_all, bottom_commands_all = _split_commands(commands, metric="all_time")
         imagegen = _imagegen_summary(image_rows, total_rows)
@@ -2863,11 +3084,18 @@ def _least_custom(rows, known, metric: str = "all_time") -> list[ReactionCount]:
         key = str(row["emoji_key"])
         if restrict and key not in allowed:
             continue
-        found[key] = {
-            "name": str(row["emoji_name"]),
-            "weekly": int(row["weekly"]),
-            "all_time": int(row["all_time"]),
-        }
+        slot = found.get(key)
+        if slot is None:
+            found[key] = {
+                "name": str(row["emoji_name"]),
+                "weekly": int(row["weekly"]),
+                "all_time": int(row["all_time"]),
+            }
+        else:
+            slot["weekly"] += int(row["weekly"])
+            slot["all_time"] += int(row["all_time"])
+            if not slot["name"] and row["emoji_name"]:
+                slot["name"] = str(row["emoji_name"])
     if restrict:
         for key, name in allowed.items():
             slot = found.get(key)

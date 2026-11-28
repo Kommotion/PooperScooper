@@ -227,7 +227,7 @@ def test_counts_and_emoji_fallback_when_no_emoji_font(tmp_path, monkeypatch):
         "Most used",
         "/imagegen  1,200 this week  /  4,500 all time",
     ]
-    assert sections["Least-used custom emojis"] == ["quiet  1,500 all time"]
+    assert sections["Least-used custom emojis (reactions + messages)"] == ["quiet  1,500 all time"]
     assert sections["Active members"] == [
         "1,204 active members this week. +80 versus last week's 1,124."
     ]
