@@ -283,7 +283,7 @@ def render(stats, names, guild_name: str, *, watermark: str | None = None) -> by
         canvas,
         top_react,
         view.reactions,
-        "TOP REACTIONS",
+        "TOP REACTIONS + MESSAGES",
         (251, 113, 133),
         pad=reaction_pad,
         min_row=20,
@@ -558,7 +558,7 @@ def render_alltime(stats, names, guild_name: str, *, watermark: str | None = Non
     reactions, emojis, commands = hsplit((M, y, WIDTH - M, y + MID_H), [1, 1, 1], G)
     for box in (reactions, emojis, commands):
         _panel(canvas, box)
-    _rows(canvas, reactions, view.reactions, "TOP REACTIONS", (251, 113, 133), metric="all_time", pad=12, min_row=20, max_row=40)
+    _rows(canvas, reactions, view.reactions, "TOP REACTIONS + MESSAGES", (251, 113, 133), metric="all_time", pad=12, min_row=20, max_row=40)
     _rows(canvas, emojis, view.least_emojis, "LEAST-USED EMOJIS", GOLD, metric="all_time", pad=12, min_row=18, max_row=36)
     _rows(canvas, commands, view.top_commands, "TOP COMMANDS", CYAN, metric="all_time")
 

@@ -1,4 +1,4 @@
-"""Version is 2.8.13 and stays in one place."""
+"""Version is 2.8.14 and stays in one place."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION_ATTR = "cogs.utils.constants.VERSION"
 
 
-def test_version_constant_is_2_8_13():
-    assert constants.VERSION == "2.8.13"
+def test_version_constant_is_2_8_14():
+    assert constants.VERSION == "2.8.14"
     assert constants.__version__ == constants.VERSION
 
 

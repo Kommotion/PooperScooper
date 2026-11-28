@@ -1789,8 +1789,9 @@ class StatsStore:
         top_channels_all, bottom_channels_all, _dead_all = _split_channels(
             channels, known_channel_ids, metric="all_time"
         )
-        top_reactions = _top_reactions(reactions)
-        top_reactions_all = _top_reactions(reactions, metric="all_time")
+        merged_emojis = _combine_emoji_rows(reactions, message_emojis)
+        top_reactions = _top_reactions(merged_emojis)
+        top_reactions_all = _top_reactions(merged_emojis, metric="all_time")
         combined_custom = (*reactions, *message_emojis)
         least_custom = _least_custom(combined_custom, known_custom_emojis)
         least_weekly = _least_custom(combined_custom, known_custom_emojis, metric="weekly")
@@ -3049,6 +3050,34 @@ def _split_channels(rows, known_channel_ids=None, metric: str = "weekly") -> tup
     dead = [row for row in rows if int(row["weekly"]) == 0]
     dead.sort(key=lambda row: (-int(row["all_time"]), int(row["channel_id"])))
     return top, bottom_pool[:TOP_N], dead[:DEAD_LIMIT]
+
+
+def _combine_emoji_rows(*groups) -> list[dict]:
+    """Merge emoji count rows by ``emoji_key``, summing weekly and all-time counts."""
+    merged: dict[str, dict] = {}
+    for group in groups:
+        for row in group:
+            key = str(row["emoji_key"])
+            name = str(row["emoji_name"] or "")
+            is_custom = bool(row["is_custom"])
+            weekly = int(row["weekly"])
+            all_time = int(row["all_time"])
+            slot = merged.get(key)
+            if slot is None:
+                merged[key] = {
+                    "emoji_key": key,
+                    "emoji_name": name,
+                    "is_custom": is_custom,
+                    "weekly": weekly,
+                    "all_time": all_time,
+                }
+            else:
+                slot["weekly"] += weekly
+                slot["all_time"] += all_time
+                slot["is_custom"] = slot["is_custom"] or is_custom
+                if not slot["emoji_name"] and name:
+                    slot["emoji_name"] = name
+    return list(merged.values())
 
 
 def _top_reactions(rows, metric: str = "weekly") -> list[ReactionCount]:

@@ -721,7 +721,7 @@ def test_message_emoji_live_at_is_sticky_and_isolated(store):
     assert store.backfill_spans(1, 10) == [(300, 400)]
 
 
-def test_least_custom_sums_reactions_and_messages_without_changing_top_reactions(store):
+def test_top_and_least_custom_sum_reactions_and_messages(store):
     prior = WHEN - timedelta(days=7)
     store.record_reaction(1, 5, "111", name="old_spark", is_custom=True, when=prior)
     store.record_message_emoji(1, "111", name="old_spark", is_custom=True, when=prior, amount=2)
@@ -744,10 +744,13 @@ def test_least_custom_sums_reactions_and_messages_without_changing_top_reactions
     )
 
     assert [(row.emoji_key, row.weekly, row.all_time) for row in stats.top_reactions] == [
-        ("111", 1, 2),
+        ("111", 4, 7),
+        ("222", 1, 5),
     ]
     assert [(row.emoji_key, row.weekly, row.all_time) for row in stats.top_reactions_all_time] == [
-        ("111", 1, 2),
+        ("111", 4, 7),
+        ("222", 1, 5),
+        ("999", 0, 1),
     ]
     assert stats.reactions_weekly == 1
     assert stats.reactions_all_time == 2
@@ -766,3 +769,29 @@ def test_least_custom_sums_reactions_and_messages_without_changing_top_reactions
     ]
     assert "999" not in {row.emoji_key for row in stats.least_custom_emojis}
     assert "999" not in {row.emoji_key for row in stats.least_custom_emojis_weekly}
+
+
+def test_top_reactions_message_only_outranks_reaction_only_and_keeps_unicode(store):
+    store.record_reaction(1, 5, "😂", name="😂", is_custom=False, when=WHEN)
+    store.record_reaction(1, 5, "😂", name="😂", is_custom=False, when=WHEN)
+    store.record_reaction(1, 5, "444", name="react_only", is_custom=True, when=WHEN)
+    store.record_message_emoji(1, "555", name="msg_only", is_custom=True, when=WHEN, amount=5)
+
+    stats = store.build_stats(
+        1,
+        WHEN,
+        known_custom_emojis=[("444", "react_only"), ("555", "msg_only")],
+    )
+
+    assert [(row.emoji_key, row.is_custom, row.weekly, row.all_time) for row in stats.top_reactions] == [
+        ("555", True, 5, 5),
+        ("😂", False, 2, 2),
+        ("444", True, 1, 1),
+    ]
+    assert [(row.emoji_key, row.is_custom, row.weekly, row.all_time) for row in stats.top_reactions_all_time] == [
+        ("555", True, 5, 5),
+        ("😂", False, 2, 2),
+        ("444", True, 1, 1),
+    ]
+    assert stats.reactions_weekly == 3
+    assert stats.reactions_all_time == 3

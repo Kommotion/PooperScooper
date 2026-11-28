@@ -4,6 +4,17 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.14 — 2026-11-28
+
+### New stuff
+
+- The Sunday stats card's top emoji list now gives credit where it's due: custom emojis typed in messages count alongside reactions, not just reaction clicks. (Least-used already worked this way.)
+
+### Background
+
+- Top rankings now sum reaction counts and typed message-emoji uses, matching how least-used rankings already worked.
+- Section labels now read reactions + messages, while the card's overall reaction totals stay reaction-events only.
+
 ## v2.8.13 — 2026-11-27
 
 ### New stuff

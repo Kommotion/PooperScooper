@@ -1138,7 +1138,10 @@ def test_message_emoji_live_tracking_and_skips(tmp_path):
             known_custom_emojis=[(spark_id, "spark"), (wave_id, "wave"), (code_id, "unused")],
         )
         assert stats.messages_weekly == 1
-        assert stats.top_reactions == ()
+        assert [(row.emoji_key, row.weekly, row.all_time) for row in stats.top_reactions] == [
+            (spark_id, 2, 2),
+            (wave_id, 1, 1),
+        ]
         assert [(row.emoji_key, row.weekly, row.all_time) for row in stats.least_custom_emojis] == [
             (code_id, 0, 0),
             (wave_id, 1, 1),

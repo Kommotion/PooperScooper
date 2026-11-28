@@ -210,11 +210,11 @@ def test_counts_and_emoji_fallback_when_no_emoji_font(tmp_path, monkeypatch):
 
     assert "Leaderboard" not in sections
     assert "Ada" not in "\n".join(line for lines in sections.values() for line in lines)
-    assert sections["Reactions"] == [
+    assert sections["Reactions (reactions + messages)"] == [
         "face with tears of joy  1,500 this week  /  3,200 all time",
         "spark  8 this week  /  40 all time",
     ]
-    assert "😂" not in "\n".join(sections["Reactions"])
+    assert "😂" not in "\n".join(sections["Reactions (reactions + messages)"])
     assert sections["Voice"] == [
         "491 minutes this week  /  2,010 all time",
         "lounge  491 this week  /  2,010 all time",
@@ -255,8 +255,8 @@ def test_emoji_font_draws_unicode_reactions_and_voice_prefix(tmp_path):
     stats = _sample_stats(tmp_path)
     names = _sample_names()
     sections = dict(_sections(stats, names))
-    assert sections["Reactions"][0].startswith("😂 ")
-    assert sections["Reactions"][1].startswith("spark ")
+    assert sections["Reactions (reactions + messages)"][0].startswith("😂 ")
+    assert sections["Reactions (reactions + messages)"][1].startswith("spark ")
     assert sections["Voice"][1].startswith("🔊 lounge ")
     assert not sections["Voice"][1].startswith("#")
     payload = render_stats_card(stats, names, "Menaces to Sobriety")
@@ -270,14 +270,14 @@ def test_emoji_font_draws_unicode_reactions_and_voice_prefix(tmp_path):
         draw,
         4,
         6,
-        sections["Reactions"][0],
+        sections["Reactions (reactions + messages)"][0],
         body,
         emoji,
         (244, 239, 230),
         400,
     )
     plain = Image.new("RGB", (420, 36), (33, 36, 49))
-    ImageDraw.Draw(plain).text((4, 6), sections["Reactions"][0], font=body, fill=(244, 239, 230))
+    ImageDraw.Draw(plain).text((4, 6), sections["Reactions (reactions + messages)"][0], font=body, fill=(244, 239, 230))
     assert _saturated_pixels(image) > _saturated_pixels(plain)
 
 
