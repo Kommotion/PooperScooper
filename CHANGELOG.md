@@ -4,6 +4,19 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.18 — 2026-11-29
+
+### New stuff
+
+- The Sunday stats card finally calls that emoji list what it is: Most used emojis, not the slightly ominous "top reactions + messages."
+- Top commands is now Top bot commands, so it's clear these are the bot's greatest hits, not yours.
+- Image generation slid to the left of Model mix, giving the pictures first billing before the donut chart.
+
+### Background
+
+- Weekly and all-time cards still share one layout, so the new titles and the panel swap show up on both.
+- Image generation kept its wider column and Model mix kept the slightly narrower donut column; Voice stays on the right.
+
 ## v2.8.17 — 2026-11-28
 
 ### New stuff

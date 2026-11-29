@@ -440,7 +440,7 @@ def _render_card(view, scope: str, *, watermark: str | None = None) -> bytes:
         canvas,
         reactions,
         view.reactions,
-        "TOP REACTIONS + MESSAGES",
+        "MOST USED EMOJIS",
         (251, 113, 133),
         metric=metric,
         pad=12,
@@ -463,17 +463,17 @@ def _render_card(view, scope: str, *, watermark: str | None = None) -> bytes:
         canvas,
         commands,
         view.top_commands,
-        "TOP COMMANDS",
+        "TOP BOT COMMANDS",
         CYAN,
         metric=metric,
         meta=f"{view.commands_total:,} total",
     )
 
     y += MID_H + G
-    donut, image, voice = hsplit((M, y, WIDTH - M, y + MID_H), [1.05, 1.15, 1.15], G)
+    image, donut, voice = hsplit((M, y, WIDTH - M, y + MID_H), [1.15, 1.05, 1.15], G)
     models = fold_imagegen_models(view.models) if all_time else view.models
-    _donut_panel(canvas, donut, models, meta="all time" if all_time else None)
     _image_panel(canvas, image, view, scope=scope)
+    _donut_panel(canvas, donut, models, meta="all time" if all_time else None)
     _voice_panel(canvas, voice, view, scope=scope)
 
     y += MID_H + G

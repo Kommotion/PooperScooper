@@ -519,7 +519,7 @@ def test_design_a_shared_layout_weekly_and_alltime(tmp_path, monkeypatch):
     assert "DEAD CHANNELS" in weekly_titles
     assert "DEAD CHANNELS" not in alltime_titles
     assert "12-WEEK TREND" != "WEEKLY TREND"
-    for shared in ("TOP CHANNELS", "TOP REACTIONS + MESSAGES", "LEAST-USED EMOJIS", "TOP COMMANDS", "QUIET CHANNELS", "LEAST-USED COMMANDS"):
+    for shared in ("TOP CHANNELS", "MOST USED EMOJIS", "LEAST-USED EMOJIS", "TOP BOT COMMANDS", "QUIET CHANNELS", "LEAST-USED COMMANDS"):
         assert shared in weekly_titles
         assert shared in alltime_titles
 
