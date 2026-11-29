@@ -349,7 +349,8 @@ def test_schema_columns_do_not_store_content_prompt_or_text(store):
     assert "user_counters" not in names
     assert {"message_emoji_counts", "message_emoji_span", "message_emoji_meta"} <= names
     assert {"member_activity", "member_message_span", "member_message_meta"} <= names
-    assert _user_id_tables(store._conn) == {"active_members", "member_activity"}
+    assert {"member_reaction_credit", "member_reaction_done", "member_reaction_meta"} <= names
+    assert _user_id_tables(store._conn) == {"active_members", "member_activity", "member_reaction_credit"}
     for row in tables:
         info = store._conn.execute(f"PRAGMA table_info({row['name']})").fetchall()
         for column in info:
@@ -417,7 +418,7 @@ def test_opening_drops_a_leftover_user_counters_table(tmp_path):
     store = StatsStore(path)
     try:
         assert "user_counters" not in _table_names(path)
-        assert _user_id_tables(store._conn) == {"active_members", "member_activity"}
+        assert _user_id_tables(store._conn) == {"active_members", "member_activity", "member_reaction_credit"}
         store.record_message(1, 10, 5, WHEN)
         stats = store.build_stats(1, WHEN)
         assert stats.messages_weekly == 1

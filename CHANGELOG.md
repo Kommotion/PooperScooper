@@ -4,6 +4,21 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.17 — 2026-11-28
+
+### New stuff
+
+- Most active now counts reacts too: every emoji you've ever slapped on a message since the dawn of the server finally gets credited.
+- All-time Most active is now a true messages-plus-reacts leaderboard, so react goblins get their flowers.
+- The weekly Most active board now covers the whole week (from Monday), not just since the bot's last nap.
+
+### Background
+
+- New tables `member_reaction_credit`, `member_reaction_done`, `member_reaction_meta`, and `member_weekly_fill` keep history backfills and live tracking from double-counting the same react. They hold user id, message id, and emoji only, with no message text, and never appear in card payloads or weekly snapshots.
+- New `scripts/backfill_member_reactions.py`: REST-only, rate-limited, resumable, skips bot reactors. Both it and `backfill_member_messages.py` gained a `--weekly-fill` mode for the current week's pre-live gap.
+- Live reacts on messages from before tracking began are credited once per user, emoji, and reaction type for the all-time count. Weekly still counts every add.
+- `!statswipe` also deletes a member's reaction credits.
+
 ## v2.8.16 — 2026-11-28
 
 ### New stuff

@@ -247,6 +247,7 @@ class WeeklyStats(commands.Cog):
     async def cog_load(self) -> None:
         self._ensure_message_emoji_live_at()
         self._ensure_member_message_live_at()
+        self._ensure_member_reaction_live_at()
         self._start_loops()
 
     def _ensure_message_emoji_live_at(self) -> None:
@@ -262,6 +263,13 @@ class WeeklyStats(commands.Cog):
             if not cfg.enabled:
                 continue
             self.store.ensure_member_message_live_at(int(guild_id), now)
+
+    def _ensure_member_reaction_live_at(self) -> None:
+        now = self._now()
+        for guild_id, cfg in list(self.guilds.items()):
+            if not cfg.enabled:
+                continue
+            self.store.ensure_member_reaction_live_at(int(guild_id), now)
 
     def cog_unload(self) -> None:
         self.flush_loop.cancel()
@@ -402,6 +410,8 @@ class WeeklyStats(commands.Cog):
             name=name,
             is_custom=is_custom,
             when=when,
+            message_id=getattr(payload, "message_id", None),
+            reaction_type=1 if getattr(payload, "burst", False) else 0,
         )
 
     @commands.Cog.listener()

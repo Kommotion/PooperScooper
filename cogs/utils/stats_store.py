@@ -5,9 +5,12 @@ delta in one transaction. Weekly columns reset in ``close_week``. All-time
 columns do not. This week's active-member list is cleared with the week.
 
 Per-member counts are stored in ``member_activity``: messages (with a 30 s
-cooldown), reactions given, and voice minutes. Channel, emoji, voice-channel,
-and heatmap totals have no user id, and closed-week snapshots/card payloads
-never contain user ids.
+cooldown), reactions given, and voice minutes. Per-message reaction credits
+(``member_reaction_credit``: user id, message id, emoji key, and reaction type
+— no content) are stored for pre-live messages so live reaction adds and
+history backfills never double-count the same reaction. Channel, emoji,
+voice-channel, and heatmap totals have no user id, and closed-week
+snapshots/card payloads never contain user ids.
 """
 
 from __future__ import annotations
@@ -188,6 +191,39 @@ CREATE TABLE IF NOT EXISTS member_message_meta (
     guild_id INTEGER PRIMARY KEY,
     live_at TEXT
 );
+CREATE TABLE IF NOT EXISTS member_reaction_credit (
+    guild_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    emoji_key TEXT NOT NULL,
+    reaction_type INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    live INTEGER NOT NULL DEFAULT 0,
+    PRIMARY KEY (guild_id, message_id, emoji_key, reaction_type, user_id)
+);
+CREATE TABLE IF NOT EXISTS member_reaction_done (
+    guild_id INTEGER NOT NULL,
+    channel_id INTEGER NOT NULL,
+    message_id INTEGER NOT NULL,
+    emoji_key TEXT NOT NULL,
+    reaction_type INTEGER NOT NULL,
+    status TEXT NOT NULL,
+    PRIMARY KEY (guild_id, message_id, emoji_key, reaction_type)
+);
+CREATE TABLE IF NOT EXISTS member_reaction_meta (
+    guild_id INTEGER PRIMARY KEY,
+    live_at TEXT
+);
+CREATE TABLE IF NOT EXISTS member_weekly_fill (
+    guild_id INTEGER NOT NULL,
+    week_start TEXT NOT NULL,
+    kind TEXT NOT NULL,
+    channel_id INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, week_start, kind, channel_id)
+);
+CREATE INDEX IF NOT EXISTS idx_member_reaction_done_channel
+    ON member_reaction_done (guild_id, channel_id);
+CREATE INDEX IF NOT EXISTS idx_member_reaction_credit_user
+    ON member_reaction_credit (guild_id, user_id);
 """
 
 _ZERO_TABLES = (
@@ -207,9 +243,14 @@ _ZERO_TABLES = (
 _DISCORD_EPOCH_MS = 1_420_070_400_000
 
 
-def _snowflake_date(message_id: int) -> date:
+def _snowflake_datetime(message_id: int) -> datetime:
     millis = (int(message_id) >> 22) + _DISCORD_EPOCH_MS
-    return datetime.fromtimestamp(millis / 1000, tz=timezone.utc).astimezone(LA).date()
+    seconds, ms = divmod(millis, 1000)
+    return datetime.fromtimestamp(seconds, tz=timezone.utc) + timedelta(milliseconds=ms)
+
+
+def _snowflake_date(message_id: int) -> date:
+    return _snowflake_datetime(message_id).astimezone(LA).date()
 
 
 def _as_aware(moment: datetime) -> datetime:
@@ -406,7 +447,8 @@ class _Buffer:
         self.voice_heatmap: dict[tuple[int, int, int, bool], int] = {}
         self.imagegen: dict[tuple[int, str, str, bool], int] = {}
         self.imagegen_totals: dict[tuple[int, str, bool], float] = {}
-        self.members: dict[tuple[int, int, str, bool], int] = {}
+        self.members: dict[tuple[int, int, str], list[int]] = {}
+        self.member_reaction_credits: set[tuple[int, int, str, int, int]] = set()
         self.active: set[tuple[int, int]] = set()
 
     def empty(self) -> bool:
@@ -421,6 +463,7 @@ class _Buffer:
             or self.imagegen
             or self.imagegen_totals
             or self.members
+            or self.member_reaction_credits
             or self.active
         )
 
@@ -504,9 +547,31 @@ class _Buffer:
         amount: int = 1,
         *,
         weekly: bool = True,
+        all_time: bool = True,
     ) -> None:
-        key = (int(guild_id), int(user_id), str(metric), bool(weekly))
-        self.members[key] = self.members.get(key, 0) + int(amount)
+        weekly_delta = int(amount) if weekly else 0
+        all_time_delta = int(amount) if all_time else 0
+        if weekly_delta == 0 and all_time_delta == 0:
+            return
+        key = (int(guild_id), int(user_id), str(metric))
+        slot = self.members.get(key)
+        if slot is None:
+            self.members[key] = [weekly_delta, all_time_delta]
+        else:
+            slot[0] += weekly_delta
+            slot[1] += all_time_delta
+
+    def add_member_reaction_credit(
+        self,
+        guild_id: int,
+        message_id: int,
+        emoji_key: str,
+        reaction_type: int,
+        user_id: int,
+    ) -> None:
+        self.member_reaction_credits.add(
+            (int(guild_id), int(message_id), str(emoji_key), int(reaction_type), int(user_id))
+        )
 
     def add_active(self, guild_id: int, user_id: int) -> None:
         self.active.add((guild_id, user_id))
@@ -603,11 +668,14 @@ class StatsStore:
         self._conn.row_factory = sqlite3.Row
         self._conn.executescript(_SCHEMA)
         self._migrate_command_counts()
+        self._migrate_member_reaction_credit()
         # Earlier builds stored per-person totals. Drop that table if it is still here.
         self._conn.execute("DROP TABLE IF EXISTS user_counters")
         self._buffer = _Buffer()
         # (guild_id, user_id) -> aware datetime of last counted member message.
         self._last_member_message: dict[tuple[int, int], datetime] = {}
+        # guild_id -> cached aware datetime (or None) for member_reaction_meta.live_at.
+        self._member_reaction_live_at_cache: dict[int, datetime | None] = {}
 
     def _migrate_command_counts(self) -> None:
         """Add app_id to command_counts. Prefix rows are this bot. Old slash stays untagged."""
@@ -649,6 +717,17 @@ class StatsStore:
             )
             self._conn.execute("DROP TABLE command_counts")
             self._conn.execute("ALTER TABLE command_counts_new RENAME TO command_counts")
+
+    def _migrate_member_reaction_credit(self) -> None:
+        """Add ``live`` flag to ``member_reaction_credit`` (existing rows = 0 = backfill)."""
+        info = self._conn.execute("PRAGMA table_info(member_reaction_credit)").fetchall()
+        names = {str(row["name"]) for row in info}
+        if "live" in names:
+            return
+        with self._transaction():
+            self._conn.execute(
+                "ALTER TABLE member_reaction_credit ADD COLUMN live INTEGER NOT NULL DEFAULT 0"
+            )
 
     def close(self) -> None:
         try:
@@ -706,6 +785,8 @@ class StatsStore:
         name: str,
         is_custom: bool,
         when: datetime,
+        message_id: int | None = None,
+        reaction_type: int = 0,
     ) -> None:
         guild_id = int(guild_id)
         key = _clip(emoji_key, 100) or "?"
@@ -718,9 +799,22 @@ class StatsStore:
         if user_id is None:
             return
         uid = int(user_id)
-        self._buffer.add_member(guild_id, uid, "reactions", 1, weekly=weekly)
         if weekly:
             self._buffer.add_active(guild_id, uid)
+        if message_id is not None:
+            live_at = self.recorded_member_reaction_live_at(guild_id)
+            if live_at is not None and _snowflake_datetime(int(message_id)) < live_at:
+                if weekly:
+                    self._buffer.add_member(guild_id, uid, "reactions", 1, weekly=True, all_time=False)
+                self._buffer.add_member_reaction_credit(
+                    guild_id,
+                    int(message_id),
+                    key,
+                    int(reaction_type),
+                    uid,
+                )
+                return
+        self._buffer.add_member(guild_id, uid, "reactions", 1, weekly=weekly)
 
     def record_message_emoji(
         self,
@@ -884,7 +978,8 @@ class StatsStore:
 
         Flushes pending deltas first so aggregate totals are preserved and any
         buffered per-user rows for this member are removed cleanly. Returns the
-        number of rows deleted across ``member_activity`` and ``active_members``.
+        number of rows deleted across ``member_activity``, ``active_members``,
+        and ``member_reaction_credit``.
         """
         guild_id = int(guild_id)
         user_id = int(user_id)
@@ -899,7 +994,11 @@ class StatsStore:
                 "DELETE FROM active_members WHERE guild_id = ? AND user_id = ?",
                 (guild_id, user_id),
             )
-            removed = int(cur1.rowcount or 0) + int(cur2.rowcount or 0)
+            cur3 = self._conn.execute(
+                "DELETE FROM member_reaction_credit WHERE guild_id = ? AND user_id = ?",
+                (guild_id, user_id),
+            )
+            removed = int(cur1.rowcount or 0) + int(cur2.rowcount or 0) + int(cur3.rowcount or 0)
         return removed
 
     def backfill_spans(self, guild_id: int, channel_id: int) -> list[tuple[int, int]]:
@@ -998,6 +1097,123 @@ class StatsStore:
             )
         stored = self.recorded_member_message_live_at(guild_id)
         return stored if stored is not None else moment
+
+    def recorded_member_reaction_live_at(self, guild_id: int) -> datetime | None:
+        guild_id = int(guild_id)
+        if guild_id in self._member_reaction_live_at_cache:
+            return self._member_reaction_live_at_cache[guild_id]
+        row = self._conn.execute(
+            "SELECT live_at FROM member_reaction_meta WHERE guild_id = ?",
+            (guild_id,),
+        ).fetchone()
+        if row is None or not row["live_at"]:
+            self._member_reaction_live_at_cache[guild_id] = None
+            return None
+        parsed = _as_aware(datetime.fromisoformat(str(row["live_at"])))
+        self._member_reaction_live_at_cache[guild_id] = parsed
+        return parsed
+
+    def ensure_member_reaction_live_at(self, guild_id: int, when: datetime) -> datetime:
+        guild_id = int(guild_id)
+        existing = self.recorded_member_reaction_live_at(guild_id)
+        if existing is not None:
+            return existing
+        seed = self.recorded_member_message_live_at(guild_id)
+        moment = _as_aware(seed if seed is not None else when).astimezone(LA)
+        with self._transaction():
+            self._conn.execute(
+                """
+                INSERT OR IGNORE INTO member_reaction_meta (guild_id, live_at)
+                VALUES (?, ?)
+                """,
+                (guild_id, moment.isoformat()),
+            )
+        self._member_reaction_live_at_cache.pop(guild_id, None)
+        stored = self.recorded_member_reaction_live_at(guild_id)
+        return stored if stored is not None else moment
+
+    def member_reaction_done_keys(self, guild_id: int, channel_id: int) -> set[tuple[int, str, int]]:
+        rows = self._conn.execute(
+            """
+            SELECT message_id, emoji_key, reaction_type
+            FROM member_reaction_done
+            WHERE guild_id = ? AND channel_id = ?
+            """,
+            (int(guild_id), int(channel_id)),
+        ).fetchall()
+        return {
+            (int(row["message_id"]), str(row["emoji_key"]), int(row["reaction_type"]))
+            for row in rows
+        }
+
+    def apply_member_reaction_pair(
+        self,
+        guild_id: int,
+        channel_id: int,
+        message_id: int,
+        emoji_key: str,
+        reaction_type: int,
+        user_ids,
+        *,
+        status: str = "ok",
+    ) -> int:
+        """Apply one historical (message, emoji, reaction_type) reactor list.
+
+        Flushes pending live deltas first so any buffered live credits are
+        visible. In one transaction: if the pair is already in
+        ``member_reaction_done``, returns 0 without changing counters; else
+        inserts credits for ``user_ids``, adds ``all_time += 1`` to each newly
+        credited user's ``reactions`` metric (weekly untouched), inserts the
+        done row with ``status``, and returns the number of newly credited
+        users.
+        """
+        guild_id = int(guild_id)
+        channel_id = int(channel_id)
+        message_id = int(message_id)
+        key = _clip(str(emoji_key), 100) or "?"
+        rtype = int(reaction_type)
+        state = str(status or "ok")
+        self.flush()
+        with self._transaction():
+            already = self._conn.execute(
+                """
+                SELECT 1 FROM member_reaction_done
+                WHERE guild_id = ? AND message_id = ? AND emoji_key = ? AND reaction_type = ?
+                LIMIT 1
+                """,
+                (guild_id, message_id, key, rtype),
+            ).fetchone()
+            if already is not None:
+                return 0
+            added = 0
+            for raw_user_id in user_ids or ():
+                uid = int(raw_user_id)
+                cur = self._conn.execute(
+                    """
+                    INSERT OR IGNORE INTO member_reaction_credit
+                        (guild_id, message_id, emoji_key, reaction_type, user_id, live)
+                    VALUES (?, ?, ?, ?, ?, 0)
+                    """,
+                    (guild_id, message_id, key, rtype, uid),
+                )
+                if cur.rowcount == 1:
+                    self._upsert_split(
+                        "member_activity",
+                        ("guild_id", "user_id", "metric"),
+                        (guild_id, uid, "reactions"),
+                        0,
+                        1,
+                    )
+                    added += 1
+            self._conn.execute(
+                """
+                INSERT INTO member_reaction_done
+                    (guild_id, channel_id, message_id, emoji_key, reaction_type, status)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (guild_id, channel_id, message_id, key, rtype, state),
+            )
+        return added
 
     def apply_backfill(
         self,
@@ -1347,6 +1563,79 @@ class StatsStore:
             self._add_member_message_span(guild_id, channel_id, low, high)
         return True
 
+    def member_weekly_filled_channels(
+        self,
+        guild_id: int,
+        week_start: date | datetime | str,
+        kind: str,
+    ) -> set[int]:
+        """Channel IDs already filled for ``(guild_id, week_start, kind)``."""
+        week = _as_date(week_start).isoformat()
+        rows = self._conn.execute(
+            """
+            SELECT channel_id FROM member_weekly_fill
+            WHERE guild_id = ? AND week_start = ? AND kind = ?
+            """,
+            (int(guild_id), week, str(kind)),
+        ).fetchall()
+        return {int(row["channel_id"]) for row in rows}
+
+    def apply_member_weekly_fill(
+        self,
+        guild_id: int,
+        week_start: date | datetime | str,
+        kind: str,
+        channel_id: int,
+        counts: dict[int, int],
+    ) -> int:
+        """Apply one channel's pre-live_at weekly fill deltas idempotently.
+
+        Adds counts only to ``weekly`` ``kind`` (``'messages'`` or ``'reactions'``)
+        in ``member_activity`` (``all_time`` is untouched) and records
+        ``(guild_id, week_start, kind, channel_id)`` in ``member_weekly_fill``
+        in one transaction. Returns the total added to ``weekly``, or 0 if this
+        channel was already filled for that week and kind.
+        """
+        guild_id = int(guild_id)
+        week = _as_date(week_start).isoformat()
+        kind_str = str(kind)
+        if kind_str not in ("messages", "reactions"):
+            raise ValueError(f"Unsupported weekly fill kind: {kind_str!r}")
+        channel_id = int(channel_id)
+        self.flush()
+        with self._transaction():
+            already = self._conn.execute(
+                """
+                SELECT 1 FROM member_weekly_fill
+                WHERE guild_id = ? AND week_start = ? AND kind = ? AND channel_id = ?
+                LIMIT 1
+                """,
+                (guild_id, week, kind_str, channel_id),
+            ).fetchone()
+            if already is not None:
+                return 0
+            total_added = 0
+            for raw_user_id, raw_count in (counts or {}).items():
+                count = int(raw_count)
+                if count <= 0:
+                    continue
+                self._upsert_split(
+                    "member_activity",
+                    ("guild_id", "user_id", "metric"),
+                    (guild_id, int(raw_user_id), kind_str),
+                    count,
+                    0,
+                )
+                total_added += count
+            self._conn.execute(
+                """
+                INSERT INTO member_weekly_fill (guild_id, week_start, kind, channel_id)
+                VALUES (?, ?, ?, ?)
+                """,
+                (guild_id, week, kind_str, channel_id),
+            )
+        return total_added
+
     def _member_message_span_covered(self, guild_id: int, channel_id: int, low: int, high: int) -> bool:
         row = self._conn.execute(
             """
@@ -1580,14 +1869,31 @@ class StatsStore:
                 amount if weekly_on else 0,
                 amount,
             )
-        for (guild_id, user_id, metric, weekly_on), amount in buffer.members.items():
+        for (guild_id, user_id, metric), (weekly_amt, all_time_amt) in buffer.members.items():
             self._upsert_split(
                 "member_activity",
                 ("guild_id", "user_id", "metric"),
                 (guild_id, user_id, metric),
-                amount if weekly_on else 0,
-                amount,
+                weekly_amt,
+                all_time_amt,
             )
+        for guild_id, message_id, emoji_key, reaction_type, user_id in buffer.member_reaction_credits:
+            cur = self._conn.execute(
+                """
+                INSERT OR IGNORE INTO member_reaction_credit
+                    (guild_id, message_id, emoji_key, reaction_type, user_id, live)
+                VALUES (?, ?, ?, ?, ?, 1)
+                """,
+                (guild_id, message_id, emoji_key, reaction_type, user_id),
+            )
+            if cur.rowcount == 1:
+                self._upsert_split(
+                    "member_activity",
+                    ("guild_id", "user_id", "metric"),
+                    (guild_id, user_id, "reactions"),
+                    0,
+                    1,
+                )
         for guild_id, user_id in buffer.active:
             self._conn.execute(
                 "INSERT OR IGNORE INTO active_members (guild_id, user_id) VALUES (?, ?)",
@@ -1857,6 +2163,10 @@ class StatsStore:
             self._save_snapshot(guild_id, week, closed, stats)
             self._save_card_state(guild_id, week, stats)
             self._zero_weekly(guild_id)
+            self._conn.execute(
+                "DELETE FROM member_weekly_fill WHERE guild_id = ? AND week_start != ?",
+                (guild_id, (week + timedelta(days=7)).isoformat()),
+            )
             self._set_last_posted(guild_id, week)
         self._buffer.clear()
         return stats

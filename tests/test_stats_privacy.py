@@ -1,8 +1,9 @@
 """Weekly stats privacy invariants: never store message text or prompts, and never leak user ids into snapshots.
 
 The only tables with a ``user_id`` column are ``active_members`` (this week's
-unique active members) and ``member_activity`` (per-member counts of messages,
-reactions, and voice minutes).
+unique active members), ``member_activity`` (per-member counts of messages,
+reactions, and voice minutes), and ``member_reaction_credit`` (per-message
+reaction dedup credits for pre-live messages, with no content).
 """
 
 from __future__ import annotations
@@ -66,8 +67,9 @@ def test_weekly_snapshot_json_has_no_user_ids(tmp_path):
         raw = store._conn.execute(
             "SELECT summary_json FROM weekly_snapshots WHERE guild_id = 1"
         ).fetchone()["summary_json"]
-        assert str(user_id) not in raw
-        assert "user_id" not in raw.lower()
+        card_raw = store._conn.execute(
+            "SELECT payload FROM weekly_card_state WHERE guild_id = 1"
+        ).fetchone()["payload"]
 
         def walk(value) -> None:
             if isinstance(value, dict):
@@ -82,12 +84,15 @@ def test_weekly_snapshot_json_has_no_user_ids(tmp_path):
             elif isinstance(value, str):
                 assert str(user_id) not in value
 
-        walk(json.loads(raw))
+        for blob in (raw, card_raw):
+            assert str(user_id) not in blob
+            assert "user_id" not in blob.lower()
+            walk(json.loads(blob))
     finally:
         store.close()
 
 
-def test_only_active_members_and_member_activity_contain_user_ids(tmp_path):
+def test_only_allowed_tables_contain_user_ids(tmp_path):
     active_id = 867530986
     other_id = 867530987
     store = StatsStore(tmp_path / "weekly_stats.sqlite3")
@@ -108,7 +113,7 @@ def test_only_active_members_and_member_activity_contain_user_ids(tmp_path):
                 if "user" in lowered:
                     assert lowered == "user_id", (name, column["name"])
                     with_user_id.add(name)
-        assert with_user_id == {"active_members", "member_activity"}
+        assert with_user_id == {"active_members", "member_activity", "member_reaction_credit"}
 
         store.record_message(1, 10, active_id, WHEN)
         store.record_reaction(1, active_id, "111", name="spark", is_custom=True, when=WHEN)

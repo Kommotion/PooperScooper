@@ -29,6 +29,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import sqlite3
 import sys
 import time
 from dataclasses import dataclass, field
@@ -56,6 +57,7 @@ from scripts.backfill_weekly_stats import (
     _request_trace,
     _targets,
     classify_message,
+    current_week_start,
     fetch_gaps,
     message_created_at,
     parse_cutoff,
@@ -226,6 +228,8 @@ async def _walk(
 
 
 async def _async_main(args) -> int:
+    if args.weekly_fill:
+        return await _async_weekly_fill(args)
     started = time.monotonic()
     db_path = Path(args.db)
     cutoff = resolve_cutoff(db_path, args.guild_id, args.cutoff)
@@ -265,6 +269,159 @@ async def _async_main(args) -> int:
     return 0
 
 
+def _read_last_posted_week_start(db_path: Path, guild_id: int) -> date | None:
+    if not db_path.exists():
+        return None
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'guild_state'"
+        ).fetchone()
+        if not found:
+            return None
+        row = conn.execute(
+            "SELECT last_posted_week_start FROM guild_state WHERE guild_id = ?",
+            (int(guild_id),),
+        ).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+    if not row or not row[0]:
+        return None
+    return date.fromisoformat(str(row[0]))
+
+
+def _read_filled_channels(db_path: Path, guild_id: int, week_start: date, kind: str) -> set[int]:
+    if not db_path.exists():
+        return set()
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        found = conn.execute(
+            "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'member_weekly_fill'"
+        ).fetchone()
+        if not found:
+            return set()
+        rows = conn.execute(
+            "SELECT channel_id FROM member_weekly_fill WHERE guild_id = ? AND week_start = ? AND kind = ?",
+            (int(guild_id), week_start.isoformat(), str(kind)),
+        ).fetchall()
+        return {int(row[0]) for row in rows}
+    except sqlite3.Error:
+        return set()
+    finally:
+        conn.close()
+
+
+async def _async_weekly_fill(args) -> int:
+    db_path = Path(args.db)
+    cutoff = resolve_cutoff(db_path, args.guild_id, args.cutoff)
+    if cutoff is None:
+        print(
+            "No recorded member_message live_at in target DB and no --before/--cutoff provided.",
+            file=sys.stderr,
+        )
+        return 2
+    week_start = current_week_start(cutoff)
+    window_start = datetime(week_start.year, week_start.month, week_start.day, tzinfo=LA)
+    window_end = _as_aware(cutoff).astimezone(LA)
+
+    last_posted = _read_last_posted_week_start(db_path, args.guild_id)
+    if last_posted is not None and last_posted >= week_start:
+        print(
+            f"live_at ({window_end.isoformat()}) is not in the current open week "
+            f"(week {week_start.isoformat()} already closed; last_posted={last_posted.isoformat()}); "
+            "nothing to do."
+        )
+        return 0
+    if window_end <= window_start:
+        print(f"window: {window_start.isoformat()} -> {window_end.isoformat()}")
+        print("empty weekly-fill window; nothing to do.")
+        return 0
+
+    store: StatsStore | None = None
+    if not args.dry_run:
+        backup = _backup_db(db_path)
+        if backup is not None:
+            print(f"backup: {backup}")
+        store = StatsStore(db_path, busy_timeout_ms=30000)
+
+    tally = MemberMessageTally()
+    channels_filled = 0
+    channels_skipped = 0
+    total_added = 0
+    unique_users: set[int] = set()
+    http = None
+    try:
+        from cogs.utils.config import load_config
+
+        token = load_config().token.get_secret_value()
+        trace = await _request_trace(tally)
+        http = discord.http.HTTPClient(asyncio.get_running_loop(), http_trace=trace)
+        await http.static_login(token)
+        token = ""
+        if args.channel is not None:
+            targets = [(int(args.channel), int(args.channel))]
+        else:
+            targets, _names, _emoji_names, _guild_name = await _targets(http, args.guild_id)
+
+        filled_channels = (
+            store.member_weekly_filled_channels(args.guild_id, week_start, "messages")
+            if store is not None
+            else _read_filled_channels(db_path, args.guild_id, week_start, "messages")
+        )
+        gaps = fetch_gaps([], window_start, window_end)
+        for index, (channel_id, _parent_id) in enumerate(targets):
+            if channel_id in filled_channels:
+                channels_skipped += 1
+                continue
+            counts: dict[int, int] = {}
+            last_counted: dict[int, datetime] = {}
+            finished = True
+            for after, before in gaps:
+                try:
+                    async for kept, exhausted in _history(http, channel_id, after, before):
+                        if not exhausted and not kept:
+                            continue
+                        for msg in kept:
+                            if classify_message(message_created_at(msg), window_end) != "current":
+                                continue
+                            _tally_member_message(msg, window_end, tally, counts, last_counted)
+                        if exhausted:
+                            break
+                except _Unreadable:
+                    finished = False
+                    break
+            if finished:
+                if store is not None:
+                    added = store.apply_member_weekly_fill(
+                        args.guild_id, week_start, "messages", channel_id, counts
+                    )
+                else:
+                    added = sum(counts.values())
+                channels_filled += 1
+                total_added += added
+                unique_users.update(uid for uid, cnt in counts.items() if cnt > 0)
+            if index + 1 < len(targets):
+                await asyncio.sleep(CHANNEL_SLEEP_S)
+    finally:
+        if store is not None:
+            store.close()
+        if http is not None:
+            await http.close()
+
+    label = "dry-run" if args.dry_run else "applied"
+    print(f"mode: {label}")
+    print(f"window: {window_start.isoformat()} -> {window_end.isoformat()}")
+    print(f"channels filled: {channels_filled}")
+    print(f"channels skipped (already filled): {channels_skipped}")
+    print(f"users: {len(unique_users)}")
+    print(f"total added to weekly: {total_added}")
+    if args.dry_run:
+        print("dry-run wrote nothing; member_weekly_fill was not updated")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Backfill per-member all-time message counts from Discord history (REST only)."
@@ -281,6 +438,11 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--guild-id", type=int, default=GUILD_ID)
     parser.add_argument("--since", default=None, help="Optional Pacific YYYY-MM-DD, snapped back to that Monday")
+    parser.add_argument(
+        "--weekly-fill",
+        action="store_true",
+        help="Fill current-week pre-live_at message counts into weekly only (idempotent via member_weekly_fill)",
+    )
     return parser
 
 
