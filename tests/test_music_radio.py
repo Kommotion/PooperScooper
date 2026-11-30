@@ -1,0 +1,1025 @@
+"""/radio mode, conflict prompts, radio idle timeout, reconnect/backoff, and station loading.
+
+Completely offline: no live Discord, no live Lavalink, no network calls.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import discord
+import pytest
+import wavelink
+from discord import app_commands
+from discord.ext import commands
+
+import cogs.music as music_module
+from cogs.music import (
+    CONFIRM_TIMEOUT_SECONDS,
+    DEFAULT_RADIO_STATIONS,
+    RADIO_HEALTHY_SECONDS,
+    RADIO_IDLE_MINUTES_DEFAULT,
+    RADIO_MAX_RETRIES,
+    GuildSession,
+    ModeConflictView,
+    Music,
+    MusicEntry,
+    NowPlayingView,
+    RadioState,
+    RadioStation,
+    find_radio_station,
+    radio_backoff,
+    radio_idle_seconds_for,
+    radio_station_choices,
+    radio_stations_for,
+)
+from cogs.utils.server_config import ServerConfig
+
+
+def playable(identifier: str, title: str | None = None, uri: str | None = None, *, stream: bool = True):
+    return wavelink.Playable(
+        data={
+            "encoded": f"enc-{identifier}",
+            "info": {
+                "identifier": identifier,
+                "isSeekable": not stream,
+                "author": "RadioHost",
+                "length": 0 if stream else 180000,
+                "isStream": stream,
+                "position": 0,
+                "title": title or identifier,
+                "uri": uri or f"https://ice5.somafm.com/{identifier}",
+                "sourceName": "http",
+            },
+            "pluginInfo": {},
+        }
+    )
+
+
+@pytest.fixture(autouse=True)
+def no_live_calls(monkeypatch):
+    def boom(*_args, **_kwargs):
+        raise AssertionError("live Lavalink call")
+
+    monkeypatch.setattr(wavelink.Playable, "search", boom)
+
+
+class _Clock:
+    def __init__(self, start: float = 1000.0) -> None:
+        self.now = start
+
+    def __call__(self) -> float:
+        return self.now
+
+
+class _Typing:
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *_exc):
+        return False
+
+
+class _FakeMessage:
+    def __init__(self, message_id: int, channel, guild, content=None, view=None, embed=None) -> None:
+        self.id = message_id
+        self.channel = channel
+        self.guild = guild
+        self.content = content
+        self.view = view
+        self.embed = embed
+        self.edits = []
+
+    async def edit(self, **kwargs):
+        self.edits.append(kwargs)
+        if "view" in kwargs:
+            self.view = kwargs["view"]
+        return self
+
+
+class _FakeChannel:
+    def __init__(self, channel_id: int = 500, guild=None) -> None:
+        self.id = channel_id
+        self.guild = guild
+        self.sent = []
+        self._next_id = 1
+
+    async def send(self, *args, **kwargs):
+        msg_id = self._next_id
+        self._next_id += 1
+        content = args[0] if args else kwargs.get("content")
+        msg = _FakeMessage(
+            msg_id,
+            self,
+            self.guild,
+            content=content,
+            view=kwargs.get("view"),
+            embed=kwargs.get("embed"),
+        )
+        self.sent.append(msg)
+        return msg
+
+    async def history(self, limit: int = 1):
+        if self.sent:
+            yield self.sent[-1]
+
+
+class _FakeVoiceChannel:
+    def __init__(self, channel_id: int = 900, name: str = "Lounge", members: int = 2) -> None:
+        self.id = channel_id
+        self.name = name
+        self.voice_states = {i: SimpleNamespace() for i in range(members)}
+
+
+class _FakePlayer(wavelink.Player):
+    """Lightweight wavelink.Player stand-in for offline tests (no websocket/node)."""
+
+    def __init__(self, guild, channel: _FakeVoiceChannel) -> None:
+        self._guild = guild
+        self._channel = channel
+        self._connected = True
+        self._playing = False
+        self._paused = False
+        self._current = None
+        self.played = []
+        self.stopped = 0
+        self.disconnected = 0
+        self.moved_to = []
+        self.volumes = []
+        self.queue = SimpleNamespace(clear=lambda: None)
+
+    @property
+    def guild(self):
+        return self._guild
+
+    @property
+    def channel(self):
+        return self._channel
+
+    @property
+    def connected(self) -> bool:
+        return self._connected
+
+    @property
+    def playing(self) -> bool:
+        return self._playing
+
+    @property
+    def paused(self) -> bool:
+        return self._paused
+
+    @property
+    def current(self):
+        return self._current
+
+    async def play(self, track, **_kwargs):
+        self.played.append(track)
+        self._current = track
+        self._playing = True
+        self._paused = False
+        return track
+
+    async def stop(self, **_kwargs):
+        self.stopped += 1
+        self._playing = False
+        self._paused = False
+        self._current = None
+
+    async def pause(self, value: bool):
+        self._paused = value
+        self._playing = not value
+
+    async def disconnect(self, **_kwargs):
+        self.disconnected += 1
+        self._connected = False
+        self._playing = False
+        self._paused = False
+        self._current = None
+        self._guild.voice_client = None
+        if self._guild.me is not None:
+            self._guild.me.voice = None
+
+    async def move_to(self, channel, **_kwargs):
+        self.moved_to.append(channel)
+        self._channel = channel
+        if self._guild.me is not None:
+            self._guild.me.voice = SimpleNamespace(channel=channel)
+
+    async def set_volume(self, value: int):
+        self.volumes.append(value)
+
+    def cleanup(self):
+        self._guild.voice_client = None
+
+
+class _FakeGuild:
+    def __init__(self, guild_id: int = 42, voice_channel: _FakeVoiceChannel | None = None) -> None:
+        self.id = guild_id
+        self.name = f"Guild-{guild_id}"
+        self.voice_client = None
+        self.me = SimpleNamespace(
+            id=999,
+            voice=SimpleNamespace(channel=voice_channel) if voice_channel is not None else None,
+        )
+
+
+class _FakeCtx:
+    def __init__(
+        self,
+        guild: _FakeGuild,
+        *,
+        user_id: int = 7,
+        voice_channel: _FakeVoiceChannel | None = None,
+        channel: _FakeChannel | None = None,
+    ) -> None:
+        self.guild = guild
+        self.channel = channel or _FakeChannel(guild=guild)
+        self.author = SimpleNamespace(
+            id=user_id,
+            display_name="Nick",
+            name="Nick",
+            voice=SimpleNamespace(channel=voice_channel) if voice_channel is not None else None,
+            roles=[],
+        )
+        self.message = SimpleNamespace(author=self.author)
+        self.sent: list[_FakeMessage] = []
+        self._on_send = None
+
+    @property
+    def voice_client(self):
+        return self.guild.voice_client
+
+    def typing(self):
+        return _Typing()
+
+    async def send(self, *args, **kwargs):
+        msg = await self.channel.send(*args, **kwargs)
+        self.sent.append(msg)
+        if self._on_send is not None:
+            self._on_send(msg)
+        return msg
+
+
+class _FakeResponse:
+    def __init__(self) -> None:
+        self.deferred = False
+        self.messages = []
+        self.edits = []
+
+    def is_done(self) -> bool:
+        return self.deferred or bool(self.messages) or bool(self.edits)
+
+    async def defer(self, **_kwargs):
+        self.deferred = True
+
+    async def send_message(self, content=None, **kwargs):
+        self.messages.append((content, kwargs))
+
+    async def edit_message(self, **kwargs):
+        self.edits.append(kwargs)
+
+
+class _FakeFollowup:
+    def __init__(self) -> None:
+        self.messages = []
+
+    async def send(self, content=None, **kwargs):
+        self.messages.append((content, kwargs))
+
+
+def _fake_interaction(
+    *,
+    guild: _FakeGuild | None = None,
+    guild_id: int = 42,
+    user_id: int = 7,
+    voice_channel: _FakeVoiceChannel | None = None,
+):
+    return SimpleNamespace(
+        guild=guild,
+        guild_id=guild.id if guild is not None else guild_id,
+        user=SimpleNamespace(
+            id=user_id,
+            display_name="Nick",
+            name="Nick",
+            voice=SimpleNamespace(channel=voice_channel) if voice_channel is not None else None,
+            roles=[],
+        ),
+        response=_FakeResponse(),
+        followup=_FakeFollowup(),
+    )
+
+
+def _music(clock: _Clock | None = None) -> Music:
+    music = Music.__new__(Music)
+    music._sessions = {}
+    music.current_np_message = {}
+    music.current_np_entry = {}
+    music.current_np_view = {}
+    music._lavalink_ready = lambda: True
+    music._ensure_player_task = lambda _session: None
+    music.bot = SimpleNamespace(voice_clients=[], change_presence=_noop_async)
+    clock = clock or _Clock()
+    music._clock = clock
+    music._slept = []
+
+    async def instant_sleep(seconds):
+        music._slept.append(seconds)
+        clock.now += seconds
+        await asyncio.sleep(0)
+
+    music._sleep = instant_sleep
+    return music
+
+
+async def _noop_async(*_args, **_kwargs):
+    return None
+
+
+def _texts(view: NowPlayingView) -> str:
+    chunks = []
+    for item in view.walk_children():
+        content = getattr(item, "content", None)
+        if isinstance(content, str):
+            chunks.append(content)
+    return "\n".join(chunks)
+
+
+def _buttons(view) -> list[discord.ui.Button]:
+    if hasattr(view, "walk_children"):
+        return [item for item in view.walk_children() if isinstance(item, discord.ui.Button)]
+    return [item for item in view.children if isinstance(item, discord.ui.Button)]
+
+
+def _setup_voice(guild_id: int = 42, members: int = 2):
+    vc_chan = _FakeVoiceChannel(channel_id=900, members=members)
+    guild = _FakeGuild(guild_id=guild_id, voice_channel=vc_chan)
+    player = _FakePlayer(guild, vc_chan)
+    guild.voice_client = player
+    return guild, vc_chan, player
+
+
+# --- slash group shape & basic start / stop / now-playing -------------------
+
+
+def test_radio_group_shape_and_guild_only():
+    group = Music.radio_group
+    assert isinstance(group, app_commands.Group)
+    assert group.name == "radio"
+    assert group.guild_only is True
+
+    start_cmd = group.get_command("start")
+    stop_cmd = group.get_command("stop")
+    assert isinstance(start_cmd, app_commands.Command)
+    assert isinstance(stop_cmd, app_commands.Command)
+    assert [p.name for p in start_cmd.parameters] == ["station"]
+    assert start_cmd.parameters[0].autocomplete is True
+    assert stop_cmd.parameters == []
+
+
+def test_radio_start_plays_nonstop_without_queue_and_stop_leaves_voice(monkeypatch):
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        interaction = _fake_interaction(guild=guild, voice_channel=vc_chan)
+
+        search_calls = []
+        stream_track = playable("xmas-lounge", "Christmas Lounge Stream")
+
+        async def fake_search(query, **kwargs):
+            search_calls.append((query, kwargs))
+            return [stream_track]
+
+        joined = []
+
+        async def fake_join(c):
+            joined.append(c)
+
+        async def from_interaction(_inter):
+            return ctx
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+        music._join_author_voice = fake_join
+
+        await Music.radio_start.callback(music, interaction, "SomaFM Christmas Lounge")
+
+        assert interaction.response.deferred is True
+        assert joined == [ctx]
+        assert search_calls == [("https://ice5.somafm.com/christmas-128-mp3", {})]
+        assert player.played == [stream_track]
+
+        session = music._session(guild.id)
+        assert session.radio is not None
+        assert session.radio.station == DEFAULT_RADIO_STATIONS[0]
+        assert session.music_queue.empty()
+        assert session.current_entry is None
+
+        # Now-playing card shows the station name and omits queue buttons.
+        np_view = music.current_np_view[guild.id]
+        assert "SomaFM Christmas Lounge" in _texts(np_view)
+        button_ids = [b.custom_id for b in _buttons(np_view)]
+        assert "np_stop" in button_ids
+        assert "np_skip" not in button_ids
+        assert "np_repeat" not in button_ids
+        assert "np_loop" not in button_ids
+        assert "np_shuffle" not in button_ids
+
+        # /radio stop ends radio and leaves voice.
+        stop_inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        await Music.radio_stop.callback(music, stop_inter)
+        assert session.radio is None
+        assert player.disconnected == 1
+        assert stop_inter.followup.messages
+        assert "Radio stopped" in stop_inter.followup.messages[0][1]["embed"].title
+
+    asyncio.run(scenario())
+
+
+def test_radio_stop_when_not_running_says_radio_is_not_on():
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        session = music._session(guild.id)
+        session.put(MusicEntry(playable("track1", stream=False), _FakeCtx(guild, voice_channel=vc_chan)))
+        player._playing = True
+
+        inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        await Music.radio_stop.callback(music, inter)
+
+        assert len(inter.response.messages) == 1
+        msg, kwargs = inter.response.messages[0]
+        assert "radio is not on" in msg.lower()
+        assert kwargs.get("ephemeral") is True
+        # Existing queue and voice connection are untouched.
+        assert session.music_queue.qsize() == 1
+        assert player.disconnected == 0
+
+    asyncio.run(scenario())
+
+
+def test_radio_queue_buttons_are_noops_and_stop_button_stops_radio():
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        session = music._session(guild.id)
+        radio = RadioState(DEFAULT_RADIO_STATIONS[0], ctx, idle_seconds=120.0)
+        radio.started = True
+        session.radio = radio
+        player._playing = True
+
+        for handler in (
+            music._button_skip,
+            music._button_repeat,
+            music._button_loop,
+            music._button_shuffle,
+        ):
+            inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+            await handler(inter)
+            assert inter.response.messages
+            assert inter.response.messages[0][1].get("ephemeral") is True
+
+        assert not session.repeat_enabled
+        assert not session.loop_enabled
+        assert not session.shuffle_mode
+        assert player.stopped == 0
+        assert session.radio is radio
+
+        # Stop button stops radio and leaves voice.
+        stop_inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        await music._button_stop(stop_inter)
+        assert session.radio is None
+        assert player.disconnected == 1
+
+    asyncio.run(scenario())
+
+
+# --- station list loading & autocomplete ------------------------------------
+
+
+def test_station_list_loading_defaults_guild_config_and_autocomplete(monkeypatch):
+    # Missing or empty config -> default five in order.
+    assert radio_stations_for(None) == list(DEFAULT_RADIO_STATIONS)
+    empty_cfg = ServerConfig(1, {"music": {"radio_stations": []}})
+    assert radio_stations_for(empty_cfg) == list(DEFAULT_RADIO_STATIONS)
+    assert radio_idle_seconds_for(None) == RADIO_IDLE_MINUTES_DEFAULT * 60.0
+
+    # Guild config list present -> uses those names & URLs, skipping bad rows.
+    custom_cfg = ServerConfig(
+        99,
+        {
+            "music": {
+                "radio_idle_minutes": 5,
+                "radio_stations": [
+                    {"name": "Synthwave FM", "url": "https://stream.example.com/synth"},
+                    {"name": "Bad URL", "url": "ftp://nope"},
+                    {"name": "", "url": "https://stream.example.com/empty"},
+                    {"name": "Jazz  Club", "url": "https://stream.example.com/jazz"},
+                ],
+            }
+        },
+    )
+    stations = radio_stations_for(custom_cfg)
+    assert stations == [
+        RadioStation("Synthwave FM", "https://stream.example.com/synth"),
+        RadioStation("Jazz Club", "https://stream.example.com/jazz"),
+    ]
+    assert radio_idle_seconds_for(custom_cfg) == 300.0
+    assert find_radio_station(stations, "jazz club") == stations[1]
+    assert [c.name for c in radio_station_choices(stations, "")] == ["Synthwave FM", "Jazz Club"]
+    assert [c.name for c in radio_station_choices(stations, "synth")] == ["Synthwave FM"]
+
+    # Autocomplete callback uses guild config when present, default five otherwise.
+    music = _music()
+    monkeypatch.setattr(
+        music_module,
+        "_guild_config",
+        lambda gid: custom_cfg if gid == 99 else None,
+    )
+
+    custom_choices = asyncio.run(
+        Music.radio_start_autocomplete(music, _fake_interaction(guild_id=99), "")
+    )
+    assert [c.name for c in custom_choices] == ["Synthwave FM", "Jazz Club"]
+
+    default_choices = asyncio.run(
+        Music.radio_start_autocomplete(music, _fake_interaction(guild_id=880094916418625638), "")
+    )
+    assert [c.name for c in default_choices] == [s.name for s in DEFAULT_RADIO_STATIONS]
+
+    filtered = asyncio.run(
+        Music.radio_start_autocomplete(music, _fake_interaction(guild_id=880094916418625638), "christmas")
+    )
+    assert [c.name for c in filtered] == [
+        "SomaFM Christmas Lounge",
+        "SomaFM Christmas Rocks!",
+        "Lofi Girl Christmas",
+    ]
+
+
+def test_real_server_config_files_match_radio_expectations():
+    configs_dir = Path(__file__).resolve().parents[1] / "server_configs"
+    expected = [(s.name, s.url) for s in DEFAULT_RADIO_STATIONS]
+
+    for filename in ("example.json", "932057681307512922.json", "1045144253627637830.json"):
+        data = json.loads((configs_dir / filename).read_text(encoding="utf-8"))
+        cfg = ServerConfig(1, data)
+        assert cfg.music_radio_idle_minutes == 2.0
+        assert cfg.music_radio_stations == expected
+
+    # Shepherd's Farm has no explicit station list -> falls back to DEFAULT_RADIO_STATIONS.
+    farm_data = json.loads((configs_dir / "880094916418625638.json").read_text(encoding="utf-8"))
+    farm_cfg = ServerConfig(880094916418625638, farm_data)
+    assert farm_cfg.music_radio_stations == []
+    assert radio_stations_for(farm_cfg) == list(DEFAULT_RADIO_STATIONS)
+
+
+# --- conflict prompts (play while radio, radio while queue) -----------------
+
+
+def test_conflict_view_invoker_only_and_timeout_disables_buttons():
+    async def scenario():
+        view = ModeConflictView(invoker_id=7, timeout=0.05)
+        msg = _FakeMessage(1, _FakeChannel(), _FakeGuild())
+        view.message = msg
+
+        # Another user cannot press Yes or Cancel.
+        stranger = _fake_interaction(user_id=999)
+        assert await view.interaction_check(stranger) is False
+        assert stranger.response.messages
+        assert stranger.response.messages[0][1].get("ephemeral") is True
+
+        stranger2 = _fake_interaction(user_id=888)
+        yes_btn = next(b for b in _buttons(view) if b.label == "Yes")
+        await yes_btn.callback(stranger2)
+        assert view.confirmed is None
+        assert not any(b.disabled for b in _buttons(view))
+
+        # Timeout disables buttons, edits the message, and changes nothing.
+        result = await view.wait_for_choice()
+        assert result is False
+        assert view.confirmed is None
+        assert all(b.disabled for b in _buttons(view))
+        assert msg.edits
+
+    asyncio.run(scenario())
+
+
+def test_play_while_radio_on_prompts_cancel_timeout_and_yes(monkeypatch):
+    async def run_case(choice: str, *, via_slash: bool):
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        other_chan = _FakeVoiceChannel(channel_id=901, name="Other", members=1)
+        ctx = _FakeCtx(guild, user_id=7, voice_channel=other_chan)
+
+        session = music._session(guild.id)
+        radio = RadioState(DEFAULT_RADIO_STATIONS[0], _FakeCtx(guild, voice_channel=vc_chan), idle_seconds=120.0)
+        radio.started = True
+        session.radio = radio
+        player._playing = True
+
+        song = playable("song1234567", "Wonderwall", stream=False)
+
+        async def fake_search(_query, **_kwargs):
+            return [song]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "CONFIRM_TIMEOUT_SECONDS", 0.05)
+
+        seen_prompts = []
+
+        def on_send(msg: _FakeMessage):
+            if isinstance(msg.view, ModeConflictView):
+                seen_prompts.append(msg)
+                if choice in ("yes", "cancel"):
+                    target_label = "Yes" if choice == "yes" else "Cancel"
+                    btn = next(b for b in _buttons(msg.view) if b.label == target_label)
+
+                    async def press():
+                        await asyncio.sleep(0)
+                        # Stranger tries first -> rejected.
+                        await btn.callback(_fake_interaction(guild=guild, user_id=999))
+                        assert msg.view.confirmed is None
+                        # Invoker presses -> accepted.
+                        await btn.callback(_fake_interaction(guild=guild, user_id=7))
+
+                    asyncio.create_task(press())
+
+        ctx._on_send = on_send
+
+        if via_slash:
+            async def from_interaction(_inter):
+                return ctx
+
+            monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
+            inter = _fake_interaction(guild=guild, user_id=7, voice_channel=other_chan)
+            await Music.play_slash.callback(music, inter, "wonderwall")
+        else:
+            await music.ensure_voice(ctx)
+            await music._play(ctx, "wonderwall")
+
+        assert len(seen_prompts) == 1
+        assert seen_prompts[0].content == "Radio is on, stop it and play this?"
+        assert all(b.disabled for b in _buttons(seen_prompts[0].view))
+
+        if choice == "yes":
+            assert session.radio is None
+            assert session.music_queue.qsize() == 1
+            assert session.music_queue.get_nowait().track is song
+            # Bot moved to the invoker's channel only AFTER Yes.
+            assert player.moved_to == [other_chan]
+        else:
+            assert session.radio is radio
+            assert session.music_queue.empty()
+            assert player.moved_to == []
+            assert player.stopped == 0
+
+    for via_slash in (False, True):
+        for choice in ("cancel", "timeout", "yes"):
+            asyncio.run(run_case(choice, via_slash=via_slash))
+
+
+def test_radio_start_while_queue_active_prompts_cancel_timeout_and_yes(monkeypatch):
+    async def run_case(choice: str):
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, user_id=7, voice_channel=vc_chan)
+
+        session = music._session(guild.id)
+        existing_entry = MusicEntry(playable("queued12345", "Old Song", stream=False), ctx)
+        session.current_entry = existing_entry
+        session.put(MusicEntry(playable("queued67890", "Next Song", stream=False), ctx))
+        session.repeat_enabled = True
+        player._playing = True
+
+        radio_track = playable("groove-salad", "Groove Salad")
+
+        async def fake_search(query, **kwargs):
+            return [radio_track]
+
+        async def from_interaction(_inter):
+            return ctx
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+        monkeypatch.setattr(music_module, "CONFIRM_TIMEOUT_SECONDS", 0.05)
+
+        seen_prompts = []
+
+        def on_send(msg: _FakeMessage):
+            if isinstance(msg.view, ModeConflictView):
+                seen_prompts.append(msg)
+                if choice in ("yes", "cancel"):
+                    target_label = "Yes" if choice == "yes" else "Cancel"
+                    btn = next(b for b in _buttons(msg.view) if b.label == target_label)
+
+                    async def press():
+                        await asyncio.sleep(0)
+                        await btn.callback(_fake_interaction(guild=guild, user_id=999))
+                        assert msg.view.confirmed is None
+                        await btn.callback(_fake_interaction(guild=guild, user_id=7))
+
+                    asyncio.create_task(press())
+
+        ctx._on_send = on_send
+
+        inter = _fake_interaction(guild=guild, user_id=7, voice_channel=vc_chan)
+        await Music.radio_start.callback(music, inter, "SomaFM Groove Salad")
+
+        assert len(seen_prompts) == 1
+        assert seen_prompts[0].content == "A queue is playing. Clear it and start radio?"
+        assert all(b.disabled for b in _buttons(seen_prompts[0].view))
+
+        if choice == "yes":
+            assert session.music_queue.empty()
+            assert session.current_entry is None
+            assert session.repeat_enabled is False
+            assert session.radio is not None
+            assert session.radio.station.name == "SomaFM Groove Salad"
+            assert player.played == [radio_track]
+            # Clean up background radio task.
+            await music._stop_radio(guild, disconnect=False)
+        else:
+            assert session.radio is None
+            assert session.current_entry is existing_entry
+            assert session.music_queue.qsize() == 1
+            assert session.repeat_enabled is True
+            assert player.played == []
+
+    for choice in ("cancel", "timeout", "yes"):
+        asyncio.run(run_case(choice))
+
+
+# --- radio idle vs queue immediate-alone ------------------------------------
+
+
+def test_radio_idle_disconnects_after_two_minutes_and_not_early():
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        guild, vc_chan, player = _setup_voice(members=1)  # Bot is alone in VC.
+        music.bot.voice_clients = [player]
+
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        session = music._session(guild.id)
+        radio = RadioState(DEFAULT_RADIO_STATIONS[0], ctx, idle_seconds=120.0)
+        radio.started = True
+        session.radio = radio
+        player._playing = True
+
+        # _alone_in_channel must NOT kill radio.
+        assert await music._alone_in_channel(session, MusicEntry(playable("x"), ctx)) is False
+        assert player.disconnected == 0
+
+        # First idle_timeout tick stamps alone_since = 1000.0; does NOT disconnect.
+        await music.idle_timeout.coro(music)
+        assert radio.alone_since == 1000.0
+        assert session.radio is radio
+        assert player.disconnected == 0
+
+        # 90 seconds later (< 120s): still connected!
+        clock.now = 1090.0
+        await music.idle_timeout.coro(music)
+        assert session.radio is radio
+        assert player.disconnected == 0
+
+        # Someone rejoins at t=1095 -> resets alone_since!
+        vc_chan.voice_states = {0: SimpleNamespace(), 1: SimpleNamespace()}
+        clock.now = 1095.0
+        await music.idle_timeout.coro(music)
+        assert radio.alone_since is None
+        assert player.disconnected == 0
+
+        # Alone again at t=1100 -> fresh 120s timer.
+        vc_chan.voice_states = {0: SimpleNamespace()}
+        clock.now = 1100.0
+        await music.idle_timeout.coro(music)
+        assert radio.alone_since == 1100.0
+        assert player.disconnected == 0
+
+        # At t=1219 (119s alone): still connected!
+        clock.now = 1219.0
+        await music.idle_timeout.coro(music)
+        assert session.radio is radio
+        assert player.disconnected == 0
+
+        # At t=1220 (120s alone): disconnects radio and posts notice!
+        clock.now = 1220.0
+        await music.idle_timeout.coro(music)
+        assert session.radio is None
+        assert player.disconnected == 1
+        assert any(m.embed and m.embed.title == "Radio stopped" for m in ctx.sent)
+
+    asyncio.run(scenario())
+
+
+def test_queue_mode_immediate_alone_disconnect_unchanged():
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        guild, vc_chan, player = _setup_voice(members=1)  # Bot is alone in VC.
+        music.bot.voice_clients = [player]
+
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        session = music._session(guild.id)
+        entry = MusicEntry(playable("song1", stream=False), ctx)
+        session.put(entry)
+        player._playing = True
+
+        # idle_timeout disconnects immediately in queue mode.
+        await music.idle_timeout.coro(music)
+        assert player.disconnected == 1
+        assert session.music_queue.empty()
+
+        # _alone_in_channel also disconnects immediately in queue mode.
+        guild2, vc_chan2, player2 = _setup_voice(guild_id=43, members=1)
+        ctx2 = _FakeCtx(guild2, voice_channel=vc_chan2)
+        session2 = music._session(guild2.id)
+        entry2 = MusicEntry(playable("song2", stream=False), ctx2)
+        session2.put(entry2)
+        assert await music._alone_in_channel(session2, entry2) is True
+        assert player2.disconnected == 1
+        assert session2.music_queue.empty()
+        assert any(
+            m.embed and "Disconnecting to save my owner some bandwidth" in m.embed.title
+            for m in ctx2.sent
+        )
+
+    asyncio.run(scenario())
+
+
+# --- auto-reconnect, backoff, healthy reset, and retry cap ------------------
+
+
+def test_radio_reconnects_on_end_and_error_with_backoff_and_healthy_reset(monkeypatch):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        guild, vc_chan, player = _setup_voice(members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = DEFAULT_RADIO_STATIONS[0]
+
+        session = music._session(guild.id)
+        radio = RadioState(station, ctx, idle_seconds=120.0)
+        session.radio = radio
+
+        search_calls = []
+        tracks = [
+            playable("stream-1", "Stream 1", station.url),
+            playable("stream-2", "Stream 2", station.url),
+            playable("stream-3", "Stream 3", station.url),
+            playable("stream-4", "Stream 4", station.url),
+        ]
+        play_index = 0
+
+        async def fake_search(query, **kwargs):
+            nonlocal play_index
+            search_calls.append((query, kwargs))
+            track = tracks[play_index]
+            play_index += 1
+            return [track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+
+        backoff_sleeps = []
+        orig_play = player.play
+
+        async def hooked_play(track, **kwargs):
+            await orig_play(track, **kwargs)
+            n = len(player.played)
+            if n == 1:
+                async def drop_first():
+                    await asyncio.sleep(0)
+                    # Replaced event must be ignored; real finished event triggers reconnect #1.
+                    await music.on_wavelink_track_end(
+                        SimpleNamespace(player=player, track=track, reason="replaced")
+                    )
+                    assert not radio.stream_ended.is_set()
+                    clock.now += 5.0  # < RADIO_HEALTHY_SECONDS
+                    await music.on_wavelink_track_end(
+                        SimpleNamespace(player=player, track=track, reason="finished")
+                    )
+
+                asyncio.create_task(drop_first())
+            elif n == 2:
+                async def drop_second():
+                    await asyncio.sleep(0)
+                    # Exception after 5s -> triggers reconnect #2 (retries = 2, backoff = 3.0s).
+                    clock.now += 5.0
+                    await music.on_wavelink_track_exception(
+                        SimpleNamespace(player=player, track=track, exception="boom")
+                    )
+
+                asyncio.create_task(drop_second())
+            elif n == 3:
+                async def drop_third():
+                    await asyncio.sleep(0)
+                    # Healthy for >= RADIO_HEALTHY_SECONDS -> resets retries to 0!
+                    clock.now += RADIO_HEALTHY_SECONDS + 1.0
+                    await music.on_wavelink_track_end(
+                        SimpleNamespace(player=player, track=track, reason="finished")
+                    )
+
+                asyncio.create_task(drop_third())
+            elif n == 4:
+                # Stop cleanly after verifying the reset backoff.
+                radio.stopping = True
+                radio.stop_event.set()
+                radio.stream_ended.set()
+
+        player.play = hooked_play
+
+        async def tracking_sleep(seconds):
+            if seconds != music_module.RADIO_WATCH_SECONDS:
+                backoff_sleeps.append(seconds)
+            clock.now += seconds
+            await asyncio.sleep(0)
+
+        music._sleep = tracking_sleep
+
+        await music._run_radio(session, radio)
+
+        # Every resolve used Playable.search(station.url) with NO source prefix.
+        assert search_calls == [(station.url, {})] * 4
+        assert [t.identifier for t in player.played] == [
+            "stream-1",
+            "stream-2",
+            "stream-3",
+            "stream-4",
+        ]
+        # Backoffs: attempt 1 (1.5s), attempt 2 (3.0s), then healthy reset -> attempt 1 (1.5s)!
+        assert backoff_sleeps == [radio_backoff(1), radio_backoff(2), radio_backoff(1)]
+
+    asyncio.run(scenario())
+
+
+def test_radio_retry_cap_posts_notice_and_stops(monkeypatch):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        guild, vc_chan, player = _setup_voice(members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = DEFAULT_RADIO_STATIONS[1]
+
+        session = music._session(guild.id)
+        radio = RadioState(station, ctx, idle_seconds=120.0)
+        session.radio = radio
+
+        initial = playable("initial-1", "Initial", station.url)
+        calls = 0
+
+        async def failing_search(query, **kwargs):
+            nonlocal calls
+            assert kwargs == {}
+            assert query == station.url
+            calls += 1
+            if calls == 1:
+                return [initial]
+            return None  # Every reconnect attempt fails to resolve.
+
+        monkeypatch.setattr(wavelink.Playable, "search", failing_search)
+
+        orig_play = player.play
+
+        async def drop_immediately(track, **kwargs):
+            await orig_play(track, **kwargs)
+            await music.on_wavelink_track_end(
+                SimpleNamespace(player=player, track=track, reason="loadFailed")
+            )
+
+        player.play = drop_immediately
+
+        backoff_sleeps = []
+
+        async def tracking_sleep(seconds):
+            if seconds != music_module.RADIO_WATCH_SECONDS:
+                backoff_sleeps.append(seconds)
+            clock.now += seconds
+            await asyncio.sleep(0)
+
+        music._sleep = tracking_sleep
+
+        await music._run_radio(session, radio)
+
+        # 1 initial search + RADIO_MAX_RETRIES (5) failed reconnect attempts.
+        assert calls == 1 + RADIO_MAX_RETRIES
+        assert backoff_sleeps == [radio_backoff(i) for i in range(1, RADIO_MAX_RETRIES + 1)]
+        assert session.radio is None
+        assert player.disconnected == 1
+
+        # Failure notice posted to channel.
+        notices = [m.embed for m in ctx.sent if m.embed is not None]
+        assert any(
+            e.title == "Radio stopped"
+            and station.name in e.description
+            and str(RADIO_MAX_RETRIES) in e.description
+            for e in notices
+        )
+
+    asyncio.run(scenario())

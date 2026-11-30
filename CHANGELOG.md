@@ -4,6 +4,22 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.0 — 2026-11-30
+
+### New stuff
+
+- `/play` now whispers up to five song suggestions as you type (title and length), so you can actually pick the track you meant instead of hoping the bot felt lucky.
+- `/radio` is on the air for the holidays: SomaFM Christmas Lounge, Christmas Rocks!, and Lofi Girl Christmas, plus Groove Salad and Drone Zone when you want the vibe without the tinsel. It plays nonstop, reconnects if the stream drops, and politely leaves after two quiet minutes.
+- `/lyrics` pages the words for whatever is playing right now. If there's nothing to sing along to, it just says so.
+- These new slash commands appear in Discord once Nick runs `!sync_commands`. Until then, the old `!play` still works like it always has.
+
+### Background
+
+- `/play` sits beside `!play` and uses the same Spotify-then-YouTube search. Picking a suggestion queues that exact cached track; a pasted link or typed title still behaves like `!play`.
+- `/radio` shares the one voice connection with `!play` and `/play`. If one is already going, the bot asks with a Yes/Cancel prompt before switching.
+- Radio uses a two-minute empty-channel timeout so the existing immediate-alone disconnect for queued music does not kill a station in under 30 seconds.
+- Lavalink now loads LavaLyrics 1.1.0, with Spotify and LRCLIB as lyrics sources (no new secrets). Live radio streams are treated as having no lyrics.
+
 ## v2.8.19 — 2026-11-30
 
 ### New stuff

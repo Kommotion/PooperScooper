@@ -5,10 +5,12 @@ import json
 import logging
 import random
 import re
+import secrets
 import shutil
 import subprocess
 import sys
 import time
+from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -17,6 +19,7 @@ from urllib.parse import parse_qs, urlparse
 
 import discord
 import wavelink
+from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ext.commands import Cog
 
@@ -44,6 +47,218 @@ _YOUTUBE_PLAYLIST_ID = re.compile(r"^[A-Za-z0-9_-]{10,80}$")
 _SKIP_PLAYLIST_ENTRY = object()
 _ENCODE_FAILURE = "Lavalink couldn't encode that playlist (HTTP 500)"
 PRESENCE_NAME_LIMIT = 128
+# Free-text sources for !play and /play. Wavelink's default (ytmsearch) is not enabled.
+PLAY_SEARCH_SOURCES = ("spsearch", "ytsearch")
+# /play autocomplete. Discord drops an autocomplete reply after 3 seconds.
+AUTOCOMPLETE_DEBOUNCE_SECONDS = 0.4
+AUTOCOMPLETE_BUDGET_SECONDS = 2.5
+AUTOCOMPLETE_MIN_CHARS = 2
+AUTOCOMPLETE_MAX_CHOICES = 5
+AUTOCOMPLETE_CACHE_TTL_SECONDS = 15 * 60
+AUTOCOMPLETE_CACHE_MAX = 500
+AUTOCOMPLETE_PICK_PREFIX = "pick:"
+CHOICE_LIMIT = 100  # Discord caps Choice name and value at 100 characters.
+_AUTOCOMPLETE_PICK_KEY = re.compile(r"^pick:[0-9a-f]{16}$")
+# /radio. One live stream per server, no queue.
+RADIO_IDLE_MINUTES_DEFAULT = 2
+RADIO_MAX_RETRIES = 5
+RADIO_BACKOFF_BASE_SECONDS = 1.5
+RADIO_BACKOFF_MAX_SECONDS = 30.0
+# A stream that stayed up this long counts as a good connection and resets the retries.
+RADIO_HEALTHY_SECONDS = 30.0
+# How often a quiet stream is checked for a dead link or silent player.
+RADIO_WATCH_SECONDS = 10.0
+CONFIRM_TIMEOUT_SECONDS = 30.0
+# /lyrics. Fetched from LavaLyrics REST on demand and paginated under Discord's embed limit.
+LYRICS_NOT_FOUND_MESSAGE = "No lyrics found for this one"
+LYRICS_PAGE_CHAR_LIMIT = 2400
+LYRICS_VIEW_TIMEOUT_SECONDS = 180.0
+EMBED_TITLE_LIMIT = 256
+
+
+@dataclass(frozen=True)
+class RadioStation:
+    name: str
+    url: str
+
+    @property
+    def key(self) -> str:
+        """Autocomplete value. The station name, cut to Discord's 100-character limit."""
+        return self.name[:CHOICE_LIMIT]
+
+
+DEFAULT_RADIO_STATIONS: tuple[RadioStation, ...] = (
+    RadioStation("SomaFM Christmas Lounge", "https://ice5.somafm.com/christmas-128-mp3"),
+    RadioStation("SomaFM Christmas Rocks!", "https://ice5.somafm.com/xmasrocks-128-mp3"),
+    RadioStation("Lofi Girl Christmas", "https://www.youtube.com/watch?v=4t4AQ15yj1M"),
+    RadioStation("SomaFM Groove Salad", "https://ice5.somafm.com/groovesalad-128-mp3"),
+    RadioStation("SomaFM Drone Zone", "https://ice5.somafm.com/dronezone-128-mp3"),
+)
+
+
+def _guild_config(guild_id: int):
+    from cogs.utils.server_config import get_guild_config
+
+    return get_guild_config(guild_id)
+
+
+def radio_stations_for(config) -> list[RadioStation]:
+    """The server's music.radio_stations, or the built-in five when it has none."""
+    rows = getattr(config, "music_radio_stations", None) if config is not None else None
+    if not rows:
+        return list(DEFAULT_RADIO_STATIONS)
+    return [RadioStation(name, url) for name, url in rows]
+
+
+def radio_idle_seconds_for(config) -> float:
+    minutes = getattr(config, "music_radio_idle_minutes", None) if config is not None else None
+    if not minutes:
+        minutes = RADIO_IDLE_MINUTES_DEFAULT
+    return float(minutes) * 60.0
+
+
+def find_radio_station(stations: list[RadioStation], value: str | None) -> RadioStation | None:
+    """Match an autocomplete value or a typed name, ignoring case and spacing."""
+    wanted = " ".join(str(value or "").split()).casefold()
+    if not wanted:
+        return None
+    for station in stations:
+        if station.key.casefold() == wanted or station.name.casefold() == wanted:
+            return station
+    return None
+
+
+def radio_station_choices(stations: list[RadioStation], current: str | None) -> list[app_commands.Choice[str]]:
+    typed = " ".join(str(current or "").split()).casefold()
+    matches = [s for s in stations if not typed or typed in s.name.casefold()]
+    return [
+        app_commands.Choice(name=station.name[:CHOICE_LIMIT], value=station.key)
+        for station in matches[:25]
+    ]
+
+
+def radio_backoff(attempt: int) -> float:
+    """Seconds before reconnect attempt `attempt` (1-based): 1.5, 3, 6, 12, 24, capped at 30."""
+    if attempt < 1:
+        attempt = 1
+    return min(RADIO_BACKOFF_MAX_SECONDS, RADIO_BACKOFF_BASE_SECONDS * (2 ** (attempt - 1)))
+
+
+def same_radio_track(ended, playing) -> bool:
+    """True when an end event is for the radio track. Any shared id is enough."""
+    if ended is None or playing is None:
+        return False
+    if ended is playing:
+        return True
+    for attr in ("encoded", "identifier", "uri"):
+        left = getattr(ended, attr, None)
+        right = getattr(playing, attr, None)
+        if left and right and left == right:
+            return True
+    return False
+
+
+class RadioState:
+    """A running /radio stream for one server."""
+
+    def __init__(self, station: RadioStation, ctx, *, idle_seconds: float) -> None:
+        self.station = station
+        self.ctx = ctx
+        self.idle_seconds = idle_seconds
+        self.task: asyncio.Task | None = None
+        self.track = None
+        self.retries = 0
+        self.stopping = False
+        self.alone_since: float | None = None
+        self.card_shown = False
+        self.started = False
+        self.stream_ended = asyncio.Event()
+        self.stop_event = asyncio.Event()
+        self.disconnect_on_exit = True
+        self.idle_notified = False
+
+
+@dataclass(frozen=True)
+class _RadioStatusTrack:
+    title: str
+    author: str | None = None
+
+
+class ModeConflictView(discord.ui.View):
+    """Yes / Cancel prompt before one playback mode stops the other."""
+
+    def __init__(self, invoker_id: int | None, *, timeout: float = CONFIRM_TIMEOUT_SECONDS) -> None:
+        super().__init__(timeout=timeout)
+        self.invoker_id = invoker_id
+        self.confirmed: bool | None = None
+        self.message: discord.Message | None = None
+        self._done = asyncio.Event()
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        user_id = getattr(getattr(interaction, "user", None), "id", None)
+        if self.invoker_id is not None and user_id != self.invoker_id:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Only the person who ran this command can choose.",
+                    ephemeral=True,
+                )
+            return False
+        return True
+
+    async def _finish(self, interaction: discord.Interaction, *, confirmed: bool) -> None:
+        if not await self.interaction_check(interaction):
+            return
+        if self.confirmed is not None:
+            if not interaction.response.is_done():
+                await interaction.response.defer()
+            return
+        self.confirmed = confirmed
+        self._disable_all()
+        self.stop()
+        self._done.set()
+        if not interaction.response.is_done():
+            await interaction.response.edit_message(view=self)
+        elif self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Yes", style=discord.ButtonStyle.danger)
+    async def yes_button(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        await self._finish(interaction, confirmed=True)
+
+    @discord.ui.button(label="Cancel", style=discord.ButtonStyle.secondary)
+    async def cancel_button(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        await self._finish(interaction, confirmed=False)
+
+    async def on_timeout(self) -> None:
+        if self._done.is_set():
+            return
+        self._disable_all()
+        self.stop()
+        self._done.set()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
+
+    async def wait_for_choice(self) -> bool:
+        if not self._done.is_set():
+            if self.timeout is None:
+                await self._done.wait()
+            else:
+                try:
+                    await asyncio.wait_for(self._done.wait(), timeout=self.timeout)
+                except asyncio.TimeoutError:
+                    await self.on_timeout()
+        return self.confirmed is True
 
 
 def voice_client_is_stale(
@@ -113,6 +328,260 @@ def _plain(text: str | None) -> str:
         return ""
     cleaned = " ".join(str(text).split())
     return discord.utils.escape_mentions(discord.utils.escape_markdown(cleaned))
+
+
+@dataclass(frozen=True)
+class LyricsResult:
+    text: str
+    source: str | None = None
+
+
+def lyrics_rest_path(session_id: str, guild_id: int) -> str:
+    """LavaLyrics REST path for wavelink.Node.send (no leading slash; Node.send prepends '/')."""
+    return f"v4/sessions/{session_id}/players/{guild_id}/track/lyrics"
+
+
+def _strip_empty_edge_lines(lines: list[str]) -> list[str]:
+    trimmed = [line.rstrip() for line in lines]
+    while trimmed and not trimmed[-1]:
+        trimmed.pop()
+    while trimmed and not trimmed[0]:
+        trimmed.pop(0)
+    return trimmed
+
+
+def _lyrics_source_label(payload: dict) -> str | None:
+    raw_provider = payload.get("provider")
+    raw_source = payload.get("sourceName")
+    provider = " ".join(raw_provider.split()) if isinstance(raw_provider, str) else ""
+    source_name = " ".join(raw_source.split()) if isinstance(raw_source, str) else ""
+    if provider and source_name:
+        if provider.casefold() == source_name.casefold():
+            return provider
+        return f"{provider} ({source_name})"
+    return provider or source_name or None
+
+
+def parse_lyrics_payload(payload: object) -> LyricsResult | None:
+    """Extract cleaned lyrics text and optional source/provider from a LavaLyrics REST body."""
+    if not isinstance(payload, dict):
+        return None
+
+    raw_text = payload.get("text")
+    lines: list[str] = []
+    if isinstance(raw_text, str) and raw_text.strip():
+        lines = raw_text.replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    else:
+        raw_lines = payload.get("lines")
+        if isinstance(raw_lines, list):
+            for entry in raw_lines:
+                if isinstance(entry, dict):
+                    line = entry.get("line")
+                    if isinstance(line, str):
+                        lines.extend(line.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+
+    cleaned_lines = _strip_empty_edge_lines(lines)
+    if not cleaned_lines:
+        return None
+
+    return LyricsResult(
+        text="\n".join(cleaned_lines),
+        source=_lyrics_source_label(payload),
+    )
+
+
+def _split_oversized_line(line: str, max_chars: int) -> list[str]:
+    parts: list[str] = []
+    remaining = line
+    while len(remaining) > max_chars:
+        split_at = remaining.rfind(" ", max_chars // 2, max_chars + 1)
+        if split_at <= 0:
+            split_at = max_chars
+        chunk = remaining[:split_at].rstrip()
+        if chunk:
+            parts.append(chunk)
+        remaining = remaining[split_at:].lstrip()
+    if remaining:
+        parts.append(remaining)
+    return parts
+
+
+def paginate_lyrics(text: str, *, max_chars: int = LYRICS_PAGE_CHAR_LIMIT) -> list[str]:
+    """Split lyrics into pages <= max_chars on line boundaries."""
+    if max_chars < 1:
+        raise ValueError("max_chars must be positive")
+    lines = _strip_empty_edge_lines(text.replace("\r\n", "\n").replace("\r", "\n").split("\n"))
+    if not lines:
+        return []
+
+    pages: list[str] = []
+    current: list[str] = []
+    current_len = 0
+
+    def flush() -> None:
+        nonlocal current, current_len
+        while current and not current[-1]:
+            current.pop()
+        if current:
+            pages.append("\n".join(current))
+        current = []
+        current_len = 0
+
+    for line in lines:
+        if len(line) > max_chars:
+            flush()
+            for chunk in _split_oversized_line(line, max_chars):
+                pages.append(chunk)
+            continue
+
+        if not current:
+            if not line:
+                continue
+            current.append(line)
+            current_len = len(line)
+            continue
+
+        added = 1 + len(line)
+        if current_len + added > max_chars:
+            flush()
+            if line:
+                current.append(line)
+                current_len = len(line)
+            continue
+
+        current.append(line)
+        current_len += added
+
+    flush()
+    return pages
+
+
+def lyrics_embed_title(title: str | None, author: str | None = None) -> str:
+    clean_title = " ".join(str(title or "").split())
+    clean_author = " ".join(str(author or "").split())
+    if clean_title and clean_author:
+        full = f"{clean_title} — {clean_author}"
+    elif clean_title:
+        full = clean_title
+    elif clean_author:
+        full = clean_author
+    else:
+        full = "Lyrics"
+    if len(full) > EMBED_TITLE_LIMIT:
+        return full[: EMBED_TITLE_LIMIT - 1].rstrip() + "…"
+    return full
+
+
+def build_lyrics_embed(
+    *,
+    title: str,
+    page_text: str,
+    page_index: int,
+    total_pages: int,
+    source: str | None = None,
+) -> discord.Embed:
+    embed = discord.Embed(
+        title=title,
+        description=page_text,
+        colour=PLAYING_ACCENT,
+    )
+    footer_parts: list[str] = []
+    if total_pages > 1:
+        footer_parts.append(f"Page {page_index + 1}/{total_pages}")
+    if source:
+        footer_parts.append(f"Lyrics via {source}")
+    if footer_parts:
+        embed.set_footer(text=" • ".join(footer_parts)[:2048])
+    return embed
+
+
+class LyricsPaginationView(discord.ui.View):
+    """Invoker-only Previous / Page x/y / Next pagination for long lyrics."""
+
+    def __init__(
+        self,
+        pages: list[str],
+        *,
+        title: str,
+        invoker_id: int | None,
+        source: str | None = None,
+        timeout: float = LYRICS_VIEW_TIMEOUT_SECONDS,
+    ) -> None:
+        super().__init__(timeout=timeout)
+        self.pages = list(pages)
+        self.title = title
+        self.invoker_id = invoker_id
+        self.source = source
+        self.page_index = 0
+        self.message: discord.Message | None = None
+        self._sync_buttons()
+
+    def _sync_buttons(self) -> None:
+        total = max(1, len(self.pages))
+        self.previous_button.disabled = self.page_index <= 0
+        self.page_indicator.label = f"Page {self.page_index + 1}/{total}"
+        self.page_indicator.disabled = True
+        self.next_button.disabled = self.page_index >= total - 1
+
+    def _disable_all(self) -> None:
+        for child in self.children:
+            if isinstance(child, discord.ui.Button):
+                child.disabled = True
+
+    def build_embed(self) -> discord.Embed:
+        return build_lyrics_embed(
+            title=self.title,
+            page_text=self.pages[self.page_index],
+            page_index=self.page_index,
+            total_pages=len(self.pages),
+            source=self.source,
+        )
+
+    async def interaction_check(self, interaction: discord.Interaction) -> bool:
+        user_id = getattr(getattr(interaction, "user", None), "id", None)
+        if self.invoker_id is not None and user_id != self.invoker_id:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Only the person who ran `/lyrics` can use these buttons.",
+                    ephemeral=True,
+                )
+            return False
+        return True
+
+    async def _turn_page(self, interaction: discord.Interaction, delta: int) -> None:
+        if not await self.interaction_check(interaction):
+            return
+        self.page_index = max(0, min(len(self.pages) - 1, self.page_index + delta))
+        self._sync_buttons()
+        embed = self.build_embed()
+        if not interaction.response.is_done():
+            await interaction.response.edit_message(embed=embed, view=self)
+        elif self.message is not None:
+            try:
+                await self.message.edit(embed=embed, view=self)
+            except discord.HTTPException:
+                pass
+
+    @discord.ui.button(label="Previous", style=discord.ButtonStyle.secondary)
+    async def previous_button(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        await self._turn_page(interaction, -1)
+
+    @discord.ui.button(label="Page 1/1", style=discord.ButtonStyle.secondary, disabled=True)
+    async def page_indicator(self, _interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        return
+
+    @discord.ui.button(label="Next", style=discord.ButtonStyle.secondary)
+    async def next_button(self, interaction: discord.Interaction, _button: discord.ui.Button) -> None:
+        await self._turn_page(interaction, 1)
+
+    async def on_timeout(self) -> None:
+        self._disable_all()
+        self.stop()
+        if self.message is not None:
+            try:
+                await self.message.edit(view=self)
+            except discord.HTTPException:
+                pass
 
 
 def canonical_youtube_url(query: str) -> str:
@@ -546,6 +1015,35 @@ def format_track_length(length_ms: int | None) -> str | None:
     return f"{minutes}:{seconds:02d}"
 
 
+def autocomplete_label(title: str | None, length_ms: int | None) -> str:
+    """'Song Name, 3:45' for a /play suggestion, cut to Discord's 100-character limit."""
+    name = " ".join(str(title or "").split()) or "Unknown track"
+    length = format_track_length(length_ms)
+    suffix = f", {length}" if length else ""
+    room = CHOICE_LIMIT - len(suffix)
+    if len(name) > room:
+        name = name[: room - 1].rstrip() + "…"
+    return f"{name}{suffix}"
+
+
+class ChannelContext:
+    """Context for tracks queued by /play.
+
+    The interaction webhook expires after 15 minutes, but a queued track can start
+    much later. Its now playing card and notices post to the channel like !play.
+    Everything else (guild, author, message) comes from the interaction context.
+    """
+
+    def __init__(self, ctx: commands.Context) -> None:
+        self._ctx = ctx
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+    async def send(self, *args, **kwargs):
+        return await self._ctx.channel.send(*args, **kwargs)
+
+
 def linked_track_title(title: str | None, uri: str | None) -> str:
     label = _plain(title or "Unknown track").replace("[", "\\[").replace("]", "\\]")
     if not uri or not uri.startswith(("http://", "https://")):
@@ -755,10 +1253,17 @@ def repeat_target(*, enabled: bool, repeated_entry, current_entry):
 
 
 class MusicEntry:
-    def __init__(self, track: wavelink.Playable, ctx: commands.Context):
+    def __init__(
+        self,
+        track: wavelink.Playable,
+        ctx: commands.Context,
+        *,
+        radio_station: RadioStation | None = None,
+    ):
         self.track = track
         self.ctx = ctx
         self.started_at: datetime | None = None
+        self.radio_station = radio_station
 
 
 class GuildSession:
@@ -785,6 +1290,7 @@ class GuildSession:
         self.running = False
         self.volume = DEFAULT_VOLUME
         self.alone_notice_sent = False
+        self.radio: RadioState | None = None
 
     def reset_modes(self) -> None:
         self.repeat_enabled = False
@@ -835,23 +1341,40 @@ class NowPlayingView(discord.ui.LayoutView):
             return self.session
         return self.cog
 
+    @property
+    def _radio_station(self) -> RadioStation | None:
+        return getattr(self.entry, "radio_station", None)
+
     def _build_container(self, *, is_paused: bool, ended: bool, controls: bool) -> discord.ui.Container:
         track = self.entry.track
+        station = self._radio_station
         spinning = not is_paused and not ended
-        if ended:
-            accent = ENDED_ACCENT
-            eyebrow = "-# PLAYBACK ENDED"
-        elif is_paused:
-            accent = PAUSED_ACCENT
-            eyebrow = "-# PAUSED"
+        if station is not None:
+            if ended:
+                accent = ENDED_ACCENT
+                eyebrow = "-# RADIO ENDED"
+            elif is_paused:
+                accent = PAUSED_ACCENT
+                eyebrow = "-# RADIO PAUSED"
+            else:
+                accent = PLAYING_ACCENT
+                eyebrow = "-# LIVE RADIO"
+            header = [eyebrow, f"### {linked_track_title(station.name, station.url)}"]
         else:
-            accent = PLAYING_ACCENT
-            eyebrow = "-# NOW PLAYING"
+            if ended:
+                accent = ENDED_ACCENT
+                eyebrow = "-# PLAYBACK ENDED"
+            elif is_paused:
+                accent = PAUSED_ACCENT
+                eyebrow = "-# PAUSED"
+            else:
+                accent = PLAYING_ACCENT
+                eyebrow = "-# NOW PLAYING"
 
-        header = [eyebrow, f"### {linked_track_title(track.title, getattr(track, 'uri', None))}"]
-        subtitle = track_subtitle(getattr(track, "author", None), getattr(track, "length", None))
-        if subtitle:
-            header.append(subtitle)
+            header = [eyebrow, f"### {linked_track_title(track.title, getattr(track, 'uri', None))}"]
+            subtitle = track_subtitle(getattr(track, "author", None), getattr(track, "length", None))
+            if subtitle:
+                header.append(subtitle)
 
         disc_url = Music.disc_attachment_url(is_playing=spinning)
         container = discord.ui.Container(accent_colour=accent)
@@ -868,13 +1391,27 @@ class NowPlayingView(discord.ui.LayoutView):
         container.add_item(self._details_block(is_paused=is_paused, ended=ended))
         if controls:
             container.add_item(discord.ui.Separator())
-            container.add_item(self._button_row(self._transport_buttons()))
-            container.add_item(self._button_row(self._mode_buttons()))
+            if station is not None:
+                container.add_item(self._button_row(self._radio_buttons()))
+            else:
+                container.add_item(self._button_row(self._transport_buttons()))
+                container.add_item(self._button_row(self._mode_buttons()))
         return container
 
     def _details_block(self, *, is_paused: bool, ended: bool) -> discord.ui.Item:
         name = requester_label(self.entry)
-        if ended:
+        station = self._radio_station
+        if station is not None:
+            if ended:
+                text = f"Started by **{name}**\n-# Use `/radio start` to tune back in"
+            else:
+                status = "⏸️ **Paused**" if is_paused else "📻 **Live radio**"
+                lines = [status, f"Started by **{name}**"]
+                started = getattr(self.entry, "started_at", None)
+                if started is not None:
+                    lines.append(f"-# <t:{int(started.timestamp())}:R>")
+                text = "\n".join(lines)
+        elif ended:
             text = f"Requested by **{name}**\n-# Queue another track to keep it going"
         else:
             status = "⏸️ **Paused**" if is_paused else "▶️ **Playing**"
@@ -926,6 +1463,13 @@ class NowPlayingView(discord.ui.LayoutView):
         if enabled:
             return discord.ButtonStyle.primary
         return discord.ButtonStyle.secondary
+
+    def _radio_buttons(self) -> list[discord.ui.Button]:
+        return [
+            self._control(custom_id="np_stop", emoji="⏹️", label="Stop", style=discord.ButtonStyle.danger, callback=self.stop_button),
+            self._control(custom_id="np_pause", emoji="⏸️", label="Pause", style=discord.ButtonStyle.secondary, callback=self.pause_button),
+            self._control(custom_id="np_resume", emoji="▶️", label="Resume", style=discord.ButtonStyle.success, callback=self.resume_button),
+        ]
 
     def _transport_buttons(self) -> list[discord.ui.Button]:
         return [
@@ -1091,6 +1635,17 @@ class Music(Cog):
         self.idle_timeout.start()
         self._lavalink_bootstrap_task: asyncio.Task | None = None
         self._lavalink_shutdown_done = False
+        self._autocomplete_state()
+
+    # Patched in tests so autocomplete timing does not depend on the wall clock.
+    _clock = staticmethod(time.monotonic)
+    _sleep = staticmethod(asyncio.sleep)
+
+    def _autocomplete_state(self) -> None:
+        if getattr(self, "_ac_cache", None) is None:
+            self._ac_cache: OrderedDict[str, tuple[float, wavelink.Playable]] = OrderedDict()
+            self._ac_latest: dict[tuple[int, int], int] = {}
+            self._ac_seq = 0
 
     def _session(self, guild_id: int) -> GuildSession:
         session = self._sessions.get(guild_id)
@@ -1130,6 +1685,10 @@ class Music(Cog):
         """Song titles whose playback has not been stopped."""
         titles = []
         for session in self._sessions.values():
+            radio = session.radio
+            if radio is not None and not radio.stopping and radio.started:
+                titles.append(radio.station.name)
+                continue
             entry = session.current_entry
             if entry is None or session.halt:
                 continue
@@ -1172,8 +1731,11 @@ class Music(Cog):
     async def _clear_voice_status(self, channel) -> None:
         if channel is None:
             return
+        voice_status = getattr(self, "voice_status", None)
+        if voice_status is None:
+            return
         try:
-            await self.voice_status.clear(channel)
+            await voice_status.clear(channel)
         except Exception:
             log.warning(
                 "Could not clear the voice channel status for channel %s",
@@ -1400,7 +1962,16 @@ class Music(Cog):
             queue_empty=session.music_queue.empty(),
         )
 
+    def _ensure_np_state(self) -> None:
+        if getattr(self, "current_np_message", None) is None:
+            self.current_np_message = {}
+        if getattr(self, "current_np_entry", None) is None:
+            self.current_np_entry = {}
+        if getattr(self, "current_np_view", None) is None:
+            self.current_np_view = {}
+
     def _release_np_view(self, guild_id: int) -> None:
+        self._ensure_np_state()
         view = self.current_np_view.pop(guild_id, None)
         if view is not None and not view.is_finished():
             view.stop()
@@ -1412,12 +1983,14 @@ class Music(Cog):
         entry: MusicEntry,
         view: NowPlayingView,
     ) -> None:
+        self._ensure_np_state()
         view.message = message
         self.current_np_message[guild_id] = message
         self.current_np_entry[guild_id] = entry
         self.current_np_view[guild_id] = view
 
     def _forget_np(self, guild_id: int) -> None:
+        self._ensure_np_state()
         self._release_np_view(guild_id)
         self.current_np_message.pop(guild_id, None)
         self.current_np_entry.pop(guild_id, None)
@@ -1437,6 +2010,7 @@ class Music(Cog):
 
     async def invalidate_current_np(self, guild_id: int, entry: MusicEntry = None):
         """Turn the live card into a finished one, but keep it so the next track can reuse it."""
+        self._ensure_np_state()
         message = self.current_np_message.get(guild_id)
         if message is None:
             return
@@ -1464,6 +2038,7 @@ class Music(Cog):
         session: GuildSession | None = None,
     ) -> discord.Message | None:
         """Edit the current card when it is still the newest message. Otherwise post a new one."""
+        self._ensure_np_state()
         guild_id = entry.ctx.guild.id
         if session is None:
             session = self._sessions.get(guild_id)
@@ -1556,16 +2131,572 @@ class Music(Cog):
             return None
         return guild.id
 
+    def _radio_active(self, guild_id: int | None) -> bool:
+        if guild_id is None:
+            return False
+        session = self._sessions.get(guild_id)
+        return session is not None and session.radio is not None and not session.radio.stopping
+
+    def _queue_active(self, guild: discord.Guild | None) -> bool:
+        if guild is None:
+            return False
+        session = self._sessions.get(guild.id)
+        if session is not None and session.radio is not None and not session.radio.stopping:
+            return False
+        if session is not None:
+            if not session.halt and session.current_entry is not None:
+                return True
+            if not session.music_queue.empty():
+                return True
+            if session.repeat_enabled and session.repeated_entry is not None:
+                return True
+            if not session.halt and session.running:
+                return True
+        player = self._get_player(guild)
+        if player is not None and (getattr(player, "playing", False) or getattr(player, "paused", False)):
+            if session is None or not session.halt:
+                return True
+        return False
+
+    def _signal_radio(self, guild_id: int | None, track=None, *, check_track: bool = False) -> bool:
+        if guild_id is None:
+            return False
+        session = self._sessions.get(guild_id)
+        if session is None or session.radio is None:
+            return False
+        radio = session.radio
+        if radio.stopping:
+            radio.stream_ended.set()
+            return True
+        if check_track and track is not None and radio.track is not None:
+            if not same_radio_track(track, radio.track):
+                return True
+        radio.stream_ended.set()
+        return True
+
+    @staticmethod
+    def _is_alone_in_voice(channel) -> bool:
+        if channel is None:
+            return False
+        voice_states = getattr(channel, "voice_states", None)
+        if voice_states is not None:
+            return len(voice_states) <= ONE_MEMBER
+        members = getattr(channel, "members", None)
+        if members is not None:
+            return len(members) <= ONE_MEMBER
+        return False
+
+    def _radio_idle_expired(self, radio: RadioState, channel) -> bool:
+        """Update alone_since and return True once idle_seconds have elapsed alone."""
+        if not self._is_alone_in_voice(channel):
+            radio.alone_since = None
+            return False
+        now = self._clock()
+        if radio.alone_since is None:
+            radio.alone_since = now
+            return False
+        return (now - radio.alone_since) >= radio.idle_seconds
+
+    async def _wait_event_or_watch(self, event: asyncio.Event, seconds: float) -> bool:
+        """Wait for `event` or `seconds` using `self._sleep` so tests control time."""
+        if event.is_set():
+            return True
+        waiter = asyncio.create_task(event.wait())
+        sleeper = asyncio.create_task(self._sleep(seconds))
+        try:
+            done, pending = await asyncio.wait(
+                {waiter, sleeper},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            return waiter in done and not waiter.cancelled()
+        except asyncio.CancelledError:
+            waiter.cancel()
+            sleeper.cancel()
+            await asyncio.gather(waiter, sleeper, return_exceptions=True)
+            raise
+
+    async def _resolve_radio_track(self, url: str) -> wavelink.Playable | None:
+        """Resolve a radio stream URL with Playable.search and no search source prefix."""
+        try:
+            result = await self._search(url)
+        except Exception as exc:
+            log.warning("Could not load radio stream %s: %s", url, exc)
+            return None
+        if isinstance(result, wavelink.Playable):
+            return result
+        return first_loaded_track(result)
+
+    async def _notify_radio_idle(self, radio: RadioState) -> None:
+        if radio.idle_notified:
+            return
+        radio.idle_notified = True
+        minutes = radio.idle_seconds / 60.0
+        if minutes.is_integer():
+            mins = int(minutes)
+            span = f"{mins} minute" if mins == 1 else f"{mins} minutes"
+        else:
+            span = f"{minutes:g} minutes"
+        embed = discord.Embed(
+            title="Radio stopped",
+            description=f"Left voice after {span} with nobody listening.",
+            colour=ENDED_ACCENT,
+        )
+        try:
+            await radio.ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+        except discord.HTTPException:
+            log.warning("Could not send radio idle notice")
+
+    async def _notify_radio_failed(self, radio: RadioState) -> None:
+        embed = discord.Embed(
+            title="Radio stopped",
+            description=(
+                f"Lost connection to **{_plain(radio.station.name)}** after "
+                f"{RADIO_MAX_RETRIES} reconnect attempts."
+            ),
+            colour=discord.Colour.red(),
+        )
+        try:
+            await radio.ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+        except discord.HTTPException:
+            log.warning("Could not send radio failure notice")
+
+    async def _disconnect_radio_voice(self, guild: discord.Guild) -> None:
+        player = self._get_player(guild)
+        vc = player or getattr(guild, "voice_client", None)
+        channel = getattr(vc, "channel", None) if vc is not None else None
+        await self._clear_voice_status(channel)
+        if vc is None:
+            return
+        queue = getattr(vc, "queue", None)
+        if queue is not None and hasattr(queue, "clear"):
+            try:
+                queue.clear()
+            except Exception:
+                log.exception("Failed to clear the Lavalink queue in guild %s", guild.id)
+        try:
+            await vc.disconnect()
+        except Exception:
+            log.exception("Failed to disconnect radio player in guild %s", guild.id)
+
+    async def _cleanup_radio(self, session: GuildSession, radio: RadioState) -> None:
+        disconnect = False
+        async with session.lock:
+            if session.radio is radio:
+                session.radio = None
+                disconnect = radio.disconnect_on_exit
+            radio.stopping = True
+            radio.stop_event.set()
+            radio.stream_ended.set()
+            radio.task = None
+        if disconnect:
+            guild = getattr(radio.ctx, "guild", None)
+            if guild is not None:
+                await self._disconnect_radio_voice(guild)
+                await self.invalidate_current_np(guild.id)
+                await self.refresh_music_presence()
+
+    async def _stop_radio(self, guild: discord.Guild, *, disconnect: bool = True) -> bool:
+        """Stop an active radio stream in `guild`. Leaves voice when `disconnect` is True."""
+        session = self._sessions.get(guild.id)
+        if session is None or session.radio is None:
+            return False
+        async with session.lock:
+            radio = session.radio
+            if radio is None:
+                return False
+            radio.disconnect_on_exit = False
+            radio.stopping = True
+            radio.stop_event.set()
+            radio.stream_ended.set()
+            task = radio.task
+            session.radio = None
+
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("Radio task failed while stopping in guild %s", guild.id)
+
+        if disconnect:
+            await self._disconnect_radio_voice(guild)
+        else:
+            player = self._get_player(guild)
+            channel = getattr(player, "channel", None) if player is not None else None
+            await self._clear_voice_status(channel)
+            if player is not None and (getattr(player, "playing", False) or getattr(player, "paused", False)):
+                try:
+                    await player.stop()
+                except Exception:
+                    log.exception("Failed to stop radio playback in guild %s", guild.id)
+
+        await self.invalidate_current_np(guild.id)
+        await self.refresh_music_presence()
+        return True
+
+    async def _stop_radio_idle(self, guild: discord.Guild, radio: RadioState) -> None:
+        if radio.stopping:
+            return
+        radio.stopping = True
+        await self._notify_radio_idle(radio)
+        await self._stop_radio(guild, disconnect=True)
+
+    async def _stop_queue_for_radio(self, guild: discord.Guild) -> None:
+        """Clear queue mode and halt any in-flight track without dropping voice."""
+        session = self._session(guild.id)
+        async with session.lock:
+            session.reset_modes()
+            session.drain()
+            session.alone_notice_sent = False
+            in_flight = session.current_entry is not None
+            session.halt = in_flight
+            session.queue_ready.set()
+            task = session.task
+        session.next_song.set()
+
+        player = self._get_player(guild)
+        if player is not None:
+            queue = getattr(player, "queue", None)
+            if queue is not None and hasattr(queue, "clear"):
+                try:
+                    queue.clear()
+                except Exception:
+                    log.exception("Failed to clear the Lavalink queue in guild %s", guild.id)
+            if getattr(player, "playing", False) or getattr(player, "paused", False):
+                try:
+                    await player.stop()
+                except Exception:
+                    log.exception("Failed to stop queued track in guild %s", guild.id)
+
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
+            try:
+                await asyncio.wait_for(asyncio.shield(task), timeout=2.0)
+            except asyncio.TimeoutError:
+                task.cancel()
+                try:
+                    await task
+                except asyncio.CancelledError:
+                    pass
+            except Exception:
+                log.exception("Music player task failed while switching to radio in guild %s", guild.id)
+
+        async with session.lock:
+            session.current_entry = None
+            session.halt = False
+            session.running = False
+        await self.invalidate_current_np(guild.id)
+        await self.refresh_music_presence()
+
+    async def _confirm_mode_switch(self, ctx, prompt: str) -> bool:
+        """Ask the invoker to confirm stopping the other playback mode."""
+        invoker_id = getattr(getattr(ctx, "author", None), "id", None)
+        view = ModeConflictView(invoker_id, timeout=CONFIRM_TIMEOUT_SECONDS)
+        message = await ctx.send(prompt, view=view, allowed_mentions=NO_MENTIONS)
+        view.message = message
+        return await view.wait_for_choice()
+
+    async def _ensure_voice_after_mode_switch(self, ctx) -> bool:
+        """Finish voice join/move after stopping radio for !play or /play."""
+        author = getattr(ctx, "author", None)
+        if author is None or not hasattr(author, "voice"):
+            return True
+        try:
+            await self._join_author_voice(ctx)
+        except commands.CommandError:
+            return False
+        return True
+
+    async def _radio_retry_or_give_up(
+        self,
+        session: GuildSession,
+        radio: RadioState,
+        *,
+        reason: str,
+    ) -> bool:
+        """Back off and retry up to RADIO_MAX_RETRIES times, or post a notice and stop."""
+        if radio.stopping or session.radio is not radio:
+            return False
+        if radio.retries >= RADIO_MAX_RETRIES:
+            log.warning(
+                "Radio %r in guild %s hit max retries (%s); stopping",
+                radio.station.name,
+                session.guild_id,
+                RADIO_MAX_RETRIES,
+            )
+            await self._notify_radio_failed(radio)
+            return False
+        radio.retries += 1
+        delay = radio_backoff(radio.retries)
+        log.warning(
+            "Radio %r in guild %s (%s); reconnecting in %.1fs (attempt %s/%s)",
+            radio.station.name,
+            session.guild_id,
+            reason,
+            delay,
+            radio.retries,
+            RADIO_MAX_RETRIES,
+        )
+        stopped = await self._wait_event_or_watch(radio.stop_event, delay)
+        if stopped or radio.stopping or session.radio is not radio:
+            return False
+        return True
+
+    async def _wait_radio_stream(
+        self,
+        session: GuildSession,
+        radio: RadioState,
+        started_at: float,
+    ) -> bool:
+        """Wait while the radio stream plays.
+
+        Returns True when radio should stop (stopping, voice dead, or idle expired),
+        or False when the stream ended/errored and should attempt to reconnect.
+        """
+        guild = radio.ctx.guild
+        while not radio.stopping and session.radio is radio:
+            if radio.retries > 0 and (self._clock() - started_at) >= RADIO_HEALTHY_SECONDS:
+                radio.retries = 0
+
+            player = self._get_player(guild)
+            if player is None or self._voice_is_dead(guild, player):
+                return True
+
+            channel = getattr(player, "channel", None)
+            if self._radio_idle_expired(radio, channel):
+                await self._notify_radio_idle(radio)
+                return True
+
+            if radio.stream_ended.is_set():
+                return False
+
+            ended = await self._wait_event_or_watch(radio.stream_ended, RADIO_WATCH_SECONDS)
+            if radio.stopping or session.radio is not radio:
+                return True
+            if ended:
+                return False
+
+            player = self._get_player(guild)
+            if player is None or self._voice_is_dead(guild, player):
+                return True
+            playing = bool(getattr(player, "playing", False))
+            paused = bool(getattr(player, "paused", False))
+            if not playing and not paused:
+                return False
+        return True
+
+    async def _run_radio(
+        self,
+        session: GuildSession,
+        radio: RadioState,
+        *,
+        already_playing: bool = False,
+        started_at: float | None = None,
+    ) -> None:
+        """Keep one live radio stream playing, reconnecting on drop or stopping when idle."""
+        guild = radio.ctx.guild
+        first_wait = already_playing
+        current_started_at = started_at if started_at is not None else self._clock()
+        try:
+            while not radio.stopping and session.radio is radio:
+                if not first_wait:
+                    player = self._get_player(guild)
+                    if player is None or self._voice_is_dead(guild, player):
+                        log.warning("Voice connection lost during radio in guild %s", session.guild_id)
+                        break
+
+                    channel = getattr(player, "channel", None)
+                    if self._radio_idle_expired(radio, channel):
+                        await self._notify_radio_idle(radio)
+                        break
+
+                    track = await self._resolve_radio_track(radio.station.url)
+                    if radio.stopping or session.radio is not radio:
+                        break
+                    if track is None:
+                        if not await self._radio_retry_or_give_up(
+                            session, radio, reason="Could not load stream"
+                        ):
+                            break
+                        continue
+
+                    radio.track = track
+                    radio.stream_ended.clear()
+                    try:
+                        await self._apply_volume(player, session)
+                        await player.play(track)
+                    except Exception as exc:
+                        log.warning(
+                            "Radio play failed for %r in guild %s: %s",
+                            radio.station.name,
+                            session.guild_id,
+                            exc,
+                        )
+                        radio.track = None
+                        if radio.stopping or session.radio is not radio:
+                            break
+                        if not await self._radio_retry_or_give_up(
+                            session, radio, reason="Stream playback failed"
+                        ):
+                            break
+                        continue
+
+                    current_started_at = self._clock()
+                    radio.started = True
+                    if not radio.card_shown:
+                        entry = MusicEntry(track, radio.ctx, radio_station=radio.station)
+                        await self.present_now_playing(entry, session=session)
+                        radio.card_shown = True
+                    await self.refresh_music_presence()
+                    channel = getattr(player, "channel", None)
+                    if (
+                        channel is not None
+                        and getattr(self, "voice_status", None) is not None
+                        and not radio.stopping
+                    ):
+                        self._schedule_voice_status(channel, _RadioStatusTrack(radio.station.name))
+                else:
+                    first_wait = False
+
+                stop_now = await self._wait_radio_stream(session, radio, current_started_at)
+                if stop_now or radio.stopping or session.radio is not radio:
+                    break
+
+                uptime = self._clock() - current_started_at
+                if uptime >= RADIO_HEALTHY_SECONDS:
+                    radio.retries = 0
+
+                if not await self._radio_retry_or_give_up(
+                    session, radio, reason="Stream disconnected"
+                ):
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Radio loop for guild %s stopped on an unexpected error", session.guild_id)
+        finally:
+            await self._cleanup_radio(session, radio)
+
+    async def _start_radio(
+        self,
+        ctx,
+        station: RadioStation,
+        *,
+        entry_ctx=None,
+    ) -> bool:
+        """Start a nonstop radio stream in `ctx.guild` without touching the music queue."""
+        guild = ctx.guild
+        session = self._session(guild.id)
+        player = self._get_player(guild)
+        if player is None:
+            embed = discord.Embed(
+                title="Error",
+                description="Could not connect to your voice channel.",
+                colour=discord.Colour.red(),
+            )
+            await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+            return False
+
+        track = await self._resolve_radio_track(station.url)
+        if track is None:
+            embed = discord.Embed(
+                title="Error",
+                description=f"Couldn't load **{_plain(station.name)}**. Try again in a moment.",
+                colour=discord.Colour.red(),
+            )
+            await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+            if not self._queue_active(guild) and not self._radio_active(guild.id):
+                await self._disconnect_radio_voice(guild)
+            return False
+
+        idle_seconds = radio_idle_seconds_for(_guild_config(guild.id))
+        owner = entry_ctx if entry_ctx is not None else ChannelContext(ctx)
+        radio = RadioState(station, owner, idle_seconds=idle_seconds)
+        radio.track = track
+        radio.stream_ended.clear()
+
+        try:
+            await self._apply_volume(player, session)
+            await player.play(track)
+        except Exception as exc:
+            log.warning("Could not start radio %r in guild %s: %s", station.name, guild.id, exc)
+            embed = discord.Embed(
+                title="Error",
+                description=f"Couldn't play **{_plain(station.name)}** right now.",
+                colour=discord.Colour.red(),
+            )
+            await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+            if not self._queue_active(guild) and not self._radio_active(guild.id):
+                await self._disconnect_radio_voice(guild)
+            return False
+
+        started_at = self._clock()
+        radio.started = True
+        async with session.lock:
+            session.radio = radio
+
+        entry = MusicEntry(track, owner, radio_station=station)
+        await self.present_now_playing(entry, session=session)
+        radio.card_shown = True
+        await self.refresh_music_presence()
+        channel = getattr(player, "channel", None)
+        if channel is not None and getattr(self, "voice_status", None) is not None and not radio.stopping:
+            self._schedule_voice_status(channel, _RadioStatusTrack(station.name))
+
+        radio.task = asyncio.create_task(
+            self._run_radio(session, radio, already_playing=True, started_at=started_at),
+            name=f"pooperscooper-radio-{session.guild_id}",
+        )
+        return True
+
+    @commands.Cog.listener()
+    async def on_voice_state_update(
+        self,
+        member: discord.Member,
+        before: discord.VoiceState,
+        after: discord.VoiceState,
+    ) -> None:
+        guild = getattr(member, "guild", None)
+        if guild is None:
+            return
+        session = self._sessions.get(guild.id)
+        if session is None or session.radio is None or session.radio.stopping:
+            return
+        player = self._get_player(guild)
+        channel = getattr(player, "channel", None) if player is not None else None
+        if channel is None:
+            return
+        if getattr(before, "channel", None) != channel and getattr(after, "channel", None) != channel:
+            return
+        if self._is_alone_in_voice(channel):
+            if session.radio.alone_since is None:
+                session.radio.alone_since = self._clock()
+        else:
+            session.radio.alone_since = None
+
     @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
         if not end_event_applies(payload.reason):
             return
-        self._signal_guild(self._guild_id_from_player(payload.player))
+        guild_id = self._guild_id_from_player(payload.player)
+        if self._signal_radio(guild_id, getattr(payload, "track", None), check_track=True):
+            return
+        self._signal_guild(guild_id)
 
     @commands.Cog.listener()
     async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload):
         log.error("Track exception: %s", payload.exception)
-        self._signal_guild(self._guild_id_from_player(payload.player))
+        guild_id = self._guild_id_from_player(payload.player)
+        if self._signal_radio(guild_id, getattr(payload, "track", None), check_track=True):
+            return
+        self._signal_guild(guild_id)
 
     @commands.Cog.listener()
     async def on_wavelink_track_stuck(self, payload: wavelink.TrackStuckEventPayload):
@@ -1574,7 +2705,10 @@ class Music(Cog):
             payload.threshold,
             getattr(payload.track, "title", payload.track),
         )
-        self._signal_guild(self._guild_id_from_player(payload.player))
+        guild_id = self._guild_id_from_player(payload.player)
+        if self._signal_radio(guild_id, getattr(payload, "track", None), check_track=True):
+            return
+        self._signal_guild(guild_id)
 
     @commands.Cog.listener()
     async def on_wavelink_websocket_closed(self, payload: wavelink.WebsocketClosedEventPayload):
@@ -1590,7 +2724,10 @@ class Music(Cog):
         # link is gone, so don't play the rest of the track into it.
         if code == 4014:
             return
-        self._signal_guild(self._guild_id_from_player(payload.player))
+        guild_id = self._guild_id_from_player(payload.player)
+        if self._signal_radio(guild_id):
+            return
+        self._signal_guild(guild_id)
 
     def _ensure_player_task(self, session: GuildSession) -> None:
         """Start this server's player. Caller holds session.lock."""
@@ -1783,6 +2920,8 @@ class Music(Cog):
             log.warning("Could not send playback notice in guild %s", session.guild_id)
 
     async def _alone_in_channel(self, session: GuildSession, entry: MusicEntry) -> bool:
+        if session.radio is not None and not session.radio.stopping:
+            return False
         ctx = entry.ctx
         voice_client = ctx.voice_client
         if voice_client is None or voice_client.channel is None:
@@ -1818,8 +2957,15 @@ class Music(Cog):
         return True
 
     async def _stop_session(self, guild: discord.Guild) -> None:
-        """Stop one server: clear its queue and modes, and leave voice if audio is up."""
+        """Stop one server: clear its queue/radio and modes, and leave voice if audio is up."""
         session = self._session(guild.id)
+        if session.radio is not None:
+            async with session.lock:
+                session.reset_modes()
+                session.drain()
+                session.alone_notice_sent = False
+            await self._stop_radio(guild, disconnect=True)
+            return
         async with session.lock:
             session.reset_modes()
             session.drain()
@@ -1849,6 +2995,8 @@ class Music(Cog):
     async def _abandon_voice(self, guild: discord.Guild) -> None:
         """The channel is empty or Discord dropped the session. Stop this server only."""
         session = self._sessions.get(guild.id)
+        if session is not None and session.radio is not None:
+            await self._stop_radio(guild, disconnect=False)
         if session is not None:
             async with session.lock:
                 session.reset_modes()
@@ -1900,12 +3048,13 @@ class Music(Cog):
             session.repeat_enabled = enabled
             return enabled
 
-    async def _enqueue(self, ctx: commands.Context, tracks: list) -> tuple[int, int]:
+    async def _enqueue(self, ctx: commands.Context, tracks: list, *, entry_ctx=None) -> tuple[int, int]:
         session = self._session(ctx.guild.id)
+        owner = ctx if entry_ctx is None else entry_ctx
         async with session.lock:
             room = take_for_queue(session.music_queue.qsize(), len(tracks))
             for track in tracks[:room]:
-                session.put(MusicEntry(track, ctx))
+                session.put(MusicEntry(track, owner))
             if room:
                 session.alone_notice_sent = False
                 self._ensure_player_task(session)
@@ -1925,7 +3074,15 @@ class Music(Cog):
                     guild.name,
                     getattr(channel, "name", channel.id),
                 )
-            if stale or len(channel.voice_states) <= ONE_MEMBER:
+                await self._abandon_voice(guild)
+                continue
+            session = self._sessions.get(guild.id)
+            radio = session.radio if session is not None else None
+            if radio is not None and not radio.stopping:
+                if self._radio_idle_expired(radio, channel):
+                    await self._stop_radio_idle(guild, radio)
+                continue
+            if len(channel.voice_states) <= ONE_MEMBER:
                 await self._abandon_voice(guild)
 
     @idle_timeout.before_loop
@@ -1967,6 +3124,12 @@ class Music(Cog):
         self._signal_guild(guild.id)
 
     async def _button_skip(self, interaction):
+        if self._radio_active(interaction.guild.id):
+            await interaction.response.send_message(
+                "Skip isn't available while radio is on.",
+                ephemeral=True,
+            )
+            return
         session = self._session(interaction.guild.id)
         if session.repeat_enabled:
             await interaction.response.send_message("Can't skip while Repeat is enabled!", ephemeral=True)
@@ -1995,16 +3158,34 @@ class Music(Cog):
             await interaction.response.send_message("Player is not paused.", ephemeral=True)
 
     async def _button_repeat(self, interaction):
+        if self._radio_active(interaction.guild.id):
+            await interaction.response.send_message(
+                "Repeat isn't available while radio is on.",
+                ephemeral=True,
+            )
+            return
         await self._set_repeat(interaction.guild.id)
         await interaction.response.defer()
 
     async def _button_loop(self, interaction):
+        if self._radio_active(interaction.guild.id):
+            await interaction.response.send_message(
+                "Loop isn't available while radio is on.",
+                ephemeral=True,
+            )
+            return
         session = self._session(interaction.guild.id)
         async with session.lock:
             session.loop_enabled = not session.loop_enabled
         await interaction.response.defer()
 
     async def _button_shuffle(self, interaction):
+        if self._radio_active(interaction.guild.id):
+            await interaction.response.send_message(
+                "Shuffle isn't available while radio is on.",
+                ephemeral=True,
+            )
+            return
         session = self._session(interaction.guild.id)
         async with session.lock:
             if session.repeat_enabled:
@@ -2034,6 +3215,358 @@ class Music(Cog):
     async def play_playlist(self, ctx, *, url):
         """Plays a playlist or album from YouTube or Spotify."""
         await self._play(ctx, url, expand_collection=True)
+
+    @app_commands.command(
+        name="play",
+        description="Play a URL or search query (YouTube, Spotify, SoundCloud, etc.).",
+    )
+    @app_commands.describe(
+        query="A link, or words to search for. Pick a suggestion to queue that exact track.",
+    )
+    @app_commands.guild_only()
+    async def play_slash(self, interaction: discord.Interaction, query: str):
+        """Slash twin of !play. Same voice join, same queue, same notices."""
+        ctx = await commands.Context.from_interaction(interaction)
+        if not interaction.response.is_done():
+            # Joining voice and searching can take longer than the 3 second reply window.
+            await interaction.response.defer(thinking=True)
+        try:
+            await self._join_author_voice(ctx)
+        except commands.CommandError:
+            return
+
+        entry_ctx = ChannelContext(ctx)
+        is_pick, picked = self._autocomplete_pick(query)
+        if is_pick and picked is None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Error",
+                    description="That suggestion expired. Run /play again, or type the song name.",
+                    colour=discord.Colour.red(),
+                )
+            )
+            return
+        if picked is not None:
+            shown = linked_track_title(picked.title, picked.uri)
+            await self._play(ctx, shown, entry_ctx=entry_ctx, picked=picked)
+            return
+        await self._play(ctx, query, entry_ctx=entry_ctx)
+
+    @play_slash.autocomplete("query")
+    async def play_slash_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        return await self._play_query_autocomplete(interaction, current)
+
+    radio_group = app_commands.Group(
+        name="radio",
+        description="Play a nonstop live radio stream in voice chat.",
+        guild_only=True,
+    )
+
+    @radio_group.command(
+        name="start",
+        description="Start a nonstop radio station in your voice channel.",
+    )
+    @app_commands.describe(station="Choose a radio station to play.")
+    async def radio_start(self, interaction: discord.Interaction, station: str) -> None:
+        """Start a configured radio station as a nonstop live stream with no queue."""
+        ctx = await commands.Context.from_interaction(interaction)
+        if not interaction.response.is_done():
+            await interaction.response.defer(thinking=True)
+
+        stations = radio_stations_for(_guild_config(ctx.guild.id))
+        chosen = find_radio_station(stations, station)
+        if chosen is None:
+            await ctx.send(
+                embed=discord.Embed(
+                    title="Unknown radio station",
+                    description="Pick a station from the `/radio start` list.",
+                    colour=discord.Colour.red(),
+                ),
+                allowed_mentions=NO_MENTIONS,
+            )
+            return
+
+        if self._queue_active(ctx.guild):
+            if not self._lavalink_ready():
+                await ctx.send("Lavalink is not connected. Bot owner: `!lavalink start`")
+                return
+            if hasattr(ctx.author, "voice") and (not ctx.author.voice or not ctx.author.voice.channel):
+                await ctx.send("You are not connected to a voice channel.")
+                return
+            confirmed = await self._confirm_mode_switch(
+                ctx,
+                "A queue is playing. Clear it and start radio?",
+            )
+            if not confirmed:
+                return
+            await self._stop_queue_for_radio(ctx.guild)
+        elif self._radio_active(ctx.guild.id):
+            if not self._lavalink_ready():
+                await ctx.send("Lavalink is not connected. Bot owner: `!lavalink start`")
+                return
+            if hasattr(ctx.author, "voice") and (not ctx.author.voice or not ctx.author.voice.channel):
+                await ctx.send("You are not connected to a voice channel.")
+                return
+            await self._stop_radio(ctx.guild, disconnect=False)
+
+        try:
+            await self._join_author_voice(ctx)
+        except commands.CommandError:
+            return
+
+        entry_ctx = ChannelContext(ctx)
+        started = await self._start_radio(ctx, chosen, entry_ctx=entry_ctx)
+        if not started:
+            return
+        embed = discord.Embed(
+            title="Radio started",
+            description=f"Now streaming **{_plain(chosen.name)}**.",
+            colour=PLAYING_ACCENT,
+        )
+        await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+
+    @radio_start.autocomplete("station")
+    async def radio_start_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        guild_id = getattr(interaction, "guild_id", None)
+        config = _guild_config(guild_id) if guild_id is not None else None
+        stations = radio_stations_for(config)
+        return radio_station_choices(stations, current)
+
+    @radio_group.command(
+        name="stop",
+        description="Stop the radio and leave voice chat.",
+    )
+    async def radio_stop(self, interaction: discord.Interaction) -> None:
+        """Stop an active radio stream and disconnect from voice."""
+        guild = getattr(interaction, "guild", None)
+        guild_id = guild.id if guild is not None else getattr(interaction, "guild_id", None)
+        if guild_id is None or not self._radio_active(guild_id):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Radio is not on.",
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+            return
+        if guild is None and getattr(self, "bot", None) is not None:
+            guild = self.bot.get_guild(guild_id)
+        station = self._session(guild_id).radio.station
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        if guild is not None:
+            await self._stop_radio(guild, disconnect=True)
+        embed = discord.Embed(
+            title="Radio stopped",
+            description=f"Stopped **{_plain(station.name)}**.",
+            colour=ENDED_ACCENT,
+        )
+        await interaction.followup.send(embed=embed, allowed_mentions=NO_MENTIONS)
+
+    async def _fetch_current_lyrics(
+        self,
+        player: wavelink.Player,
+        guild_id: int,
+    ) -> LyricsResult | None:
+        node = getattr(player, "node", None)
+        if node is None:
+            try:
+                node = wavelink.Pool.get_node()
+            except Exception:
+                node = None
+        session_id = getattr(node, "session_id", None) if node is not None else None
+        send = getattr(node, "send", None) if node is not None else None
+        if not session_id or not callable(send):
+            log.warning("Cannot fetch lyrics in guild %s: no connected Lavalink session", guild_id)
+            return None
+
+        path = lyrics_rest_path(str(session_id), guild_id)
+        try:
+            payload = await send(
+                method="GET",
+                path=path,
+                params={"skipTrackSource": "true"},
+            )
+        except (wavelink.LavalinkException, wavelink.NodeException) as exc:
+            log.info("LavaLyrics request failed for guild %s: %s", guild_id, exc)
+            return None
+        except Exception as exc:
+            log.warning("Unexpected error fetching lyrics for guild %s: %s", guild_id, exc)
+            return None
+
+        return parse_lyrics_payload(payload)
+
+    @app_commands.command(
+        name="lyrics",
+        description="Show lyrics for the currently playing track.",
+    )
+    @app_commands.guild_only()
+    async def lyrics(self, interaction: discord.Interaction) -> None:
+        """Fetch and display lyrics for the guild's currently playing track."""
+        guild = getattr(interaction, "guild", None)
+        guild_id = guild.id if guild is not None else getattr(interaction, "guild_id", None)
+        if guild is None and guild_id is not None and getattr(self, "bot", None) is not None:
+            guild = self.bot.get_guild(guild_id)
+        if guild is None or guild_id is None:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Nothing is playing right now.",
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+            return
+
+        if self._radio_active(guild_id):
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    LYRICS_NOT_FOUND_MESSAGE,
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+            return
+
+        player = self._get_player(guild)
+        track = getattr(player, "current", None) if player is not None else None
+        if player is None or track is None:
+            if not interaction.response.is_done():
+                await interaction.response.send_message(
+                    "Nothing is playing right now.",
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+            return
+
+        if not interaction.response.is_done():
+            await interaction.response.defer(thinking=True)
+
+        result = await self._fetch_current_lyrics(player, guild_id)
+        pages = paginate_lyrics(result.text) if result is not None else []
+        if not pages:
+            await interaction.followup.send(
+                LYRICS_NOT_FOUND_MESSAGE,
+                allowed_mentions=NO_MENTIONS,
+            )
+            return
+
+        title = lyrics_embed_title(
+            getattr(track, "title", None),
+            getattr(track, "author", None),
+        )
+        if len(pages) == 1:
+            embed = build_lyrics_embed(
+                title=title,
+                page_text=pages[0],
+                page_index=0,
+                total_pages=1,
+                source=result.source,
+            )
+            await interaction.followup.send(embed=embed, allowed_mentions=NO_MENTIONS)
+            return
+
+        invoker_id = getattr(getattr(interaction, "user", None), "id", None)
+        view = LyricsPaginationView(
+            pages,
+            title=title,
+            invoker_id=invoker_id,
+            source=result.source,
+        )
+        message = await interaction.followup.send(
+            embed=view.build_embed(),
+            view=view,
+            allowed_mentions=NO_MENTIONS,
+            wait=True,
+        )
+        view.message = message
+
+    def _prune_autocomplete_cache(self) -> None:
+        self._autocomplete_state()
+        now = self._clock()
+        for key in [k for k, (expires, _track) in self._ac_cache.items() if expires <= now]:
+            del self._ac_cache[key]
+        while len(self._ac_cache) > AUTOCOMPLETE_CACHE_MAX:
+            self._ac_cache.popitem(last=False)
+
+    def _cache_autocomplete_track(self, track: wavelink.Playable) -> str:
+        """Remember a suggestion under a short key. Choice values cannot hold a full URL."""
+        self._autocomplete_state()
+        key = AUTOCOMPLETE_PICK_PREFIX + secrets.token_hex(8)
+        self._ac_cache[key] = (self._clock() + AUTOCOMPLETE_CACHE_TTL_SECONDS, track)
+        self._prune_autocomplete_cache()
+        return key
+
+    def _autocomplete_pick(self, value: str) -> tuple[bool, wavelink.Playable | None]:
+        """(looks like a suggestion key, cached track or None when expired/unknown)."""
+        value = (value or "").strip()
+        if _AUTOCOMPLETE_PICK_KEY.fullmatch(value) is None:
+            return False, None
+        self._prune_autocomplete_cache()
+        cached = self._ac_cache.get(value)
+        return True, (cached[1] if cached else None)
+
+    async def _autocomplete_search(self, query: str) -> list[wavelink.Playable]:
+        result = None
+        for source in PLAY_SEARCH_SOURCES:
+            result = await self._search(query, source=source)
+            if result:
+                break
+        if not result:
+            return []
+        tracks = list(result.tracks) if isinstance(result, wavelink.Playlist) else list(result)
+        return tracks[:AUTOCOMPLETE_MAX_CHOICES]
+
+    async def _play_query_autocomplete(
+        self,
+        interaction: discord.Interaction,
+        current: str,
+    ) -> list[app_commands.Choice[str]]:
+        started = self._clock()
+        query = (current or "").strip()
+        if (
+            len(query) < AUTOCOMPLETE_MIN_CHARS
+            or self._is_url(query)
+            or _AUTOCOMPLETE_PICK_KEY.fullmatch(query)
+        ):
+            # Links play as typed; a picked key is already resolved.
+            return []
+
+        self._autocomplete_state()
+        user_key = (getattr(interaction, "guild_id", None) or 0, interaction.user.id)
+        self._ac_seq += 1
+        token = self._ac_seq
+        self._ac_latest[user_key] = token
+        try:
+            await self._sleep(AUTOCOMPLETE_DEBOUNCE_SECONDS)
+            if self._ac_latest.get(user_key) != token:
+                return []  # A newer keystroke took over.
+            if not self._lavalink_ready():
+                return []
+            remaining = AUTOCOMPLETE_BUDGET_SECONDS - (self._clock() - started)
+            if remaining <= 0:
+                return []
+            try:
+                tracks = await asyncio.wait_for(self._autocomplete_search(query), timeout=remaining)
+            except asyncio.TimeoutError:
+                return []
+            except Exception as exc:
+                log.warning("Autocomplete search failed for %r: %s", query, exc)
+                return []
+            return [
+                app_commands.Choice(
+                    name=autocomplete_label(track.title, track.length),
+                    value=self._cache_autocomplete_track(track),
+                )
+                for track in tracks[:AUTOCOMPLETE_MAX_CHOICES]
+            ]
+        finally:
+            if self._ac_latest.get(user_key) == token:
+                del self._ac_latest[user_key]
 
     @staticmethod
     def _is_url(query: str) -> bool:
@@ -2183,7 +3716,7 @@ class Music(Cog):
         else:
             # Wavelink defaults to ytmsearch, which we do not have enabled.
             # Try Spotify first (albums/playlists), then YouTube via LavaSrc ytdlp.
-            for source in ("spsearch", "ytsearch"):
+            for source in PLAY_SEARCH_SOURCES:
                 result = await self._search(query, source=source)
                 if result:
                     log.info("Resolved %r via %s", query, source)
@@ -2191,7 +3724,16 @@ class Music(Cog):
 
         return self._tracks_from_result(query, result, single_track=single_track)
 
-    async def _play(self, ctx, url, shuffle=False, expand_collection=False):
+    async def _play(
+        self,
+        ctx,
+        url,
+        shuffle=False,
+        expand_collection=False,
+        *,
+        entry_ctx=None,
+        picked: wavelink.Playable | None = None,
+    ):
         if not self._lavalink_ready():
             embed = discord.Embed(
                 title='Music unavailable',
@@ -2201,19 +3743,38 @@ class Music(Cog):
             await ctx.send(embed=embed)
             return
 
+        if self._radio_active(ctx.guild.id):
+            confirmed = await self._confirm_mode_switch(
+                ctx,
+                "Radio is on, stop it and play this?",
+            )
+            if not confirmed:
+                return
+            if self._radio_active(ctx.guild.id):
+                await self._stop_radio(ctx.guild, disconnect=False)
+            if not await self._ensure_voice_after_mode_switch(ctx):
+                return
+
         async with ctx.typing():
-            try:
-                outcome = await self._resolve_tracks(url, expand_collection=expand_collection)
-            except Exception as e:
-                log.warning("Failed to resolve tracks for %s: %s", url, e)
-                outcome = TrackResolve([])
+            if picked is not None:
+                # /play autocomplete choice: queue that exact track, no fresh search.
+                outcome = TrackResolve([picked])
+            else:
+                try:
+                    outcome = await self._resolve_tracks(url, expand_collection=expand_collection)
+                except Exception as e:
+                    log.warning("Failed to resolve tracks for %s: %s", url, e)
+                    outcome = TrackResolve([])
 
             queued = 0
             skipped = 0
             if outcome.tracks:
                 if shuffle:
                     random.shuffle(outcome.tracks)
-                queued, skipped = await self._enqueue(ctx, outcome.tracks)
+                if entry_ctx is None:
+                    queued, skipped = await self._enqueue(ctx, outcome.tracks)
+                else:
+                    queued, skipped = await self._enqueue(ctx, outcome.tracks, entry_ctx=entry_ctx)
             notice = queue_result_copy(url, queued, skipped, outcome)
             colour = discord.Colour.red() if notice.error else discord.Colour.blue()
             embed = discord.Embed(
@@ -2230,6 +3791,9 @@ class Music(Cog):
     @commands.command()
     async def shuffle(self, ctx):
         """Shuffles the current music queue."""
+        if self._radio_active(ctx.guild.id):
+            await ctx.send("Shuffle isn't available while radio is on.")
+            return
         session = self._session(ctx.guild.id)
         async with session.lock:
             if session.repeat_enabled:
@@ -2277,6 +3841,9 @@ class Music(Cog):
     @commands.command()
     async def skip(self, ctx):
         """Skip the current song."""
+        if self._radio_active(ctx.guild.id):
+            await ctx.send("Skip isn't available while radio is on.")
+            return
         session = self._session(ctx.guild.id)
         if session.repeat_enabled:
             await ctx.send("Can't skip while Repeat is enabled!")
@@ -2308,6 +3875,9 @@ class Music(Cog):
     @commands.command()
     async def repeat(self, ctx):
         """Enable/Disable repeat the current playing song."""
+        if self._radio_active(ctx.guild.id):
+            await ctx.send("Repeat isn't available while radio is on.")
+            return
         enabled = await self._set_repeat(ctx.guild.id)
         state = "enabled" if enabled else "disabled"
         await ctx.send(f"Current/Next Song Repeat is now {state}.")
@@ -2316,6 +3886,9 @@ class Music(Cog):
     @commands.command()
     async def loop(self, ctx):
         """Enable/Disable looping the current music queue."""
+        if self._radio_active(ctx.guild.id):
+            await ctx.send("Loop isn't available while radio is on.")
+            return
         session = self._session(ctx.guild.id)
         async with session.lock:
             session.loop_enabled = not session.loop_enabled
@@ -2397,6 +3970,16 @@ class Music(Cog):
             if session.task is not None and not session.task.done():
                 session.task.cancel()
                 pending.append(session.task)
+            radio = session.radio
+            if radio is not None:
+                radio.disconnect_on_exit = False
+                radio.stopping = True
+                radio.stop_event.set()
+                radio.stream_ended.set()
+                if radio.task is not None and not radio.task.done():
+                    radio.task.cancel()
+                    pending.append(radio.task)
+                session.radio = None
         for task in pending:
             try:
                 await task
@@ -2426,6 +4009,10 @@ class Music(Cog):
     @play_shuffle.before_invoke
     @play_playlist.before_invoke
     async def ensure_voice(self, ctx):
+        await self._join_author_voice(ctx)
+
+    async def _join_author_voice(self, ctx):
+        """Voice join shared by !play (before_invoke) and /play. Raises CommandError after telling the user."""
         if not self._lavalink_ready():
             await ctx.send("Lavalink is not connected. Bot owner: `!lavalink start`")
             raise commands.CommandError("Lavalink not connected.")
@@ -2433,6 +4020,10 @@ class Music(Cog):
         if not ctx.author.voice or not ctx.author.voice.channel:
             await ctx.send("You are not connected to a voice channel.")
             raise commands.CommandError("Author not connected to a voice channel.")
+
+        if self._radio_active(ctx.guild.id):
+            # Defer any voice move/control reset until _play confirms stopping radio.
+            return
 
         player = self._get_player(ctx.guild)
         author_channel = ctx.author.voice.channel

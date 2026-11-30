@@ -41,7 +41,15 @@
     "card_title": "MENACES TO SOBRIETY BINGO"
   },
   "music": {
-    "dj_role_id": null
+    "dj_role_id": null,
+    "radio_idle_minutes": 2,
+    "radio_stations": [
+      {"name": "SomaFM Christmas Lounge", "url": "https://ice5.somafm.com/christmas-128-mp3"},
+      {"name": "SomaFM Christmas Rocks!", "url": "https://ice5.somafm.com/xmasrocks-128-mp3"},
+      {"name": "Lofi Girl Christmas", "url": "https://www.youtube.com/watch?v=4t4AQ15yj1M"},
+      {"name": "SomaFM Groove Salad", "url": "https://ice5.somafm.com/groovesalad-128-mp3"},
+      {"name": "SomaFM Drone Zone", "url": "https://ice5.somafm.com/dronezone-128-mp3"}
+    ]
   },
   "palworld": {
     "enabled": true,

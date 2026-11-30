@@ -176,7 +176,7 @@ def write_lavalink_config(settings: LavalinkSettings, credentials: dict) -> Path
         .replace("{{LAVALINK_PORT}}", str(settings.port))
         .replace("{{YTDLP_PATH}}", ytdlp_path)
         .replace("{{DEEZER_ARL}}", settings.deezer_arl)
-        .replace("deezer: false", f"deezer: {deezer_enabled}")
+        .replace("deezer: false", f"deezer: {deezer_enabled}", 1)
     )
 
     output_path = settings.directory / GENERATED_CONFIG_NAME

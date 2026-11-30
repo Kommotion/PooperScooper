@@ -76,6 +76,44 @@ class ServerConfig:
         return int(role_id) if role_id is not None else None
 
     @property
+    def _music(self) -> dict[str, Any]:
+        raw = self._data.get("music", {})
+        return raw if isinstance(raw, dict) else {}
+
+    @property
+    def music_radio_stations(self) -> list[tuple[str, str]]:
+        """(name, url) pairs from music.radio_stations, in file order.
+
+        Rows without a non-empty string name and an http(s) url are skipped.
+        An empty or missing list returns [] so the caller can use its defaults.
+        """
+        raw = self._music.get("radio_stations", [])
+        if not isinstance(raw, list):
+            return []
+        stations: list[tuple[str, str]] = []
+        for row in raw:
+            if not isinstance(row, dict):
+                continue
+            name = row.get("name")
+            url = row.get("url")
+            if not isinstance(name, str) or not isinstance(url, str):
+                continue
+            name = " ".join(name.split())
+            url = url.strip()
+            if not name or not url.lower().startswith(("http://", "https://")):
+                continue
+            stations.append((name, url))
+        return stations
+
+    @property
+    def music_radio_idle_minutes(self) -> Optional[float]:
+        """music.radio_idle_minutes, or None when missing or not a positive number."""
+        raw = self._music.get("radio_idle_minutes")
+        if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+            return None
+        return float(raw) if raw > 0 else None
+
+    @property
     def palworld_enabled(self) -> bool:
         return bool(self._data.get("palworld", {}).get("enabled", False))
 

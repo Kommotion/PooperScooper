@@ -9,6 +9,13 @@ plugins:
       spotify: true
       deezer: false
       ytdlp: true
+    lyrics-sources:
+      spotify: true
+      deezer: false
+      youtube: false
+      yandexmusic: false
+      vkmusic: false
+      lrcLib: true
     spotify:
       clientId: "{{SPOTIFY_CLIENT_ID}}"
       clientSecret: "{{SPOTIFY_SECRET}}"
@@ -24,6 +31,10 @@ plugins:
       playlistLoadLimit: 1000
       customLoadArgs: ["-q", "--no-warnings", "--flat-playlist", "--skip-download", "-J"]
       customPlaybackArgs: ["-q", "--no-warnings", "-f", "bestaudio", "-J"]
+  lavalyrics:
+    sources:
+      - spotify
+      - lrcLib
 
 server:
   port: {{LAVALINK_PORT}}
@@ -32,6 +43,8 @@ server:
 lavalink:
   plugins:
     - dependency: "com.github.topi314.lavasrc:lavasrc-plugin:4.8.3"
+    - dependency: "com.github.topi314.lavalyrics:lavalyrics-plugin:1.1.0"
+      repository: "https://maven.lavalink.dev/releases"
   server:
     password: "{{LAVALINK_PASSWORD}}"
     sources:
