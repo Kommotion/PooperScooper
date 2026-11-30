@@ -410,7 +410,7 @@ def test_radio_start_plays_nonstop_without_queue_and_stop_leaves_voice(monkeypat
 
         assert interaction.response.deferred is True
         assert joined == [ctx]
-        assert search_calls == [("https://ice5.somafm.com/christmas-128-mp3", {})]
+        assert search_calls == [("http://127.0.0.1:2335/ice5/christmas-128-mp3", {})]
         assert player.played == [stream_track]
 
         session = music._session(guild.id)
@@ -945,8 +945,8 @@ def test_radio_reconnects_on_end_and_error_with_backoff_and_healthy_reset(monkey
 
         await music._run_radio(session, radio)
 
-        # Every resolve used Playable.search(station.url) with NO source prefix.
-        assert search_calls == [(station.url, {})] * 4
+        # Every resolve used Playable.search(rewritten station.url) with NO source prefix.
+        assert search_calls == [("http://127.0.0.1:2335/ice5/christmas-128-mp3", {})] * 4
         assert [t.identifier for t in player.played] == [
             "stream-1",
             "stream-2",
@@ -977,7 +977,7 @@ def test_radio_retry_cap_posts_notice_and_stops(monkeypatch):
         async def failing_search(query, **kwargs):
             nonlocal calls
             assert kwargs == {}
-            assert query == station.url
+            assert query == "http://127.0.0.1:2335/ice5/xmasrocks-128-mp3"
             calls += 1
             if calls == 1:
                 return [initial]

@@ -14,6 +14,8 @@ from typing import Optional
 from urllib.error import URLError
 from urllib.request import Request, urlopen
 
+from cogs.utils.somafm_relay import start_somafm_relay, stop_somafm_relay
+
 log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
@@ -182,6 +184,16 @@ def write_lavalink_config(settings: LavalinkSettings, credentials: dict) -> Path
     output_path = settings.directory / GENERATED_CONFIG_NAME
     output_path.write_text(rendered, encoding="utf-8")
     log.info("Wrote Lavalink config to %s", output_path)
+
+    plugins_dir = settings.directory / "plugins"
+    if plugins_dir.is_dir():
+        for jar in plugins_dir.glob("lavalyrics-plugin-*.jar"):
+            try:
+                jar.unlink()
+                log.info("Removed leftover LavaLyrics plugin jar: %s", jar)
+            except OSError as exc:
+                log.warning("Could not remove leftover LavaLyrics plugin jar %s: %s", jar, exc)
+
     return output_path
 
 
@@ -371,6 +383,8 @@ class LavalinkServerManager:
             log.info("Lavalink disabled in config; skipping server start.")
             return False
 
+        start_somafm_relay()
+
         host = self.settings.host
         port = self.settings.port
 
@@ -498,6 +512,7 @@ class LavalinkServerManager:
         return False
 
     async def stop(self) -> None:
+        stop_somafm_relay()
         if self._process is not None and self._process.poll() is None:
             log.info("Stopping Lavalink process (pid=%s)", self._process.pid)
             self._process.terminate()
