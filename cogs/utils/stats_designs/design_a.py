@@ -41,8 +41,10 @@ MEMBERS_H = 412
 MID_H = 312
 LOW_H = 336
 FOOT = 20
-HEIGHT = M + HEADER + G + KPI_H + G + CHART_H + G + HEAT_H + G + MEMBERS_H + G + MID_H + G + MID_H + G + LOW_H + G + FOOT + M
+ALLTIME_HEIGHT = M + HEADER + G + KPI_H + G + CHART_H + G + HEAT_H + G + MEMBERS_H + G + MID_H + G + MID_H + G + LOW_H + G + FOOT + M
+HEIGHT = ALLTIME_HEIGHT - LOW_H - G
 SIZE = (WIDTH, HEIGHT)
+ALLTIME_SIZE = (WIDTH, ALLTIME_HEIGHT)
 
 BG = (9, 11, 16)
 PANEL = (18, 22, 32)
@@ -360,7 +362,8 @@ def _render_card(view, scope: str, *, watermark: str | None = None) -> bytes:
     accent = GOLD if all_time else ACCENT
     metric = "all_time" if all_time else "weekly"
 
-    canvas = Canvas(SIZE, BG)
+    size = ALLTIME_SIZE if all_time else SIZE
+    canvas = Canvas(size, BG)
     mark_bg = (48, 36, 16) if all_time else (28, 34, 48)
     mark_border = GOLD if all_time else BORDER
     mark = draw_watermark(canvas, watermark, font("semibold", 12), INK, mark_bg, mark_border, margin=M)
@@ -433,8 +436,13 @@ def _render_card(view, scope: str, *, watermark: str | None = None) -> bytes:
     _members_band(canvas, y, view, accent)
 
     y += MEMBERS_H + G
-    reactions, emojis, commands = hsplit((M, y, WIDTH - M, y + MID_H), [1, 1, 1], G)
-    for box in (reactions, emojis, commands):
+    if all_time:
+        reactions, emojis, commands = hsplit((M, y, WIDTH - M, y + MID_H), [1, 1, 1], G)
+        mid_panels = (reactions, emojis, commands)
+    else:
+        reactions, commands = hsplit((M, y, WIDTH - M, y + MID_H), [1, 1], G)
+        mid_panels = (reactions, commands)
+    for box in mid_panels:
         _panel(canvas, box)
     _rows(
         canvas,
@@ -447,18 +455,19 @@ def _render_card(view, scope: str, *, watermark: str | None = None) -> bytes:
         min_row=20,
         max_row=40,
     )
-    _rows(
-        canvas,
-        emojis,
-        view.least_emojis,
-        "LEAST-USED EMOJIS",
-        GOLD,
-        metric=metric,
-        pad=12,
-        min_row=18,
-        max_row=40,
-        bar_scale=row_bar_max(view.reactions, metric),
-    )
+    if all_time:
+        _rows(
+            canvas,
+            emojis,
+            view.least_emojis,
+            "LEAST-USED EMOJIS",
+            GOLD,
+            metric=metric,
+            pad=12,
+            min_row=18,
+            max_row=40,
+            bar_scale=row_bar_max(view.reactions, metric),
+        )
     _rows(
         canvas,
         commands,
@@ -476,38 +485,32 @@ def _render_card(view, scope: str, *, watermark: str | None = None) -> bytes:
     _donut_panel(canvas, donut, models, meta="all time" if all_time else None)
     _voice_panel(canvas, voice, view, scope=scope)
 
-    y += MID_H + G
     if all_time:
+        y += MID_H + G
         quiet, least_commands = hsplit((M, y, WIDTH - M, y + LOW_H), [1, 1], G)
-        low_panels = (quiet, least_commands)
-    else:
-        quiet, dead, least_commands = hsplit((M, y, WIDTH - M, y + LOW_H), [1, 1, 1], G)
-        low_panels = (quiet, dead, least_commands)
-    for box in low_panels:
-        _panel(canvas, box)
-    _rows(
-        canvas,
-        quiet,
-        view.bottom_channels,
-        "QUIET CHANNELS",
-        (167, 139, 250),
-        metric=metric,
-        bar_scale=row_bar_max(view.top_channels, metric),
-    )
-    if not all_time:
-        _rows(canvas, dead, view.dead_channels, "DEAD CHANNELS", (100, 116, 139))
-    _rows(
-        canvas,
-        least_commands,
-        view.bottom_commands,
-        "LEAST-USED COMMANDS",
-        GOLD,
-        metric=metric,
-        max_row=56,
-        bar_scale=row_bar_max(view.top_commands, metric),
-    )
+        for box in (quiet, least_commands):
+            _panel(canvas, box)
+        _rows(
+            canvas,
+            quiet,
+            view.bottom_channels,
+            "QUIET CHANNELS",
+            (167, 139, 250),
+            metric=metric,
+            bar_scale=row_bar_max(view.top_channels, metric),
+        )
+        _rows(
+            canvas,
+            least_commands,
+            view.bottom_commands,
+            "LEAST-USED COMMANDS",
+            GOLD,
+            metric=metric,
+            max_row=56,
+            bar_scale=row_bar_max(view.top_commands, metric),
+        )
 
-    canvas.text((M, HEIGHT - M), "Counts only. Message text and prompts are not stored.", font("regular", 12), MUTED, anchor="lb")
+    canvas.text((M, size[1] - M), "Counts only. Message text and prompts are not stored.", font("regular", 12), MUTED, anchor="lb")
     return canvas.png()
 
 

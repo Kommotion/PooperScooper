@@ -4,6 +4,20 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.8.19 — 2026-11-30
+
+### New stuff
+
+- The weekly Sunday card kicked least-used emojis, quiet channels, dead channels, and least-used commands off the guest list. One week is a short time to crown a loser.
+- Most used emojis and Top bot commands now share a two-column spread, so the hits finally have room to breathe.
+- The all-time card still keeps those least-used lists, because forever is long enough for "rarely used" to mean something.
+
+### Background
+
+- Weekly canvas is now 1440x2108 because the bottom row (and its gutter) is gone; all-time stays 1440x2456.
+- The weekly mid row is now two equal columns: Most used emojis | Top bot commands.
+- This is a weekly-only branch in the shared Design A renderer; the all-time layout is unchanged.
+
 ## v2.8.18 — 2026-11-29
 
 ### New stuff

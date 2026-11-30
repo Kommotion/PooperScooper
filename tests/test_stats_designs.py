@@ -29,6 +29,7 @@ from cogs.utils.stats_designs._common import (
     prepare,
 )
 import cogs.utils.stats_designs.design_a as design_a
+from cogs.utils.stats_designs.design_a import ALLTIME_SIZE as DESIGN_A_ALLTIME_SIZE
 from cogs.utils.stats_designs.design_a import SIZE as DESIGN_A_SIZE
 from cogs.utils.stats_designs.design_a import WIDTH as DESIGN_A_WIDTH
 from cogs.utils.stats_designs.design_a import render_alltime
@@ -191,7 +192,9 @@ def test_weekly_and_alltime_cards_are_distinct_pngs(tmp_path_factory):
     assert list(weekly.getdata()) == list(same.getdata())
     alltime = _open(render_alltime_card(stats, names, GUILD_NAME))
     blank = _open(render_alltime(empty, hidden, "Empty guild"))
-    assert weekly.size == alltime.size == blank.size == DESIGN_A_SIZE
+    assert weekly.size == DESIGN_A_SIZE == (1440, 2108)
+    assert alltime.size == blank.size == DESIGN_A_ALLTIME_SIZE == (1440, 2456)
+    assert weekly.size != alltime.size
     assert list(weekly.getdata()) != list(alltime.getdata())
     # Header rule: indigo border on the weekly card, gold on the all-time card.
     assert weekly.getpixel((40, 114))[:3] != alltime.getpixel((40, 114))[:3]
@@ -292,9 +295,9 @@ def test_design_a_member_leaderboards_weekly_and_alltime(tmp_path_factory, monke
     empty_members_alltime = render_alltime_card(no_members, card_names, GUILD_NAME)
 
     assert _open(weekly_png).size == DESIGN_A_SIZE
-    assert _open(alltime_png).size == DESIGN_A_SIZE
+    assert _open(alltime_png).size == DESIGN_A_ALLTIME_SIZE
     assert _open(empty_members_weekly).size == DESIGN_A_SIZE
-    assert _open(empty_members_alltime).size == DESIGN_A_SIZE
+    assert _open(empty_members_alltime).size == DESIGN_A_ALLTIME_SIZE
     assert weekly_png != empty_members_weekly
     assert alltime_png != empty_members_alltime
 
@@ -480,7 +483,8 @@ def test_design_a_shared_layout_weekly_and_alltime(tmp_path, monkeypatch):
 
     weekly_img = _open(render_stats_card(populated, names, GUILD_NAME))
     alltime_img = _open(render_alltime_card(populated, names, GUILD_NAME))
-    assert weekly_img.size == alltime_img.size == DESIGN_A_SIZE
+    assert weekly_img.size == DESIGN_A_SIZE
+    assert alltime_img.size == DESIGN_A_ALLTIME_SIZE
 
     # All-time render with no image timing and no voice data still succeeds.
     no_timing_or_voice = replace(
@@ -496,7 +500,7 @@ def test_design_a_shared_layout_weekly_and_alltime(tmp_path, monkeypatch):
         ),
     )
     empty_subpanels_img = _open(render_alltime_card(no_timing_or_voice, names, GUILD_NAME))
-    assert empty_subpanels_img.size == DESIGN_A_SIZE
+    assert empty_subpanels_img.size == DESIGN_A_ALLTIME_SIZE
 
     # Dead channels panel is present on weekly and absent on all-time.
     assert populated.dead_channels
@@ -516,10 +520,13 @@ def test_design_a_shared_layout_weekly_and_alltime(tmp_path, monkeypatch):
     _open(render_alltime_card(populated, names, GUILD_NAME))
     alltime_titles = [t for _m, t in seen_titles]
 
-    assert "DEAD CHANNELS" in weekly_titles
+    for omitted in ("LEAST-USED EMOJIS", "QUIET CHANNELS", "DEAD CHANNELS", "LEAST-USED COMMANDS"):
+        assert omitted not in weekly_titles
     assert "DEAD CHANNELS" not in alltime_titles
+    for alltime_only in ("LEAST-USED EMOJIS", "QUIET CHANNELS", "LEAST-USED COMMANDS"):
+        assert alltime_only in alltime_titles
     assert "12-WEEK TREND" != "WEEKLY TREND"
-    for shared in ("TOP CHANNELS", "MOST USED EMOJIS", "LEAST-USED EMOJIS", "TOP BOT COMMANDS", "QUIET CHANNELS", "LEAST-USED COMMANDS"):
+    for shared in ("TOP CHANNELS", "MOST USED EMOJIS", "TOP BOT COMMANDS"):
         assert shared in weekly_titles
         assert shared in alltime_titles
 
