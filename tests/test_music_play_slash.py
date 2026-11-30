@@ -23,14 +23,14 @@ from cogs.music import (
 )
 
 
-def playable(identifier: str, title: str | None = None, length: int = 225000):
+def playable(identifier: str, title: str | None = None, length: int = 225000, author: str = "Artist"):
     return wavelink.Playable(
         data={
             "encoded": identifier,
             "info": {
                 "identifier": identifier,
                 "isSeekable": True,
-                "author": "Artist",
+                "author": author,
                 "length": length,
                 "isStream": False,
                 "position": 0,
@@ -139,7 +139,7 @@ def _complete(music: Music, current: str, interaction=None):
 # --- autocomplete -----------------------------------------------------------
 
 
-def test_autocomplete_caps_at_five_and_labels_title_comma_length():
+def test_autocomplete_caps_at_five_and_labels_artist_title_length():
     music = _music()
     tracks = [playable(f"vid{i:08d}", f"Song {i}", length=225000 + i * 1000) for i in range(8)]
     calls = []
@@ -155,10 +155,10 @@ def test_autocomplete_caps_at_five_and_labels_title_comma_length():
     assert len(choices) == AUTOCOMPLETE_MAX_CHOICES == 5
     for choice, track in zip(choices, tracks):
         assert isinstance(choice, app_commands.Choice)
-        assert choice.name == f"{track.title}, {format_track_length(track.length)}"
+        assert choice.name == f"{track.author} \u2013 {track.title}, {format_track_length(track.length)}"
         assert len(choice.value) <= 100
         assert "http" not in choice.value
-    assert choices[0].name == "Song 0, 3:45"
+    assert choices[0].name == "Artist \u2013 Song 0, 3:45"
 
 
 def test_autocomplete_falls_back_to_ytsearch_like_play():
@@ -172,15 +172,65 @@ def test_autocomplete_falls_back_to_ytsearch_like_play():
     music._search = fake_search
     choices = _complete(music, "only one")
     assert calls == ["spsearch", "ytsearch"]
-    assert [c.name for c in choices] == ["Only One, 3:45"]
+    assert [c.name for c in choices] == ["Artist \u2013 Only One, 3:45"]
 
 
-def test_label_without_length_is_title_only_and_fits_discord():
-    assert autocomplete_label("Live Stream", None) == "Live Stream"
-    assert autocomplete_label("Live Stream", 0) == "Live Stream"
-    long = autocomplete_label("x" * 300, 225000)
+def test_autocomplete_label_formatting_and_edge_cases():
+    # Author + title with en dash (U+2013) and optional length suffix.
+    assert autocomplete_label("Rick Astley", "Never Gonna Give You Up", 213000) == (
+        "Rick Astley \u2013 Never Gonna Give You Up, 3:33"
+    )
+    assert autocomplete_label("Rick Astley", "Never Gonna Give You Up") == (
+        "Rick Astley \u2013 Never Gonna Give You Up"
+    )
+
+    # Whitespace collapse.
+    assert autocomplete_label("  Daft   Punk ", " Around\tthe\nWorld  ", 429000) == (
+        "Daft Punk \u2013 Around the World, 7:09"
+    )
+
+    # Missing/blank author uses title only; missing/blank title falls back to "Unknown track".
+    assert autocomplete_label(None, "Live Stream", None) == "Live Stream"
+    assert autocomplete_label("   ", "Live Stream", 0) == "Live Stream"
+    assert autocomplete_label("", "Live Stream", 225000) == "Live Stream, 3:45"
+    assert autocomplete_label(None, None) == "Unknown track"
+    assert autocomplete_label("Artist", "  ") == "Artist \u2013 Unknown track"
+
+    # Trailing " - Topic" stripped from YouTube channel author names.
+    assert autocomplete_label("Daft Punk - Topic", "Get Lucky", 248000) == (
+        "Daft Punk \u2013 Get Lucky, 4:08"
+    )
+    assert autocomplete_label("Daft Punk  -  topic ", "Get Lucky") == (
+        "Daft Punk \u2013 Get Lucky"
+    )
+    assert autocomplete_label(" - Topic", "Get Lucky") == "Get Lucky"
+
+    # Avoid duplicating artist when title already starts with the author name.
+    assert autocomplete_label("Queen", "Queen - Bohemian Rhapsody", 355000) == (
+        "Queen - Bohemian Rhapsody, 5:55"
+    )
+    assert autocomplete_label("Queen - Topic", "queen \u2013 Bohemian Rhapsody", 355000) == (
+        "queen \u2013 Bohemian Rhapsody, 5:55"
+    )
+    assert autocomplete_label("Artist", "Artistic Song", 180000) == (
+        "Artist \u2013 Artistic Song, 3:00"
+    )
+
+    # Length suffix kept only when it still fits alongside artist + title.
+    exact_fit = autocomplete_label("Artist", "a" * 85, 225000)  # "Artist – " (9) + 85 + ", 3:45" (6) = 100
+    assert len(exact_fit) == 100
+    assert exact_fit.endswith(", 3:45")
+
+    drops_suffix = autocomplete_label("Artist", "a" * 87, 225000)  # 9 + 87 = 96 <= 100, +6 > 100
+    assert drops_suffix == f"Artist \u2013 {'a' * 87}"
+    assert len(drops_suffix) == 96
+
+    # Long strings truncated with ellipsis to <= 100 chars, artist + title first.
+    long = autocomplete_label("Long Artist", "x" * 300, 225000)
     assert len(long) <= 100
-    assert long.endswith(", 3:45")
+    assert long.startswith("Long Artist \u2013 ")
+    assert long.endswith("…")
+    assert not long.endswith(", 3:45")
 
 
 def test_autocomplete_superseded_during_debounce_returns_empty():
@@ -212,7 +262,7 @@ def test_autocomplete_superseded_during_debounce_returns_empty():
 
     old, new = asyncio.run(scenario())
     assert old == []
-    assert [c.name for c in new] == ["never gonna, 3:45"]
+    assert [c.name for c in new] == ["Artist \u2013 never gonna, 3:45"]
     assert searched == ["never gonna"]
 
 

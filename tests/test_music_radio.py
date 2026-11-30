@@ -361,30 +361,44 @@ def _setup_voice(guild_id: int = 42, members: int = 2):
     return guild, vc_chan, player
 
 
-# --- slash group shape & basic start / stop / now-playing -------------------
+# --- top-level slash command shape, start, stop, & now-playing --------------
 
 
-def test_radio_group_shape_and_guild_only():
-    group = Music.radio_group
-    assert isinstance(group, app_commands.Group)
-    assert group.name == "radio"
-    assert group.guild_only is True
+def test_radio_top_level_command_shape_and_no_subcommand_group():
+    cmd = Music.radio
+    assert isinstance(cmd, app_commands.Command)
+    assert not isinstance(cmd, app_commands.Group)
+    assert cmd.name == "radio"
+    assert cmd.description == "Start a nonstop radio station in your voice channel."
+    assert cmd.guild_only is True
+    assert [p.name for p in cmd.parameters] == ["station"]
+    assert cmd.parameters[0].required is True
+    assert cmd.parameters[0].autocomplete is True
 
-    start_cmd = group.get_command("start")
-    stop_cmd = group.get_command("stop")
-    assert isinstance(start_cmd, app_commands.Command)
-    assert isinstance(stop_cmd, app_commands.Command)
-    assert [p.name for p in start_cmd.parameters] == ["station"]
-    assert start_cmd.parameters[0].autocomplete is True
-    assert stop_cmd.parameters == []
+    assert not hasattr(Music, "radio_group")
+    assert not hasattr(Music, "radio_start")
+    assert not hasattr(Music, "radio_stop")
+
+    music = _music()
+    app_cmds = music.get_app_commands()
+    radio_cmds = [c for c in app_cmds if c.name == "radio"]
+    assert len(radio_cmds) == 1
+    assert isinstance(radio_cmds[0], app_commands.Command)
+    assert not any(isinstance(c, app_commands.Group) and c.name == "radio" for c in app_cmds)
 
 
-def test_radio_start_plays_nonstop_without_queue_and_stop_leaves_voice(monkeypatch):
+def test_radio_starts_nonstop_posts_now_playing_card_with_stop_button(monkeypatch):
     async def scenario():
         music = _music()
         guild, vc_chan, player = _setup_voice()
         ctx = _FakeCtx(guild, voice_channel=vc_chan)
         interaction = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        deleted_original = []
+
+        async def delete_original():
+            deleted_original.append(True)
+
+        interaction.delete_original_response = delete_original
 
         search_calls = []
         stream_track = playable("xmas-lounge", "Christmas Lounge Stream")
@@ -406,9 +420,10 @@ def test_radio_start_plays_nonstop_without_queue_and_stop_leaves_voice(monkeypat
         monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
         music._join_author_voice = fake_join
 
-        await Music.radio_start.callback(music, interaction, "SomaFM Christmas Lounge")
+        await Music.radio.callback(music, interaction, "SomaFM Christmas Lounge")
 
         assert interaction.response.deferred is True
+        assert deleted_original == [True]
         assert joined == [ctx]
         assert search_calls == [("http://127.0.0.1:2335/ice5/christmas-128-mp3", {})]
         assert player.played == [stream_track]
@@ -419,45 +434,132 @@ def test_radio_start_plays_nonstop_without_queue_and_stop_leaves_voice(monkeypat
         assert session.music_queue.empty()
         assert session.current_entry is None
 
-        # Now-playing card shows the station name and omits queue buttons.
+        # Only one message is posted in the channel: the NowPlayingView card (no duplicate embed).
+        assert len(ctx.channel.sent) == 1
+        card_msg = ctx.channel.sent[0]
+        assert card_msg is music.current_np_message[guild.id]
+        assert isinstance(card_msg.view, NowPlayingView)
+        assert card_msg.embed is None
+
+        # Now-playing card shows the station name, includes Stop, and omits queue buttons.
         np_view = music.current_np_view[guild.id]
-        assert "SomaFM Christmas Lounge" in _texts(np_view)
-        button_ids = [b.custom_id for b in _buttons(np_view)]
+        card_text = _texts(np_view)
+        assert "LIVE RADIO" in card_text
+        assert "SomaFM Christmas Lounge" in card_text
+        buttons = _buttons(np_view)
+        button_ids = [b.custom_id for b in buttons]
         assert "np_stop" in button_ids
+        assert any(b.custom_id == "np_stop" and b.label == "Stop" for b in buttons)
         assert "np_skip" not in button_ids
         assert "np_repeat" not in button_ids
         assert "np_loop" not in button_ids
         assert "np_shuffle" not in button_ids
 
-        # /radio stop ends radio and leaves voice.
-        stop_inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
-        await Music.radio_stop.callback(music, stop_inter)
-        assert session.radio is None
-        assert player.disconnected == 1
-        assert stop_inter.followup.messages
-        assert "Radio stopped" in stop_inter.followup.messages[0][1]["embed"].title
+        # Unknown station reports the /radio list error without touching playback.
+        bad_ctx = _FakeCtx(guild, voice_channel=vc_chan)
+
+        async def from_bad_interaction(_inter):
+            return bad_ctx
+
+        monkeypatch.setattr(commands.Context, "from_interaction", from_bad_interaction)
+        bad_inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        await Music.radio.callback(music, bad_inter, "Not A Real Station")
+        assert bad_ctx.sent
+        assert bad_ctx.sent[-1].embed.title == "Unknown radio station"
+        assert "Pick a station from the /radio list." in bad_ctx.sent[-1].embed.description
+
+        await music._stop_radio(guild, disconnect=False)
 
     asyncio.run(scenario())
 
 
-def test_radio_stop_when_not_running_says_radio_is_not_on():
+def test_prefix_stop_stops_radio_and_leaves_voice(monkeypatch):
     async def scenario():
         music = _music()
         guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        interaction = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        stream_track = playable("xmas-lounge", "Christmas Lounge Stream")
+
+        async def fake_search(query, **kwargs):
+            return [stream_track]
+
+        async def from_interaction(_inter):
+            return ctx
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        await Music.radio.callback(music, interaction, "SomaFM Christmas Lounge")
+
         session = music._session(guild.id)
-        session.put(MusicEntry(playable("track1", stream=False), _FakeCtx(guild, voice_channel=vc_chan)))
-        player._playing = True
+        assert session.radio is not None
+        radio_task = session.radio.task
+        assert radio_task is not None and not radio_task.done()
+        np_msg = music.current_np_message[guild.id]
 
-        inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
-        await Music.radio_stop.callback(music, inter)
+        # !stop runs ensure_voice_connected + stop callback, fully stopping radio and leaving voice.
+        stop_ctx = _FakeCtx(guild, voice_channel=vc_chan, channel=ctx.channel)
+        stop_ctx.command = Music.stop
+        await music.ensure_voice_connected(stop_ctx)
+        await Music.stop.callback(music, stop_ctx)
 
-        assert len(inter.response.messages) == 1
-        msg, kwargs = inter.response.messages[0]
-        assert "radio is not on" in msg.lower()
-        assert kwargs.get("ephemeral") is True
-        # Existing queue and voice connection are untouched.
-        assert session.music_queue.qsize() == 1
-        assert player.disconnected == 0
+        assert radio_task.done()
+        assert session.radio is None
+        assert player.stopped == 1
+        assert player.disconnected == 1
+        assert np_msg.edits
+        ended_text = _texts(np_msg.view)
+        assert "RADIO ENDED" in ended_text
+        assert "Use `/radio` to tune back in" in ended_text
+        assert _buttons(np_msg.view) == []
+
+    asyncio.run(scenario())
+
+
+def test_radio_now_playing_stop_button_stops_radio_and_marks_card_ended(monkeypatch):
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        interaction = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        stream_track = playable("groove-salad", "Groove Salad Stream")
+
+        async def fake_search(query, **kwargs):
+            return [stream_track]
+
+        async def from_interaction(_inter):
+            return ctx
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+        monkeypatch.setattr("cogs.utils.server_config.get_guild_config", lambda _gid: None)
+
+        await Music.radio.callback(music, interaction, "SomaFM Groove Salad")
+
+        session = music._session(guild.id)
+        assert session.radio is not None
+        radio_task = session.radio.task
+        assert radio_task is not None and not radio_task.done()
+        np_msg = music.current_np_message[guild.id]
+        np_view = music.current_np_view[guild.id]
+
+        stop_btn = next(b for b in _buttons(np_view) if b.custom_id == "np_stop")
+        stop_inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        await stop_btn.callback(stop_inter)
+
+        assert stop_inter.response.deferred is True
+        assert radio_task.done()
+        assert session.radio is None
+        assert player.stopped == 1
+        assert player.disconnected == 1
+        assert np_msg.edits
+        ended_text = _texts(np_msg.view)
+        assert "RADIO ENDED" in ended_text
+        assert "Use `/radio` to tune back in" in ended_text
+        assert _buttons(np_msg.view) == []
 
     asyncio.run(scenario())
 
@@ -494,6 +596,7 @@ def test_radio_queue_buttons_are_noops_and_stop_button_stops_radio():
         stop_inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
         await music._button_stop(stop_inter)
         assert session.radio is None
+        assert player.stopped == 1
         assert player.disconnected == 1
 
     asyncio.run(scenario())
@@ -543,17 +646,17 @@ def test_station_list_loading_defaults_guild_config_and_autocomplete(monkeypatch
     )
 
     custom_choices = asyncio.run(
-        Music.radio_start_autocomplete(music, _fake_interaction(guild_id=99), "")
+        Music.radio_autocomplete(music, _fake_interaction(guild_id=99), "")
     )
     assert [c.name for c in custom_choices] == ["Synthwave FM", "Jazz Club"]
 
     default_choices = asyncio.run(
-        Music.radio_start_autocomplete(music, _fake_interaction(guild_id=880094916418625638), "")
+        Music.radio_autocomplete(music, _fake_interaction(guild_id=880094916418625638), "")
     )
     assert [c.name for c in default_choices] == [s.name for s in DEFAULT_RADIO_STATIONS]
 
     filtered = asyncio.run(
-        Music.radio_start_autocomplete(music, _fake_interaction(guild_id=880094916418625638), "christmas")
+        Music.radio_autocomplete(music, _fake_interaction(guild_id=880094916418625638), "christmas")
     )
     assert [c.name for c in filtered] == [
         "SomaFM Christmas Lounge",
@@ -684,7 +787,7 @@ def test_play_while_radio_on_prompts_cancel_timeout_and_yes(monkeypatch):
             asyncio.run(run_case(choice, via_slash=via_slash))
 
 
-def test_radio_start_while_queue_active_prompts_cancel_timeout_and_yes(monkeypatch):
+def test_radio_while_queue_active_prompts_cancel_timeout_and_yes(monkeypatch):
     async def run_case(choice: str):
         music = _music()
         guild, vc_chan, player = _setup_voice()
@@ -730,7 +833,7 @@ def test_radio_start_while_queue_active_prompts_cancel_timeout_and_yes(monkeypat
         ctx._on_send = on_send
 
         inter = _fake_interaction(guild=guild, user_id=7, voice_channel=vc_chan)
-        await Music.radio_start.callback(music, inter, "SomaFM Groove Salad")
+        await Music.radio.callback(music, inter, "SomaFM Groove Salad")
 
         assert len(seen_prompts) == 1
         assert seen_prompts[0].content == "A queue is playing. Clear it and start radio?"

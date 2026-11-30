@@ -4,6 +4,22 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.2 — 2026-11-30
+
+### New stuff
+
+- `/play` suggestions now read "Artist – Song Title", so you can finally tell the original from the 4 a.m. nightcore remix before you commit to it.
+- `/radio` is now just `/radio`. Pick a station and it starts. No more `/radio start`, because the command already knew what you wanted.
+- 📻 **Retired:** `/radio start` and `/radio stop` are gone. To turn the radio off, use `!stop` or smash the Stop button on the now-playing card.
+- Starting a station drops a now-playing card with a Stop button right in chat, so the off switch is always one click away.
+- The new `/radio` shows up once Nick runs `!sync_commands`. Until then, Discord may still show the old subcommands.
+
+### Background
+
+- Suggestions use the Lavalink track's author and title. A YouTube " - Topic" channel suffix is trimmed, the artist is not repeated when the title already starts with it, the track length is added only when it fits, and labels are cut to Discord's 100-character limit. The five suggestions, 400 ms debounce, and cached picks are unchanged.
+- `/radio` is a single guild-only slash command with station autocomplete. The confirm prompt when a queue is playing, the two-minute empty-channel leave, and reconnect with backoff all carry over from 2.9.0.
+- `!stop` now works for radio even when the voice client reference is missing, and stopping radio also stops the Lavalink player before leaving voice. The separate "Radio started" embed only appears if the now-playing card could not be posted.
+
 ## v2.9.1 — 2026-11-30
 
 ### New stuff

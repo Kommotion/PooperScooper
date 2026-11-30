@@ -68,7 +68,7 @@ Used by `cogs/music.py` for Now Playing button permissions and `/radio`.
 |-------|------|-------------|
 | `dj_role_id` | int \| null | Members with this role can control playback without being in the voice channel. |
 | `radio_idle_minutes` | number | Minutes `/radio` stays in an empty voice channel before disconnecting. Default: `2`. |
-| `radio_stations` | object[] | List of `{ "name": string, "url": string }` streams for `/radio start`. When omitted or empty, the built-in five stations are used. |
+| `radio_stations` | object[] | List of `{ "name": string, "url": string }` streams for `/radio`. When omitted or empty, the built-in five stations are used. |
 
 ### `palworld`
 

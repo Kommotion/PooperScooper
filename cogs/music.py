@@ -757,15 +757,45 @@ def format_track_length(length_ms: int | None) -> str | None:
     return f"{minutes}:{seconds:02d}"
 
 
-def autocomplete_label(title: str | None, length_ms: int | None) -> str:
-    """'Song Name, 3:45' for a /play suggestion, cut to Discord's 100-character limit."""
-    name = " ".join(str(title or "").split()) or "Unknown track"
+_TOPIC_SUFFIX = re.compile(r"(?:^|\s+)-\s*topic$", re.IGNORECASE)
+_TITLE_ARTIST_SEP = re.compile(
+    r"^(?:\s*[-–—:|]|\s+(?:feat\.?|ft\.?|x|&|,)\b.*[-–—])",
+    re.IGNORECASE,
+)
+
+
+def _title_starts_with_author(title: str, author: str) -> bool:
+    if not author:
+        return False
+    t_fold = title.casefold()
+    a_fold = author.casefold()
+    if not t_fold.startswith(a_fold):
+        return False
+    return bool(_TITLE_ARTIST_SEP.match(t_fold[len(a_fold) :]))
+
+
+def autocomplete_label(
+    author: str | None,
+    title: str | None,
+    length_ms: int | None = None,
+) -> str:
+    """'Artist – Song Title, 3:45' for a /play suggestion, cut to Discord's 100-character limit."""
+    clean_author = " ".join(str(author or "").split())
+    clean_author = _TOPIC_SUFFIX.sub("", clean_author).strip()
+    clean_title = " ".join(str(title or "").split()) or "Unknown track"
+
+    if clean_author and not _title_starts_with_author(clean_title, clean_author):
+        base = f"{clean_author} \u2013 {clean_title}"
+    else:
+        base = clean_title
+
     length = format_track_length(length_ms)
     suffix = f", {length}" if length else ""
-    room = CHOICE_LIMIT - len(suffix)
-    if len(name) > room:
-        name = name[: room - 1].rstrip() + "…"
-    return f"{name}{suffix}"
+    if suffix and len(base) + len(suffix) <= CHOICE_LIMIT:
+        return f"{base}{suffix}"
+    if len(base) > CHOICE_LIMIT:
+        return base[: CHOICE_LIMIT - 1].rstrip() + "…"
+    return base
 
 
 class ChannelContext:
@@ -1145,7 +1175,7 @@ class NowPlayingView(discord.ui.LayoutView):
         station = self._radio_station
         if station is not None:
             if ended:
-                text = f"Started by **{name}**\n-# Use `/radio start` to tune back in"
+                text = f"Started by **{name}**\n-# Use `/radio` to tune back in"
             else:
                 status = "⏸️ **Paused**" if is_paused else "📻 **Live radio**"
                 lines = [status, f"Started by **{name}**"]
@@ -2019,6 +2049,11 @@ class Music(Cog):
                 queue.clear()
             except Exception:
                 log.exception("Failed to clear the Lavalink queue in guild %s", guild.id)
+        if player is not None and (getattr(player, "playing", False) or getattr(player, "paused", False)):
+            try:
+                await player.stop()
+            except Exception:
+                log.exception("Failed to stop radio playback in guild %s", guild.id)
         try:
             await vc.disconnect()
         except Exception:
@@ -2385,8 +2420,8 @@ class Music(Cog):
             session.radio = radio
 
         entry = MusicEntry(track, owner, radio_station=station)
-        await self.present_now_playing(entry, session=session)
-        radio.card_shown = True
+        card = await self.present_now_playing(entry, session=session)
+        radio.card_shown = card is not None
         await self.refresh_music_presence()
         channel = getattr(player, "channel", None)
         if channel is not None and getattr(self, "voice_status", None) is not None and not radio.stopping:
@@ -3002,18 +3037,13 @@ class Music(Cog):
     ) -> list[app_commands.Choice[str]]:
         return await self._play_query_autocomplete(interaction, current)
 
-    radio_group = app_commands.Group(
+    @app_commands.command(
         name="radio",
-        description="Play a nonstop live radio stream in voice chat.",
-        guild_only=True,
-    )
-
-    @radio_group.command(
-        name="start",
         description="Start a nonstop radio station in your voice channel.",
     )
     @app_commands.describe(station="Choose a radio station to play.")
-    async def radio_start(self, interaction: discord.Interaction, station: str) -> None:
+    @app_commands.guild_only()
+    async def radio(self, interaction: discord.Interaction, station: str) -> None:
         """Start a configured radio station as a nonstop live stream with no queue."""
         ctx = await commands.Context.from_interaction(interaction)
         if not interaction.response.is_done():
@@ -3025,13 +3055,14 @@ class Music(Cog):
             await ctx.send(
                 embed=discord.Embed(
                     title="Unknown radio station",
-                    description="Pick a station from the `/radio start` list.",
+                    description="Pick a station from the /radio list.",
                     colour=discord.Colour.red(),
                 ),
                 allowed_mentions=NO_MENTIONS,
             )
             return
 
+        conflict_prompted = False
         if self._queue_active(ctx.guild):
             if not self._lavalink_ready():
                 await ctx.send("Lavalink is not connected. Bot owner: `!lavalink start`")
@@ -3039,6 +3070,7 @@ class Music(Cog):
             if hasattr(ctx.author, "voice") and (not ctx.author.voice or not ctx.author.voice.channel):
                 await ctx.send("You are not connected to a voice channel.")
                 return
+            conflict_prompted = True
             confirmed = await self._confirm_mode_switch(
                 ctx,
                 "A queue is playing. Clear it and start radio?",
@@ -3064,15 +3096,24 @@ class Music(Cog):
         started = await self._start_radio(ctx, chosen, entry_ctx=entry_ctx)
         if not started:
             return
-        embed = discord.Embed(
-            title="Radio started",
-            description=f"Now streaming **{_plain(chosen.name)}**.",
-            colour=PLAYING_ACCENT,
-        )
-        await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
 
-    @radio_start.autocomplete("station")
-    async def radio_start_autocomplete(
+        session = self._session(ctx.guild.id)
+        card_shown = bool(session.radio and session.radio.card_shown)
+        if not card_shown:
+            embed = discord.Embed(
+                title="Radio started",
+                description=f"Now streaming **{_plain(chosen.name)}**.",
+                colour=PLAYING_ACCENT,
+            )
+            await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+        elif not conflict_prompted and hasattr(interaction, "delete_original_response"):
+            try:
+                await interaction.delete_original_response()
+            except discord.HTTPException:
+                pass
+
+    @radio.autocomplete("station")
+    async def radio_autocomplete(
         self,
         interaction: discord.Interaction,
         current: str,
@@ -3081,36 +3122,6 @@ class Music(Cog):
         config = _guild_config(guild_id) if guild_id is not None else None
         stations = radio_stations_for(config)
         return radio_station_choices(stations, current)
-
-    @radio_group.command(
-        name="stop",
-        description="Stop the radio and leave voice chat.",
-    )
-    async def radio_stop(self, interaction: discord.Interaction) -> None:
-        """Stop an active radio stream and disconnect from voice."""
-        guild = getattr(interaction, "guild", None)
-        guild_id = guild.id if guild is not None else getattr(interaction, "guild_id", None)
-        if guild_id is None or not self._radio_active(guild_id):
-            if not interaction.response.is_done():
-                await interaction.response.send_message(
-                    "Radio is not on.",
-                    ephemeral=True,
-                    allowed_mentions=NO_MENTIONS,
-                )
-            return
-        if guild is None and getattr(self, "bot", None) is not None:
-            guild = self.bot.get_guild(guild_id)
-        station = self._session(guild_id).radio.station
-        if not interaction.response.is_done():
-            await interaction.response.defer()
-        if guild is not None:
-            await self._stop_radio(guild, disconnect=True)
-        embed = discord.Embed(
-            title="Radio stopped",
-            description=f"Stopped **{_plain(station.name)}**.",
-            colour=ENDED_ACCENT,
-        )
-        await interaction.followup.send(embed=embed, allowed_mentions=NO_MENTIONS)
 
     def _prune_autocomplete_cache(self) -> None:
         self._autocomplete_state()
@@ -3186,7 +3197,7 @@ class Music(Cog):
                 return []
             return [
                 app_commands.Choice(
-                    name=autocomplete_label(track.title, track.length),
+                    name=autocomplete_label(getattr(track, "author", None), track.title, track.length),
                     value=self._cache_autocomplete_track(track),
                 )
                 for track in tracks[:AUTOCOMPLETE_MAX_CHOICES]
@@ -3686,6 +3697,10 @@ class Music(Cog):
     @volume.before_invoke
     async def ensure_voice_connected(self, ctx):
         if ctx.voice_client is None:
+            command_name = getattr(getattr(ctx, "command", None), "name", None)
+            guild = getattr(ctx, "guild", None)
+            if command_name == "stop" and guild is not None and self._radio_active(guild.id):
+                return
             await ctx.send("Not connected to a voice channel.")
             raise commands.CommandError("Bot is not connected to a voice channel")
 
