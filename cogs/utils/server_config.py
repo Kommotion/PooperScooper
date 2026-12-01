@@ -81,16 +81,17 @@ class ServerConfig:
         return raw if isinstance(raw, dict) else {}
 
     @property
-    def music_radio_stations(self) -> list[tuple[str, str]]:
-        """(name, url) pairs from music.radio_stations, in file order.
+    def music_radio_stations(self) -> list[tuple[str, str, Optional[str]]]:
+        """(name, url, category) tuples from music.radio_stations, in file order.
 
         Rows without a non-empty string name and an http(s) url are skipped.
+        Missing or invalid category values become None.
         An empty or missing list returns [] so the caller can use its defaults.
         """
         raw = self._music.get("radio_stations", [])
         if not isinstance(raw, list):
             return []
-        stations: list[tuple[str, str]] = []
+        stations: list[tuple[str, str, Optional[str]]] = []
         for row in raw:
             if not isinstance(row, dict):
                 continue
@@ -102,7 +103,12 @@ class ServerConfig:
             url = url.strip()
             if not name or not url.lower().startswith(("http://", "https://")):
                 continue
-            stations.append((name, url))
+            raw_cat = row.get("category")
+            if isinstance(raw_cat, str):
+                category = " ".join(raw_cat.split()) or None
+            else:
+                category = None
+            stations.append((name, url, category))
         return stations
 
     @property

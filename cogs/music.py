@@ -78,10 +78,21 @@ RADIO_WATCH_SECONDS = 10.0
 CONFIRM_TIMEOUT_SECONDS = 30.0
 
 
+RADIO_CATEGORIES: tuple[str, ...] = (
+    "Hip Hop & R&B",
+    "Pop & Top 40",
+    "Rock & Metal",
+    "Electronic & Dance",
+    "Chill & Lo-fi",
+    "Eclectic",
+)
+
+
 @dataclass(frozen=True)
 class RadioStation:
     name: str
     url: str
+    category: str | None = None
 
     @property
     def key(self) -> str:
@@ -90,11 +101,11 @@ class RadioStation:
 
 
 DEFAULT_RADIO_STATIONS: tuple[RadioStation, ...] = (
-    RadioStation("SomaFM Christmas Lounge", "https://ice5.somafm.com/christmas-128-mp3"),
-    RadioStation("SomaFM Christmas Rocks!", "https://ice5.somafm.com/xmasrocks-128-mp3"),
-    RadioStation("Lofi Girl Christmas", "https://www.youtube.com/watch?v=4t4AQ15yj1M"),
-    RadioStation("SomaFM Groove Salad", "https://ice5.somafm.com/groovesalad-128-mp3"),
-    RadioStation("SomaFM Drone Zone", "https://ice5.somafm.com/dronezone-128-mp3"),
+    RadioStation("SomaFM Christmas Lounge", "https://ice5.somafm.com/christmas-128-mp3", "Chill & Lo-fi"),
+    RadioStation("SomaFM Christmas Rocks!", "https://ice5.somafm.com/xmasrocks-128-mp3", "Rock & Metal"),
+    RadioStation("Lofi Girl Christmas", "https://www.youtube.com/watch?v=4t4AQ15yj1M", "Chill & Lo-fi"),
+    RadioStation("SomaFM Groove Salad", "https://ice5.somafm.com/groovesalad-128-mp3", "Chill & Lo-fi"),
+    RadioStation("SomaFM Drone Zone", "https://ice5.somafm.com/dronezone-128-mp3", "Chill & Lo-fi"),
 )
 
 
@@ -109,7 +120,15 @@ def radio_stations_for(config) -> list[RadioStation]:
     rows = getattr(config, "music_radio_stations", None) if config is not None else None
     if not rows:
         return list(DEFAULT_RADIO_STATIONS)
-    return [RadioStation(name, url) for name, url in rows]
+    stations: list[RadioStation] = []
+    for row in rows:
+        if len(row) == 2:
+            name, url = row
+            category = None
+        else:
+            name, url, category = row
+        stations.append(RadioStation(name, url, category))
+    return stations
 
 
 def radio_idle_seconds_for(config) -> float:
@@ -119,20 +138,49 @@ def radio_idle_seconds_for(config) -> float:
     return float(minutes) * 60.0
 
 
+def _normalize_radio_text(value: str | None) -> str:
+    """Fold case and strip spaces, hyphens, and punctuation for station matching."""
+    return "".join(ch for ch in str(value or "").casefold() if ch.isalnum())
+
+
 def find_radio_station(stations: list[RadioStation], value: str | None) -> RadioStation | None:
-    """Match an autocomplete value or a typed name, ignoring case and spacing."""
+    """Match an autocomplete value or a typed name, ignoring case, spacing, hyphens, and punctuation."""
     wanted = " ".join(str(value or "").split()).casefold()
     if not wanted:
         return None
     for station in stations:
         if station.key.casefold() == wanted or station.name.casefold() == wanted:
             return station
+    norm_wanted = _normalize_radio_text(value)
+    if norm_wanted:
+        for station in stations:
+            if _normalize_radio_text(station.key) == norm_wanted or _normalize_radio_text(station.name) == norm_wanted:
+                return station
     return None
 
 
-def radio_station_choices(stations: list[RadioStation], current: str | None) -> list[app_commands.Choice[str]]:
-    typed = " ".join(str(current or "").split()).casefold()
-    matches = [s for s in stations if not typed or typed in s.name.casefold()]
+def radio_station_choices(
+    stations: list[RadioStation],
+    current: str | None,
+    category: str | None = None,
+) -> list[app_commands.Choice[str]]:
+    selected_category = " ".join(str(category or "").split()) or None
+    if selected_category is not None:
+        pool = [s for s in stations if s.category == selected_category]
+    else:
+        pool = list(stations)
+    raw_typed = " ".join(str(current or "").split()).casefold()
+    norm_typed = _normalize_radio_text(current)
+    if not raw_typed:
+        matches = pool
+    elif norm_typed:
+        matches = [
+            s
+            for s in pool
+            if raw_typed in s.name.casefold() or norm_typed in _normalize_radio_text(s.name)
+        ]
+    else:
+        matches = [s for s in pool if raw_typed in s.name.casefold()]
     return [
         app_commands.Choice(name=station.name[:CHOICE_LIMIT], value=station.key)
         for station in matches[:25]
@@ -4140,9 +4188,20 @@ class Music(Cog):
         name="radio",
         description="Start a nonstop radio station in your voice channel.",
     )
-    @app_commands.describe(station="Choose a radio station to play.")
+    @app_commands.describe(
+        category="Optional genre to filter the station list.",
+        station="Choose a radio station to play.",
+    )
+    @app_commands.choices(
+        category=[app_commands.Choice(name=c, value=c) for c in RADIO_CATEGORIES],
+    )
     @app_commands.guild_only()
-    async def radio(self, interaction: discord.Interaction, station: str) -> None:
+    async def radio(
+        self,
+        interaction: discord.Interaction,
+        station: str,
+        category: str | None = None,
+    ) -> None:
         """Start a configured radio station as a nonstop live stream with no queue."""
         ctx = await commands.Context.from_interaction(interaction)
         if not interaction.response.is_done():
@@ -4246,7 +4305,9 @@ class Music(Cog):
         guild_id = getattr(interaction, "guild_id", None)
         config = _guild_config(guild_id) if guild_id is not None else None
         stations = radio_stations_for(config)
-        return radio_station_choices(stations, current)
+        namespace = getattr(interaction, "namespace", None)
+        category = getattr(namespace, "category", None) if namespace is not None else None
+        return radio_station_choices(stations, current, category=category)
 
     def _prune_autocomplete_cache(self) -> None:
         self._autocomplete_state()

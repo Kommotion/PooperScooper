@@ -20,6 +20,7 @@ import cogs.music as music_module
 from cogs.music import (
     CONFIRM_TIMEOUT_SECONDS,
     DEFAULT_RADIO_STATIONS,
+    RADIO_CATEGORIES,
     RADIO_HEALTHY_SECONDS,
     RADIO_IDLE_MINUTES_DEFAULT,
     RADIO_MAX_RETRIES,
@@ -296,6 +297,7 @@ def _fake_interaction(
     guild_id: int = 42,
     user_id: int = 7,
     voice_channel: _FakeVoiceChannel | None = None,
+    namespace: SimpleNamespace | None = None,
 ):
     return SimpleNamespace(
         guild=guild,
@@ -307,6 +309,7 @@ def _fake_interaction(
             voice=SimpleNamespace(channel=voice_channel) if voice_channel is not None else None,
             roles=[],
         ),
+        namespace=namespace,
         response=_FakeResponse(),
         followup=_FakeFollowup(),
     )
@@ -371,9 +374,14 @@ def test_radio_top_level_command_shape_and_no_subcommand_group():
     assert cmd.name == "radio"
     assert cmd.description == "Start a nonstop radio station in your voice channel."
     assert cmd.guild_only is True
-    assert [p.name for p in cmd.parameters] == ["station"]
-    assert cmd.parameters[0].required is True
-    assert cmd.parameters[0].autocomplete is True
+    assert [p.name for p in cmd.parameters] == ["station", "category"]
+    station_param, category_param = cmd.parameters
+    assert station_param.required is True
+    assert station_param.autocomplete is True
+    assert category_param.required is False
+    assert [(c.name, c.value) for c in category_param.choices] == [
+        (label, label) for label in RADIO_CATEGORIES
+    ]
 
     assert not hasattr(Music, "radio_group")
     assert not hasattr(Music, "radio_start")
@@ -667,19 +675,105 @@ def test_station_list_loading_defaults_guild_config_and_autocomplete(monkeypatch
 
 def test_real_server_config_files_match_radio_expectations():
     configs_dir = Path(__file__).resolve().parents[1] / "server_configs"
-    expected = [(s.name, s.url) for s in DEFAULT_RADIO_STATIONS]
 
-    for filename in ("example.json", "932057681307512922.json", "1045144253627637830.json"):
+    example_data = json.loads((configs_dir / "example.json").read_text(encoding="utf-8"))
+    example_cfg = ServerConfig(1, example_data)
+    assert example_cfg.music_radio_idle_minutes == 2.0
+    assert example_cfg.music_radio_stations == [(s.name, s.url, None) for s in DEFAULT_RADIO_STATIONS]
+
+    expected_counts = {
+        "Hip Hop & R&B": 7,
+        "Pop & Top 40": 8,
+        "Rock & Metal": 7,
+        "Electronic & Dance": 4,
+        "Chill & Lo-fi": 8,
+        "Eclectic": 3,
+    }
+    for filename in ("932057681307512922.json", "1045144253627637830.json"):
         data = json.loads((configs_dir / filename).read_text(encoding="utf-8"))
         cfg = ServerConfig(1, data)
         assert cfg.music_radio_idle_minutes == 2.0
+        raw_stations = data["music"]["radio_stations"]
+        expected = [(row["name"], row["url"], row["category"]) for row in raw_stations]
+        assert len(expected) == 37
         assert cfg.music_radio_stations == expected
+        counts = {cat: sum(1 for _, _, c in cfg.music_radio_stations if c == cat) for cat in RADIO_CATEGORIES}
+        assert counts == expected_counts
 
     # Shepherd's Farm has no explicit station list -> falls back to DEFAULT_RADIO_STATIONS.
     farm_data = json.loads((configs_dir / "880094916418625638.json").read_text(encoding="utf-8"))
     farm_cfg = ServerConfig(880094916418625638, farm_data)
     assert farm_cfg.music_radio_stations == []
     assert radio_stations_for(farm_cfg) == list(DEFAULT_RADIO_STATIONS)
+
+
+def test_radio_category_autocomplete_filtering_and_normalized_matching(monkeypatch):
+    configs_dir = Path(__file__).resolve().parents[1] / "server_configs"
+    mts_data = json.loads((configs_dir / "932057681307512922.json").read_text(encoding="utf-8"))
+    mts_cfg = ServerConfig(932057681307512922, mts_data)
+
+    music = _music()
+    monkeypatch.setattr(music_module, "_guild_config", lambda gid: mts_cfg if gid == 932057681307512922 else None)
+
+    # Omitting category searches the full 37-station list and caps at 25.
+    unfiltered = asyncio.run(
+        Music.radio_autocomplete(music, _fake_interaction(guild_id=932057681307512922), "")
+    )
+    assert len(unfiltered) == 25
+
+    # Typing "lofi" matches "1.FM lo-fi" (normalized hyphens/punctuation/spaces).
+    lofi_choices = asyncio.run(
+        Music.radio_autocomplete(music, _fake_interaction(guild_id=932057681307512922), "lofi")
+    )
+    assert "1.FM lo-fi" in [c.name for c in lofi_choices]
+    assert "Lofi Girl Christmas" in [c.name for c in lofi_choices]
+    assert "Lofi Girl Synthwave" in [c.name for c in lofi_choices]
+
+    # Normalized matching in find_radio_station as well as exact matches.
+    mts_stations = radio_stations_for(mts_cfg)
+    assert find_radio_station(mts_stations, "1.FM lo-fi").name == "1.FM lo-fi"
+    assert find_radio_station(mts_stations, "1fm lofi").name == "1.FM lo-fi"
+
+    # Each of the six categories filters autocomplete strictly to that category.
+    for category in RADIO_CATEGORIES:
+        expected_names = [s.name for s in mts_stations if s.category == category]
+        choices = asyncio.run(
+            Music.radio_autocomplete(
+                music,
+                _fake_interaction(
+                    guild_id=932057681307512922,
+                    namespace=SimpleNamespace(category=category),
+                ),
+                "",
+            )
+        )
+        assert [c.name for c in choices] == expected_names
+
+    # Stations without a category (or invalid/missing) appear in unfiltered search, not named categories.
+    mixed_cfg = ServerConfig(
+        123,
+        {
+            "music": {
+                "radio_stations": [
+                    {"name": "Uncat Station", "url": "https://stream.example.com/uncat"},
+                    {"name": "Bad Cat", "url": "https://stream.example.com/badcat", "category": 999},
+                    {"name": "Blank Cat", "url": "https://stream.example.com/blank", "category": "   "},
+                    {"name": "Chill Station", "url": "https://stream.example.com/chill", "category": "Chill & Lo-fi"},
+                ]
+            }
+        },
+    )
+    mixed_stations = radio_stations_for(mixed_cfg)
+    assert [s.category for s in mixed_stations] == [None, None, None, "Chill & Lo-fi"]
+    assert [c.name for c in radio_station_choices(mixed_stations, "")] == [
+        "Uncat Station",
+        "Bad Cat",
+        "Blank Cat",
+        "Chill Station",
+    ]
+    assert [c.name for c in radio_station_choices(mixed_stations, "", category="Chill & Lo-fi")] == [
+        "Chill Station",
+    ]
 
 
 # --- conflict prompts (play while radio, radio while queue) -----------------

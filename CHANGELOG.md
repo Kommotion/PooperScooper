@@ -4,6 +4,21 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.4 — 2026-11-30
+
+### New stuff
+
+- `/radio` just grew from a five-station holiday pop-up into a 37-station dial—32 new streams spanning hip hop, metal, pop, electronic, lo-fi, and YouTube live mixes.
+- `/radio` now has an optional `category` picker (`Hip Hop & R&B`, `Pop & Top 40`, `Rock & Metal`, `Electronic & Dance`, `Chill & Lo-fi`, `Eclectic`) so you can narrow the dial before picking your station instead of scrolling blind.
+- Typing `lofi` now actually finds `1.FM lo-fi` instead of acting like hyphens are an unbreakable forcefield.
+- The new `category` option on `/radio` shows up in Discord once Nick runs `!sync_commands`. Until then, `/radio` still works with the full station list.
+
+### Background
+
+- `ServerConfig.music_radio_stations` now reads each station's optional `category` (missing or invalid values become `None`), and `DEFAULT_RADIO_STATIONS` carries matching categories for the built-in five.
+- `radio_autocomplete` reads `interaction.namespace.category` when present to filter choices to that category, or searches all stations (including uncategorized ones) capped at 25 when omitted.
+- Station matching in both `radio_station_choices` and `find_radio_station` now normalizes case, spaces, hyphens, and punctuation while keeping exact name/key matches first.
+
 ## v2.9.3 — 2026-11-30
 
 ### New stuff
