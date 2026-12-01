@@ -92,7 +92,9 @@ class General(Cog):
             await ctx.send("Lavalink is configured as external (`lavalink.managed: false`).")
             return
         await server.stop()
-        if server.running:
+        is_running = getattr(server, "is_running", None)
+        still_running = bool(await is_running()) if callable(is_running) else bool(getattr(server, "running", False))
+        if still_running:
             await ctx.send(
                 f"Lavalink may still be running on port {server.settings.port}. "
                 "Check pooperscooper.log for details."
@@ -106,6 +108,9 @@ class General(Cog):
             await ctx.send("Lavalink manager is not initialized.")
             return
         settings = server.settings
+        is_running = getattr(server, "is_running", None)
+        if getattr(settings, "enabled", True) and callable(is_running):
+            await is_running()
         lines = [
             f"**Status:** {server.status_summary()}",
             f"**Enabled:** {settings.enabled}",
@@ -418,7 +423,7 @@ class General(Cog):
                 facts["comfy"] = comfy
         return facts
 
-    def _lavalink_facts(self) -> dict:
+    async def _lavalink_facts(self) -> dict:
         settings = getattr(self.bot, "lavalink_settings", None)
         enabled = bool(settings and getattr(settings, "enabled", False))
         facts = {
@@ -435,7 +440,11 @@ class General(Cog):
         server = getattr(self.bot, "lavalink_server", None)
         facts["manager"] = server is not None
         if server is not None:
-            facts["online"] = bool(getattr(server, "running", False))
+            is_running = getattr(server, "is_running", None)
+            if callable(is_running):
+                facts["online"] = bool(await is_running())
+            else:
+                facts["online"] = bool(getattr(server, "running", False))
             facts["origin"] = self._lavalink_origin(server)
             server_settings = getattr(server, "settings", None)
             if server_settings is not None:
@@ -565,7 +574,7 @@ class General(Cog):
 
     async def build_public_status_embed(self) -> discord.Embed:
         image = await self._image_facts(details=False)
-        lavalink = self._lavalink_facts()
+        lavalink = await self._lavalink_facts()
         pal = await self._palworld_facts()
         unhealthy = self._status_unhealthy(image, lavalink, pal)
         if unhealthy:
@@ -602,7 +611,7 @@ class General(Cog):
 
     async def build_admin_status_embed(self) -> discord.Embed:
         image = await self._image_facts(details=True)
-        lavalink = self._lavalink_facts()
+        lavalink = await self._lavalink_facts()
         pal = await self._palworld_facts()
         from cogs.utils.server_config import get_server_config_manager
         configured = get_server_config_manager().list_configured_guild_ids()

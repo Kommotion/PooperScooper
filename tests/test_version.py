@@ -1,4 +1,4 @@
-"""Version is 2.9.2 and stays in one place."""
+"""Version is 2.9.3 and stays in one place."""
 
 from __future__ import annotations
 
@@ -11,8 +11,8 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION_ATTR = "cogs.utils.constants.VERSION"
 
 
-def test_version_constant_is_2_9_2():
-    assert constants.VERSION == "2.9.2"
+def test_version_constant_is_2_9_3():
+    assert constants.VERSION == "2.9.3"
     assert constants.__version__ == constants.VERSION
 
 
@@ -378,7 +378,7 @@ def test_build_public_status_embed_operational_when_palworld_offline():
         patch.object(
             cog,
             "_lavalink_facts",
-            return_value={"enabled": True, "online": True, "wavelink": "connected"},
+            AsyncMock(return_value={"enabled": True, "online": True, "wavelink": "connected"}),
         ),
         patch.object(
             cog,

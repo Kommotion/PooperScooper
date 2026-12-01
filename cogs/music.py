@@ -10,7 +10,7 @@ import shutil
 import subprocess
 import sys
 import time
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
@@ -38,6 +38,12 @@ log = logging.getLogger(__name__)
 ONE_MEMBER = 1
 DEFAULT_VOLUME = 100  # Wavelink/Lavalink scale: 100 = 100%, max 1000
 TRACK_END_GRACE_SECONDS = 20
+TRACK_RAPID_FAILURE_SECONDS = 5.0
+TRACK_SHORT_BUFFER_SECONDS = 3.0
+TRACK_FINISHED_MIN_LENGTH_SECONDS = 15.0
+TRACK_FINISHED_SHORT_RATIO = 0.25
+TRACK_CONSECUTIVE_FAILURE_CAP = 3
+TRACK_FAILURE_BACKOFF_SECONDS = 1.5
 MAX_QUEUE = 2000
 # Same ceiling Lavalink's ytdlp playlistLoadLimit uses. Recovery never asks for more.
 YOUTUBE_PLAYLIST_RECOVERY_LIMIT = 1000
@@ -170,6 +176,7 @@ class RadioState:
         self.started = False
         self.stream_ended = asyncio.Event()
         self.stop_event = asyncio.Event()
+        self.resume_event = asyncio.Event()
         self.disconnect_on_exit = True
         self.idle_notified = False
 
@@ -963,14 +970,48 @@ def track_should_give_up(
     """Move on when the voice link is dead, the track never started, or it ran long.
 
     A livestream (no length) that is actually playing keeps going. A known-length
-    track is cut at its duration plus the grace period.
+    track is cut at its duration plus the grace period. Time while paused does
+    not count toward the timeout unless the voice link is dead.
     """
     if voice_dead:
         return True
+    if paused:
+        return False
     timeout = track_wait_timeout(length_ms, grace_seconds=grace_seconds)
     if timeout is None:
         return elapsed_seconds >= grace_seconds and not (playing or paused)
     return elapsed_seconds >= timeout
+
+
+def is_rapid_track_failure(
+    *,
+    end_reason: str | None,
+    played_for: float,
+    length_ms: int | None,
+    user_skipped: bool,
+) -> bool:
+    """True when a track ended abnormally fast enough to count as a rapid failure.
+
+    Normal `finished` ends are only treated as rapid failures when the track has a
+    known length that is clearly much longer than the time it actually played.
+    Tracks at or below ``TRACK_RAPID_FAILURE_SECONDS + TRACK_SHORT_BUFFER_SECONDS``
+    are exempt so short clips and startup-await overhead never false-positive.
+    """
+    if user_skipped or end_reason == "stopped":
+        return False
+    length_s = (length_ms / 1000.0) if (length_ms and length_ms > 0) else None
+    if length_s is not None and length_s <= (TRACK_RAPID_FAILURE_SECONDS + TRACK_SHORT_BUFFER_SECONDS):
+        return False
+    if played_for >= TRACK_RAPID_FAILURE_SECONDS:
+        return False
+    if end_reason == "finished":
+        if length_s is None:
+            return False
+        return (
+            length_s >= TRACK_FINISHED_MIN_LENGTH_SECONDS
+            and played_for < (length_s * TRACK_FINISHED_SHORT_RATIO)
+        )
+    return True
 
 
 def take_for_queue(current: int, incoming: int, limit: int = MAX_QUEUE) -> int:
@@ -1038,6 +1079,21 @@ class MusicEntry:
         self.radio_station = radio_station
 
 
+@dataclass
+class _NodeRecovery:
+    """Snapshot of a guild's playback state captured when a Lavalink node drops."""
+
+    guild: discord.Guild
+    channel: object
+    mode: str  # "radio", "queue", or "idle"
+    generation: int
+    radio_station: RadioStation | None = None
+    radio_ctx: object = None
+    radio_track: object = None
+    current_entry: MusicEntry | None = None
+    active_lavalink_track: object = None
+
+
 class GuildSession:
     """Playback state for one Discord server.
 
@@ -1050,6 +1106,8 @@ class GuildSession:
         self.guild_id = guild_id
         self.music_queue: asyncio.Queue = asyncio.Queue()
         self.lock = asyncio.Lock()
+        self.mode_lock = asyncio.Lock()
+        self.mode_generation = 0
         self.repeat_enabled = False
         self.repeated_entry: MusicEntry | None = None
         self.loop_enabled = False
@@ -1063,12 +1121,39 @@ class GuildSession:
         self.volume = DEFAULT_VOLUME
         self.alone_notice_sent = False
         self.radio: RadioState | None = None
+        # F1: Node disconnect / recovery state
+        self.node_disconnected = False
+        self.pending_node_recovery: _NodeRecovery | None = None
+        self.resume_entry: MusicEntry | None = None
+        self.resume_lavalink_track = None
+        # F2: Per-track consecutive rapid failure tracking
+        self.track_failure_counts: dict[tuple[str, str] | int, int] = {}
+        self.last_end_reason: str | None = None
+        self.had_track_exception = False
+        self.user_skipped = False
+        self.last_play_elapsed = 0.0
+        self.resumed_from_pause = False
+        # F7: Single-advance playback token & late-event suppression
+        self.playback_token = 0
+        self.active_playback_token = 0
+        self.signaled_playback_token = 0
+        self.active_lavalink_track = None
+        self.retired_tracks: deque = deque(maxlen=10)
+        self.suppressed_load_failed_track = None
+        self.suppressed_load_failed_token = 0
+        self.suppressed_stopped_tracks: tuple = ()
+        self.suppressed_stopped_token = 0
+
+    @property
+    def consecutive_failures(self) -> int:
+        return max(self.track_failure_counts.values(), default=0)
 
     def reset_modes(self) -> None:
         self.repeat_enabled = False
         self.repeated_entry = None
         self.loop_enabled = False
         self.shuffle_mode = False
+        self.track_failure_counts.clear()
 
     def drain(self) -> int:
         return drain_queue(self.music_queue)
@@ -1407,6 +1492,7 @@ class Music(Cog):
         self.idle_timeout.start()
         self._lavalink_bootstrap_task: asyncio.Task | None = None
         self._lavalink_shutdown_done = False
+        self._unloading = False
         self._autocomplete_state()
 
     # Patched in tests so autocomplete timing does not depend on the wall clock.
@@ -1533,10 +1619,21 @@ class Music(Cog):
         return lavalink_is_ready()
 
     def _get_player(self, guild: discord.Guild) -> wavelink.Player | None:
-        vc = guild.voice_client
+        vc = getattr(guild, "voice_client", None)
         if isinstance(vc, wavelink.Player):
             return vc
         return None
+
+    @staticmethod
+    def _player_node_disconnected(player: wavelink.Player | None) -> bool:
+        """True when the player's Lavalink node is known and not CONNECTED."""
+        node = getattr(player, "node", None)
+        if node is None:
+            return False
+        status = getattr(node, "status", None)
+        if status is None:
+            return False
+        return status != wavelink.NodeStatus.CONNECTED
 
     @staticmethod
     def _actual_channel_id(guild: discord.Guild) -> int | None:
@@ -1559,6 +1656,8 @@ class Music(Cog):
         A handshake that Discord has already accepted (the bot is in a channel)
         is left alone even if wavelink has not flipped ``connected`` yet.
         """
+        if self._player_node_disconnected(player):
+            return True
         if self._player_is_stale(guild, player):
             return True
         if not player.connected and self._actual_channel_id(guild) is None:
@@ -1673,6 +1772,8 @@ class Music(Cog):
     def _voice_is_dead(self, guild: discord.Guild, player: wavelink.Player | None) -> bool:
         if guild is None or player is None:
             return True
+        if self._player_node_disconnected(player):
+            return True
         return self._needs_reconnect(guild, player)
 
     async def _wait_for_track_end(
@@ -1680,51 +1781,73 @@ class Music(Cog):
         session: GuildSession,
         entry: MusicEntry,
         player: wavelink.Player,
+        *,
+        play_started_at: float | None = None,
     ) -> None:
         """Wait until Lavalink finishes the track, but do not wedge the queue.
 
         Known-length tracks are capped at their duration plus a grace period.
+        Time spent paused does not count toward the timeout.
         A livestream with no length keeps going while audio is actually up.
         A dead voice link is abandoned after one grace period instead of
         playing out the rest of the song to nobody.
         """
         length_ms = getattr(entry.track, "length", None)
-        started = time.monotonic()
+        now0 = self._clock()
+        active_elapsed = (
+            max(0.0, now0 - play_started_at)
+            if play_started_at is not None and not bool(getattr(player, "paused", False))
+            else 0.0
+        )
+        session.last_play_elapsed = active_elapsed
+        last_tick = now0
         while True:
             timeout = track_wait_timeout(length_ms)
-            if timeout is None:
+            was_paused = bool(getattr(player, "paused", False))
+            if timeout is None or was_paused:
                 wait_for = TRACK_END_GRACE_SECONDS
             else:
-                remaining = timeout - (time.monotonic() - started)
+                remaining = timeout - active_elapsed
                 if remaining <= 0:
                     wait_for = 0.1
                 else:
                     wait_for = min(TRACK_END_GRACE_SECONDS, remaining)
+            woke = await self._wait_event_or_watch(session.next_song, wait_for)
+            now = self._clock()
+            delta = max(0.0, now - last_tick)
+            last_tick = now
+            playing = bool(getattr(player, "playing", False))
+            paused = bool(getattr(player, "paused", False))
+            if not paused and (not was_paused or woke):
+                active_elapsed += delta
+            elif was_paused and not paused and not woke:
+                session.resumed_from_pause = True
+            session.last_play_elapsed = active_elapsed
+            if woke:
+                return
+            if not track_should_give_up(
+                length_ms=length_ms,
+                elapsed_seconds=active_elapsed,
+                playing=playing,
+                paused=paused,
+                voice_dead=self._voice_is_dead(entry.ctx.guild, player),
+            ):
+                continue
+            log.warning(
+                "No track-end event for %r after %.0fs; advancing the queue",
+                entry.track.title,
+                active_elapsed,
+            )
+            self._suppress_stopped_track(
+                session,
+                extra_track=getattr(player, "current", None),
+                token=session.active_playback_token or None,
+            )
             try:
-                await asyncio.wait_for(session.next_song.wait(), timeout=wait_for)
-                return
-            except asyncio.TimeoutError:
-                elapsed = time.monotonic() - started
-                playing = bool(getattr(player, "playing", False))
-                paused = bool(getattr(player, "paused", False))
-                if not track_should_give_up(
-                    length_ms=length_ms,
-                    elapsed_seconds=elapsed,
-                    playing=playing,
-                    paused=paused,
-                    voice_dead=self._voice_is_dead(entry.ctx.guild, player),
-                ):
-                    continue
-                log.warning(
-                    "No track-end event for %r after %.0fs; advancing the queue",
-                    entry.track.title,
-                    elapsed,
-                )
-                try:
-                    await player.stop()
-                except Exception:
-                    log.exception("Failed to stop %r after a missing track-end event", entry.track.title)
-                return
+                await player.stop()
+            except Exception:
+                log.exception("Failed to stop %r after a missing track-end event", entry.track.title)
+            return
 
     def _playback_will_continue(self, session: GuildSession) -> bool:
         return playback_will_continue(
@@ -1888,13 +2011,94 @@ class Music(Cog):
                 session.queue_ready.clear()
             await session.queue_ready.wait()
 
-    def _signal_guild(self, guild_id: int | None) -> None:
+    def _signal_guild(self, guild_id: int | None, *, token: int | None = None) -> bool:
         if guild_id is None:
-            return
+            return False
         session = self._sessions.get(guild_id)
         if session is None:
-            return
+            return False
+        active = session.active_playback_token
+        if active > 0:
+            if token is not None and token != active:
+                return False
+            if session.signaled_playback_token == active:
+                return False
+            session.signaled_playback_token = active
         session.next_song.set()
+        return True
+
+    @staticmethod
+    def _is_late_end_for_old_track(
+        session: GuildSession,
+        ended_track,
+        original_track=None,
+    ) -> bool:
+        current_entry = session.current_entry
+        if current_entry is None:
+            return False
+        current_track = current_entry.track
+        lavalink_track = session.active_lavalink_track
+        if ended_track is not None:
+            if tracks_match(ended_track, current_track):
+                return False
+            if lavalink_track is not None and tracks_match(ended_track, lavalink_track):
+                return False
+            # Check active_lavalink_track mismatch and retired_tracks BEFORE trusting
+            # payload.original: Wavelink sets payload.original = player._previous,
+            # which player.play(next_track) has already overwritten with next_track.
+            if lavalink_track is not None:
+                return True
+            if any(tracks_match(ended_track, old) for old in session.retired_tracks):
+                return True
+        if original_track is not None:
+            if tracks_match(original_track, current_track):
+                return False
+            return True
+        return False
+
+    @staticmethod
+    def _suppress_stopped_track(
+        session: GuildSession,
+        *,
+        extra_track=None,
+        token: int | None = None,
+    ) -> None:
+        """Record tracks whose imminent TrackEnd(stopped) should be ignored for this token."""
+        tracks = []
+        for candidate in (
+            extra_track,
+            session.current_entry.track if session.current_entry is not None else None,
+            session.active_lavalink_track,
+        ):
+            if candidate is not None and not any(tracks_match(candidate, existing) for existing in tracks):
+                tracks.append(candidate)
+        if tracks:
+            session.suppressed_stopped_tracks = tuple(tracks)
+            session.suppressed_stopped_token = (
+                token if token is not None else session.active_playback_token
+            )
+
+    @staticmethod
+    def _matches_suppressed_stopped(track, original, suppressed_tracks: tuple) -> bool:
+        if not suppressed_tracks:
+            return False
+        if track is None:
+            return True
+        if any(tracks_match(track, candidate) for candidate in suppressed_tracks):
+            return True
+        if original is not None and any(tracks_match(original, candidate) for candidate in suppressed_tracks):
+            return True
+        return False
+
+    @staticmethod
+    def _retire_active_track_locked(session: GuildSession, entry: MusicEntry | None = None) -> None:
+        """Record the ending track so late events after the next track starts are ignored."""
+        if entry is not None and entry.track is not None:
+            session.retired_tracks.append(entry.track)
+        if session.active_lavalink_track is not None:
+            session.retired_tracks.append(session.active_lavalink_track)
+        session.active_playback_token = 0
+        session.active_lavalink_track = None
 
     @staticmethod
     def _guild_id_from_player(player) -> int | None:
@@ -2068,6 +2272,7 @@ class Music(Cog):
             radio.stopping = True
             radio.stop_event.set()
             radio.stream_ended.set()
+            radio.resume_event.set()
             radio.task = None
         if disconnect:
             guild = getattr(radio.ctx, "guild", None)
@@ -2076,21 +2281,36 @@ class Music(Cog):
                 await self.invalidate_current_np(guild.id)
                 await self.refresh_music_presence()
 
-    async def _stop_radio(self, guild: discord.Guild, *, disconnect: bool = True) -> bool:
-        """Stop an active radio stream in `guild`. Leaves voice when `disconnect` is True."""
+    async def _stop_radio(
+        self,
+        guild: discord.Guild,
+        *,
+        disconnect: bool = True,
+        radio: RadioState | None = None,
+    ) -> bool:
+        """Stop an active radio stream in `guild`. Leaves voice when `disconnect` is True.
+
+        When `radio` is provided, only stops that specific RadioState instance and
+        does nothing if a newer radio has replaced it.
+        """
         session = self._sessions.get(guild.id)
         if session is None or session.radio is None:
             return False
         async with session.lock:
-            radio = session.radio
-            if radio is None:
+            current_radio = session.radio
+            if current_radio is None:
                 return False
-            radio.disconnect_on_exit = False
-            radio.stopping = True
-            radio.stop_event.set()
-            radio.stream_ended.set()
-            task = radio.task
+            if radio is not None and current_radio is not radio:
+                return False
+            target = current_radio
+            target.disconnect_on_exit = False
+            target.stopping = True
+            target.stop_event.set()
+            target.stream_ended.set()
+            target.resume_event.set()
+            task = target.task
             session.radio = None
+            session.mode_generation += 1
 
         current = asyncio.current_task()
         if task is not None and task is not current and not task.done():
@@ -2119,11 +2339,13 @@ class Music(Cog):
         return True
 
     async def _stop_radio_idle(self, guild: discord.Guild, radio: RadioState) -> None:
-        if radio.stopping:
+        session = self._sessions.get(guild.id)
+        if session is None or session.radio is not radio or radio.stopping:
             return
         radio.stopping = True
         await self._notify_radio_idle(radio)
-        await self._stop_radio(guild, disconnect=True)
+        async with session.mode_lock:
+            await self._stop_radio(guild, disconnect=True, radio=radio)
 
     async def _stop_queue_for_radio(self, guild: discord.Guild) -> None:
         """Clear queue mode and halt any in-flight track without dropping voice."""
@@ -2134,6 +2356,7 @@ class Music(Cog):
             session.alone_notice_sent = False
             in_flight = session.current_entry is not None
             session.halt = in_flight
+            session.mode_generation += 1
             session.queue_ready.set()
             task = session.task
         session.next_song.set()
@@ -2167,6 +2390,8 @@ class Music(Cog):
 
         async with session.lock:
             session.current_entry = None
+            session.resume_entry = None
+            session.resume_lavalink_track = None
             session.halt = False
             session.running = False
         await self.invalidate_current_np(guild.id)
@@ -2255,7 +2480,7 @@ class Music(Cog):
                 return False
 
             ended = await self._wait_event_or_watch(radio.stream_ended, RADIO_WATCH_SECONDS)
-            if radio.stopping or session.radio is not radio:
+            if radio.stopping or session.radio is not radio or session.node_disconnected:
                 return True
             if ended:
                 return False
@@ -2267,6 +2492,59 @@ class Music(Cog):
             paused = bool(getattr(player, "paused", False))
             if not playing and not paused:
                 return False
+        return True
+
+    async def _finish_aborted_interaction(
+        self,
+        ctx,
+        *,
+        interaction: discord.Interaction | None = None,
+        notice: str = "Playback changed before this could start.",
+    ) -> None:
+        """Resolve a deferred slash command that aborted before starting playback."""
+        if interaction is None and isinstance(ctx, ChannelContext):
+            return
+        inter = interaction if interaction is not None else getattr(ctx, "interaction", None)
+        if inter is None:
+            return
+        response = getattr(inter, "response", None)
+        is_done = getattr(response, "is_done", None)
+        if callable(is_done) and not is_done():
+            return
+        try:
+            await ctx.send(notice, allowed_mentions=NO_MENTIONS)
+        except discord.HTTPException:
+            delete_orig = getattr(inter, "delete_original_response", None)
+            if callable(delete_orig):
+                try:
+                    await delete_orig()
+                except discord.HTTPException:
+                    pass
+
+    async def _wait_radio_unpaused(
+        self,
+        session: GuildSession,
+        radio: RadioState,
+    ) -> bool:
+        """Wait while radio player is paused before reconnecting.
+
+        Returns True when radio should stop (stopping, node lost, voice dead, or idle).
+        """
+        guild = radio.ctx.guild
+        while not radio.stopping and session.radio is radio and not session.node_disconnected:
+            player = self._get_player(guild)
+            if player is None or self._voice_is_dead(guild, player):
+                return True
+            channel = getattr(player, "channel", None)
+            if self._radio_idle_expired(radio, channel):
+                await self._notify_radio_idle(radio)
+                return True
+            if not getattr(player, "paused", False):
+                return False
+            radio.resume_event.clear()
+            if not getattr(player, "paused", False):
+                return False
+            await self._wait_event_or_watch(radio.resume_event, RADIO_WATCH_SECONDS)
         return True
 
     async def _run_radio(
@@ -2288,6 +2566,14 @@ class Music(Cog):
                     if player is None or self._voice_is_dead(guild, player):
                         log.warning("Voice connection lost during radio in guild %s", session.guild_id)
                         break
+
+                    if getattr(player, "paused", False):
+                        if await self._wait_radio_unpaused(session, radio):
+                            break
+                        player = self._get_player(guild)
+                        if player is None or self._voice_is_dead(guild, player):
+                            log.warning("Voice connection lost during radio in guild %s", session.guild_id)
+                            break
 
                     channel = getattr(player, "channel", None)
                     if self._radio_idle_expired(radio, channel):
@@ -2367,10 +2653,13 @@ class Music(Cog):
         station: RadioStation,
         *,
         entry_ctx=None,
+        expected_generation: int | None = None,
+        interaction: discord.Interaction | None = None,
     ) -> bool:
         """Start a nonstop radio stream in `ctx.guild` without touching the music queue."""
         guild = ctx.guild
         session = self._session(guild.id)
+        gen = session.mode_generation if expected_generation is None else expected_generation
         player = self._get_player(guild)
         if player is None:
             embed = discord.Embed(
@@ -2382,56 +2671,122 @@ class Music(Cog):
             return False
 
         track = await self._resolve_radio_track(station.url)
-        if track is None:
-            embed = discord.Embed(
-                title="Error",
-                description=f"Couldn't load **{_plain(station.name)}**. Try again in a moment.",
-                colour=discord.Colour.red(),
-            )
-            await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
-            if not self._queue_active(guild) and not self._radio_active(guild.id):
-                await self._disconnect_radio_voice(guild)
+
+        aborted_before_play = False
+        async with session.mode_lock:
+            if (
+                session.mode_generation != gen
+                or self._queue_active(guild)
+                or self._radio_active(guild.id)
+            ):
+                log.info(
+                    "Aborting radio start for %r in guild %s; mode changed or stopped during resolve",
+                    station.name,
+                    guild.id,
+                )
+                aborted_before_play = True
+            else:
+                player = self._get_player(guild)
+                if player is None or self._voice_is_dead(guild, player):
+                    log.info(
+                        "Aborting radio start for %r in guild %s; voice connection no longer valid",
+                        station.name,
+                        guild.id,
+                    )
+                    aborted_before_play = True
+                elif track is None:
+                    embed = discord.Embed(
+                        title="Error",
+                        description=f"Couldn't load **{_plain(station.name)}**. Try again in a moment.",
+                        colour=discord.Colour.red(),
+                    )
+                    try:
+                        await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+                    except discord.HTTPException:
+                        log.warning("Could not send radio load error in guild %s", guild.id)
+                    if not self._queue_active(guild) and not self._radio_active(guild.id):
+                        await self._disconnect_radio_voice(guild)
+                    return False
+                else:
+                    idle_seconds = radio_idle_seconds_for(_guild_config(guild.id))
+                    owner = entry_ctx if entry_ctx is not None else ChannelContext(ctx)
+                    radio = RadioState(station, owner, idle_seconds=idle_seconds)
+                    radio.track = track
+                    radio.stream_ended.clear()
+
+                    try:
+                        await self._apply_volume(player, session)
+                        await player.play(track)
+                    except Exception as exc:
+                        log.warning("Could not start radio %r in guild %s: %s", station.name, guild.id, exc)
+                        embed = discord.Embed(
+                            title="Error",
+                            description=f"Couldn't play **{_plain(station.name)}** right now.",
+                            colour=discord.Colour.red(),
+                        )
+                        try:
+                            await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+                        except discord.HTTPException:
+                            log.warning("Could not send radio play error in guild %s", guild.id)
+                        if not self._queue_active(guild) and not self._radio_active(guild.id):
+                            await self._disconnect_radio_voice(guild)
+                        return False
+
+                    started_at = self._clock()
+                    radio.started = True
+                    async with session.lock:
+                        session.mode_generation += 1
+                        radio_gen = session.mode_generation
+                        session.radio = radio
+
+        if aborted_before_play:
+            await self._finish_aborted_interaction(ctx, interaction=interaction)
             return False
-
-        idle_seconds = radio_idle_seconds_for(_guild_config(guild.id))
-        owner = entry_ctx if entry_ctx is not None else ChannelContext(ctx)
-        radio = RadioState(station, owner, idle_seconds=idle_seconds)
-        radio.track = track
-        radio.stream_ended.clear()
-
-        try:
-            await self._apply_volume(player, session)
-            await player.play(track)
-        except Exception as exc:
-            log.warning("Could not start radio %r in guild %s: %s", station.name, guild.id, exc)
-            embed = discord.Embed(
-                title="Error",
-                description=f"Couldn't play **{_plain(station.name)}** right now.",
-                colour=discord.Colour.red(),
-            )
-            await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
-            if not self._queue_active(guild) and not self._radio_active(guild.id):
-                await self._disconnect_radio_voice(guild)
-            return False
-
-        started_at = self._clock()
-        radio.started = True
-        async with session.lock:
-            session.radio = radio
 
         entry = MusicEntry(track, owner, radio_station=station)
         card = await self.present_now_playing(entry, session=session)
-        radio.card_shown = card is not None
-        await self.refresh_music_presence()
-        channel = getattr(player, "channel", None)
-        if channel is not None and getattr(self, "voice_status", None) is not None and not radio.stopping:
-            self._schedule_voice_status(channel, _RadioStatusTrack(station.name))
 
-        radio.task = asyncio.create_task(
-            self._run_radio(session, radio, already_playing=True, started_at=started_at),
-            name=f"pooperscooper-radio-{session.guild_id}",
-        )
-        return True
+        aborted_after_card = False
+        async with session.mode_lock:
+            current_player = self._get_player(guild)
+            if (
+                session.mode_generation != radio_gen
+                or session.radio is not radio
+                or radio.stopping
+                or current_player is None
+                or self._voice_is_dead(guild, current_player)
+            ):
+                log.info(
+                    "Aborting radio start for %r in guild %s; stopped during now-playing card",
+                    station.name,
+                    guild.id,
+                )
+                async with session.lock:
+                    if session.radio is radio:
+                        session.radio = None
+                    radio.stopping = True
+                    radio.stop_event.set()
+                    radio.stream_ended.set()
+                    radio.resume_event.set()
+                if card is not None and self.current_np_message.get(guild.id) is card:
+                    await self.invalidate_current_np(guild.id, entry)
+                aborted_after_card = True
+            else:
+                radio.card_shown = card is not None
+                await self.refresh_music_presence()
+                channel = getattr(current_player, "channel", None)
+                if channel is not None and getattr(self, "voice_status", None) is not None and not radio.stopping:
+                    self._schedule_voice_status(channel, _RadioStatusTrack(station.name))
+
+                radio.task = asyncio.create_task(
+                    self._run_radio(session, radio, already_playing=True, started_at=started_at),
+                    name=f"pooperscooper-radio-{session.guild_id}",
+                )
+                return True
+
+        if aborted_after_card:
+            await self._finish_aborted_interaction(ctx, interaction=interaction)
+        return False
 
     @commands.Cog.listener()
     async def on_voice_state_update(
@@ -2459,21 +2814,83 @@ class Music(Cog):
             session.radio.alone_since = None
 
     @commands.Cog.listener()
+    async def on_wavelink_track_start(self, payload: wavelink.TrackStartEventPayload):
+        guild_id = self._guild_id_from_player(payload.player)
+        if guild_id is None:
+            return
+        session = self._sessions.get(guild_id)
+        if session is None or session.active_playback_token == 0:
+            return
+        track = getattr(payload, "track", None)
+        if track is not None:
+            session.active_lavalink_track = track
+
+    @commands.Cog.listener()
     async def on_wavelink_track_end(self, payload: wavelink.TrackEndEventPayload):
         if not end_event_applies(payload.reason):
             return
         guild_id = self._guild_id_from_player(payload.player)
-        if self._signal_radio(guild_id, getattr(payload, "track", None), check_track=True):
+        track = getattr(payload, "track", None)
+        if self._signal_radio(guild_id, track, check_track=True):
             return
+        session = self._sessions.get(guild_id) if guild_id is not None else None
+        if session is not None:
+            reason = getattr(payload, "reason", None)
+            original = getattr(payload, "original", None)
+            if (
+                reason == "loadFailed"
+                and session.suppressed_load_failed_track is not None
+                and session.suppressed_load_failed_token > 0
+                and session.active_playback_token == session.suppressed_load_failed_token
+                and (track is None or tracks_match(track, session.suppressed_load_failed_track))
+            ):
+                session.last_end_reason = reason
+                session.suppressed_load_failed_track = None
+                session.suppressed_load_failed_token = 0
+                return
+            if (
+                reason == "stopped"
+                and session.suppressed_stopped_tracks
+                and session.suppressed_stopped_token > 0
+                and session.active_playback_token == session.suppressed_stopped_token
+                and self._matches_suppressed_stopped(track, original, session.suppressed_stopped_tracks)
+            ):
+                session.suppressed_stopped_tracks = ()
+                session.suppressed_stopped_token = 0
+                return
+            if self._is_late_end_for_old_track(
+                session,
+                track,
+                original,
+            ):
+                log.debug("Ignoring late track end for old track in guild %s", guild_id)
+                return
+            if session.active_playback_token > 0 and session.signaled_playback_token == session.active_playback_token:
+                if reason == "loadFailed":
+                    session.last_end_reason = reason
+                return
+            session.last_end_reason = reason
         self._signal_guild(guild_id)
 
     @commands.Cog.listener()
     async def on_wavelink_track_exception(self, payload: wavelink.TrackExceptionEventPayload):
         log.error("Track exception: %s", payload.exception)
         guild_id = self._guild_id_from_player(payload.player)
-        if self._signal_radio(guild_id, getattr(payload, "track", None), check_track=True):
+        track = getattr(payload, "track", None)
+        if self._signal_radio(guild_id, track, check_track=True):
             return
-        self._signal_guild(guild_id)
+        session = self._sessions.get(guild_id) if guild_id is not None else None
+        token: int | None = None
+        if session is not None:
+            if self._is_late_end_for_old_track(session, track):
+                log.debug("Ignoring late track exception for old track in guild %s", guild_id)
+                return
+            token = session.active_playback_token or None
+            session.had_track_exception = True
+            if track is not None and session.active_playback_token > 0:
+                session.suppressed_load_failed_track = track
+                session.suppressed_load_failed_token = session.active_playback_token
+        self._signal_guild(guild_id, token=token)
 
     @commands.Cog.listener()
     async def on_wavelink_track_stuck(self, payload: wavelink.TrackStuckEventPayload):
@@ -2482,10 +2899,32 @@ class Music(Cog):
             payload.threshold,
             getattr(payload.track, "title", payload.track),
         )
-        guild_id = self._guild_id_from_player(payload.player)
-        if self._signal_radio(guild_id, getattr(payload, "track", None), check_track=True):
+        player = payload.player
+        guild_id = self._guild_id_from_player(player)
+        track = getattr(payload, "track", None)
+        session = self._sessions.get(guild_id) if guild_id is not None else None
+        if session is not None and session.radio is not None and not session.radio.stopping:
+            if player is not None:
+                try:
+                    await player.stop()
+                except Exception:
+                    log.exception("Failed to stop stuck radio player in guild %s", guild_id)
+            self._signal_radio(guild_id, track, check_track=True)
             return
-        self._signal_guild(guild_id)
+        if session is not None and self._is_late_end_for_old_track(session, track):
+            log.debug("Ignoring late track stuck event for old track in guild %s", guild_id)
+            return
+        token: int | None = None
+        if session is not None:
+            token = session.active_playback_token or None
+            session.last_end_reason = "stuck"
+            self._suppress_stopped_track(session, extra_track=track, token=token)
+        if player is not None:
+            try:
+                await player.stop()
+            except Exception:
+                log.exception("Failed to stop stuck player in guild %s", guild_id)
+        self._signal_guild(guild_id, token=token)
 
     @commands.Cog.listener()
     async def on_wavelink_websocket_closed(self, payload: wavelink.WebsocketClosedEventPayload):
@@ -2505,6 +2944,454 @@ class Music(Cog):
         if self._signal_radio(guild_id):
             return
         self._signal_guild(guild_id)
+
+    def _affected_guilds_for_node(
+        self,
+        node,
+        *,
+        extra_players=(),
+    ) -> dict[int, tuple[discord.Guild | None, wavelink.Player | None]]:
+        """Map guild_id -> (guild, player) for players attached to `node`."""
+        affected: dict[int, tuple[discord.Guild | None, wavelink.Player | None]] = {}
+        node_id = getattr(node, "identifier", None)
+
+        def _matches_node(player) -> bool:
+            if node is None:
+                return True
+            pnode = getattr(player, "node", None)
+            if pnode is None:
+                return True
+            if pnode is node:
+                return True
+            if node_id is not None and getattr(pnode, "identifier", None) == node_id:
+                return True
+            return False
+
+        def _add_player(player, fallback_gid: int | None = None) -> None:
+            guild = getattr(player, "guild", None)
+            gid = getattr(guild, "id", None) if guild is not None else fallback_gid
+            if gid is None:
+                return
+            if guild is None:
+                bot = getattr(self, "bot", None)
+                get_guild = getattr(bot, "get_guild", None)
+                if callable(get_guild):
+                    guild = get_guild(gid)
+            affected[gid] = (guild, player)
+
+        for player in extra_players or ():
+            _add_player(player)
+
+        node_players = getattr(node, "players", None) or {}
+        if isinstance(node_players, dict):
+            for gid, player in list(node_players.items()):
+                _add_player(player, fallback_gid=gid)
+
+        bot = getattr(self, "bot", None)
+        for vc in list(getattr(bot, "voice_clients", ()) or ()):
+            if isinstance(vc, wavelink.Player) and _matches_node(vc):
+                _add_player(vc)
+
+        for gid, session in list(self._sessions.items()):
+            if gid in affected:
+                continue
+            active = (
+                (session.radio is not None and not session.radio.stopping)
+                or session.current_entry is not None
+                or session.resume_entry is not None
+                or session.running
+                or not session.music_queue.empty()
+                or (session.repeat_enabled and session.repeated_entry is not None)
+            )
+            if not active:
+                continue
+            guild = None
+            get_guild = getattr(bot, "get_guild", None) if bot is not None else None
+            if callable(get_guild):
+                guild = get_guild(gid)
+            if guild is None and session.radio is not None:
+                guild = getattr(session.radio.ctx, "guild", None)
+            if guild is None:
+                active_entry = session.current_entry or session.resume_entry
+                if active_entry is not None:
+                    guild = getattr(active_entry.ctx, "guild", None)
+            player = self._get_player(guild) if guild is not None else None
+            if player is not None and not _matches_node(player):
+                continue
+            affected[gid] = (guild, player)
+
+        return affected
+
+    def _snapshot_guild_recovery(
+        self,
+        guild_id: int,
+        guild: discord.Guild | None,
+        player: wavelink.Player | None,
+    ) -> _NodeRecovery | None:
+        session = self._sessions.get(guild_id)
+        channel = getattr(player, "channel", None) if player is not None else None
+        if channel is None and guild is not None:
+            me = getattr(guild, "me", None)
+            channel = getattr(getattr(me, "voice", None), "channel", None)
+
+        if session is not None and session.radio is not None and not session.radio.stopping:
+            radio = session.radio
+            resolved_guild = guild or getattr(radio.ctx, "guild", None)
+            if resolved_guild is not None and channel is not None:
+                return _NodeRecovery(
+                    guild=resolved_guild,
+                    channel=channel,
+                    mode="radio",
+                    generation=session.mode_generation,
+                    radio_station=radio.station,
+                    radio_ctx=radio.ctx,
+                    radio_track=radio.track,
+                )
+            return None
+
+        if session is not None:
+            active_entry = session.current_entry or session.resume_entry
+            if (
+                active_entry is not None
+                or session.running
+                or not session.music_queue.empty()
+                or (session.repeat_enabled and session.repeated_entry is not None)
+            ):
+                resolved_guild = guild or (
+                    getattr(active_entry.ctx, "guild", None)
+                    if active_entry is not None
+                    else None
+                )
+                if resolved_guild is not None and channel is not None:
+                    return _NodeRecovery(
+                        guild=resolved_guild,
+                        channel=channel,
+                        mode="queue",
+                        generation=session.mode_generation,
+                        current_entry=active_entry,
+                        active_lavalink_track=(
+                            session.active_lavalink_track or session.resume_lavalink_track
+                        ),
+                    )
+                return None
+
+        if guild is not None and channel is not None:
+            gen = session.mode_generation if session is not None else 0
+            return _NodeRecovery(
+                guild=guild,
+                channel=channel,
+                mode="idle",
+                generation=gen,
+            )
+        return None
+
+    def _handle_node_lost(self, node, *, extra_players=()) -> None:
+        """Record affected guilds and wake any waiting radio/queue tasks."""
+        affected = self._affected_guilds_for_node(node, extra_players=extra_players)
+        for gid, (guild, player) in affected.items():
+            try:
+                session = self._session(gid)
+                if session.pending_node_recovery is None:
+                    session.pending_node_recovery = self._snapshot_guild_recovery(gid, guild, player)
+                session.node_disconnected = True
+                radio = session.radio
+                if radio is not None:
+                    radio.disconnect_on_exit = False
+                    radio.stream_ended.set()
+                    radio.stop_event.set()
+                    radio.resume_event.set()
+                session.next_song.set()
+                session.queue_ready.set()
+            except Exception:
+                log.exception("Failed handling node loss for guild %s", gid)
+
+    async def _cancel_and_await_player_task(self, session: GuildSession) -> None:
+        """Ensure any exiting queue task has stopped before node recovery proceeds."""
+        async with session.lock:
+            task = session.task
+        current = asyncio.current_task()
+        if task is None or task is current or task.done():
+            return
+        session.next_song.set()
+        session.queue_ready.set()
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            log.exception("Old music player task failed during recovery in guild %s", session.guild_id)
+
+    async def _cancel_and_await_radio_task(self, session: GuildSession) -> None:
+        """Ensure any exiting radio task has stopped without bumping mode_generation."""
+        async with session.lock:
+            radio = session.radio
+            if radio is None:
+                return
+            radio.disconnect_on_exit = False
+            radio.stopping = True
+            radio.stop_event.set()
+            radio.stream_ended.set()
+            radio.resume_event.set()
+            task = radio.task
+            session.radio = None
+        current = asyncio.current_task()
+        if task is not None and task is not current and not task.done():
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("Old radio task failed during recovery in guild %s", session.guild_id)
+
+    async def _resume_guild_player(self, guild_id: int, recovery: _NodeRecovery) -> bool:
+        """Re-attach queue or radio after on_wavelink_node_ready(resumed=True).
+
+        Returns True when handled without dropping voice, or False to fall through
+        to `_recover_guild_player`.
+        """
+        session = self._session(guild_id)
+        guild = recovery.guild
+        if guild is None:
+            session.node_disconnected = False
+            return True
+
+        invalidate_idle_entry: MusicEntry | None = None
+        async with session.mode_lock:
+            if session.mode_generation != recovery.generation:
+                session.node_disconnected = False
+                log.info("Skipping node resume for guild %s; mode changed", guild_id)
+                return True
+
+            if recovery.mode == "idle":
+                session.node_disconnected = False
+                return True
+
+            if recovery.mode == "queue":
+                await self._cancel_and_await_player_task(session)
+                player = self._get_player(guild)
+                if player is None or self._needs_reconnect(guild, player):
+                    return False
+                still_playing = bool(
+                    getattr(player, "playing", False) or getattr(player, "paused", False)
+                )
+                async with session.lock:
+                    session.node_disconnected = False
+                    if not session.halt:
+                        if still_playing and recovery.current_entry is not None:
+                            session.resume_entry = recovery.current_entry
+                            session.resume_lavalink_track = recovery.active_lavalink_track
+                            self._ensure_player_task(session)
+                        else:
+                            session.resume_entry = None
+                            session.resume_lavalink_track = None
+                            has_work = not session.music_queue.empty() or (
+                                session.repeat_enabled and session.repeated_entry is not None
+                            )
+                            if has_work:
+                                self._ensure_player_task(session)
+                            elif recovery.current_entry is not None:
+                                invalidate_idle_entry = recovery.current_entry
+                if invalidate_idle_entry is not None:
+                    await self.invalidate_current_np(guild_id, invalidate_idle_entry)
+                    await self.refresh_music_presence()
+                return True
+
+            if recovery.mode == "radio":
+                await self._cancel_and_await_radio_task(session)
+                player = self._get_player(guild)
+                still_playing = (
+                    player is not None
+                    and not self._needs_reconnect(guild, player)
+                    and bool(getattr(player, "playing", False) or getattr(player, "paused", False))
+                )
+                if (
+                    still_playing
+                    and recovery.radio_station is not None
+                    and recovery.radio_ctx is not None
+                ):
+                    idle_seconds = radio_idle_seconds_for(_guild_config(guild.id))
+                    radio = RadioState(
+                        recovery.radio_station,
+                        recovery.radio_ctx,
+                        idle_seconds=idle_seconds,
+                    )
+                    radio.track = recovery.radio_track or getattr(player, "current", None)
+                    radio.started = True
+                    radio.card_shown = True
+                    radio.stream_ended.clear()
+                    async with session.lock:
+                        session.node_disconnected = False
+                        session.radio = radio
+                    radio.task = asyncio.create_task(
+                        self._run_radio(session, radio, already_playing=True),
+                        name=f"pooperscooper-radio-{session.guild_id}",
+                    )
+                    return True
+                return False
+
+            session.node_disconnected = False
+            return True
+
+    async def _resume_after_node_ready(self, node) -> None:
+        pending: dict[int, _NodeRecovery] = {}
+        for gid, session in list(self._sessions.items()):
+            if session.pending_node_recovery is not None:
+                pending[gid] = session.pending_node_recovery
+                session.pending_node_recovery = None
+            else:
+                session.node_disconnected = False
+
+        for gid, recovery in pending.items():
+            try:
+                handled = await self._resume_guild_player(gid, recovery)
+                if not handled:
+                    await self._recover_guild_player(gid, recovery)
+            except Exception:
+                session = self._sessions.get(gid)
+                if session is not None:
+                    session.node_disconnected = False
+                log.exception("Failed resuming player for guild %s after node ready", gid)
+
+    async def _recover_guild_player(self, guild_id: int, recovery: _NodeRecovery) -> None:
+        """Drop stale voice client, reconnect to the same channel, and resume playback."""
+        session = self._session(guild_id)
+        guild = recovery.guild
+        channel = recovery.channel
+        if guild is None or channel is None:
+            session.node_disconnected = False
+            return
+
+        radio_station: RadioStation | None = None
+        radio_ctx = None
+        recovery_gen = recovery.generation
+
+        async with session.mode_lock:
+            if session.mode_generation != recovery.generation:
+                session.node_disconnected = False
+                log.info("Skipping node recovery for guild %s; mode changed", guild_id)
+                return
+
+            if session.radio is not None:
+                await self._stop_radio(guild, disconnect=False)
+                recovery_gen = session.mode_generation
+
+            await self._cancel_and_await_player_task(session)
+
+            await self._drop_voice_client(guild)
+            try:
+                player = await channel.connect(
+                    cls=ScooperPlayer,
+                    self_deaf=True,
+                    self_mute=False,
+                )
+            except Exception:
+                session.node_disconnected = False
+                log.exception(
+                    "Failed to reconnect voice channel in guild %s after Lavalink node ready",
+                    guild_id,
+                )
+                return
+
+            if player is None:
+                session.node_disconnected = False
+                return
+            await self._apply_volume(player, session)
+
+            if recovery.mode == "queue":
+                async with session.lock:
+                    session.node_disconnected = False
+                    if not session.halt:
+                        has_work = not session.music_queue.empty() or (
+                            session.repeat_enabled and session.repeated_entry is not None
+                        )
+                        if not has_work and recovery.current_entry is not None:
+                            session.put(recovery.current_entry)
+                            has_work = True
+                        if has_work:
+                            self._ensure_player_task(session)
+                return
+
+            session.node_disconnected = False
+            if recovery.mode == "radio":
+                radio_station = recovery.radio_station
+                radio_ctx = recovery.radio_ctx
+
+        if radio_station is not None and radio_ctx is not None:
+            await self._start_radio(
+                radio_ctx,
+                radio_station,
+                entry_ctx=radio_ctx,
+                expected_generation=recovery_gen,
+            )
+
+    async def _recover_after_node_ready(self, node) -> None:
+        to_recover: dict[int, _NodeRecovery] = {}
+        for gid, session in list(self._sessions.items()):
+            if session.pending_node_recovery is not None:
+                to_recover[gid] = session.pending_node_recovery
+                session.pending_node_recovery = None
+
+        for gid, (guild, player) in self._affected_guilds_for_node(node).items():
+            if gid in to_recover:
+                continue
+            snapshot = self._snapshot_guild_recovery(gid, guild, player)
+            if snapshot is not None:
+                to_recover[gid] = snapshot
+
+        for gid, session in list(self._sessions.items()):
+            if gid not in to_recover:
+                session.node_disconnected = False
+
+        for gid, recovery in to_recover.items():
+            try:
+                await self._recover_guild_player(gid, recovery)
+            except Exception:
+                session = self._sessions.get(gid)
+                if session is not None:
+                    session.node_disconnected = False
+                log.exception("Failed recovering player for guild %s after node ready", gid)
+
+    @commands.Cog.listener()
+    async def on_wavelink_node_disconnected(self, payload: wavelink.NodeDisconnectedEventPayload) -> None:
+        try:
+            if getattr(self, "_unloading", False):
+                return
+            node = getattr(payload, "node", None)
+            log.warning("Wavelink node disconnected: %r", node)
+            self._handle_node_lost(node)
+        except Exception:
+            log.exception("Error in on_wavelink_node_disconnected")
+
+    @commands.Cog.listener()
+    async def on_wavelink_node_closed(
+        self,
+        node: wavelink.Node,
+        disconnected: list[wavelink.Player] | None = None,
+    ) -> None:
+        try:
+            if getattr(self, "_unloading", False):
+                return
+            log.warning("Wavelink node closed: %r (%d players)", node, len(disconnected or ()))
+            self._handle_node_lost(node, extra_players=disconnected or ())
+        except Exception:
+            log.exception("Error in on_wavelink_node_closed")
+
+    @commands.Cog.listener()
+    async def on_wavelink_node_ready(self, payload: wavelink.NodeReadyEventPayload) -> None:
+        try:
+            if getattr(self, "_unloading", False):
+                return
+            node = getattr(payload, "node", None)
+            resumed = bool(getattr(payload, "resumed", False))
+            log.info("Wavelink node ready: %r (resumed=%s)", node, resumed)
+            if resumed:
+                await self._resume_after_node_ready(node)
+                return
+            await self._recover_after_node_ready(node)
+        except Exception:
+            log.exception("Error in on_wavelink_node_ready")
 
     def _ensure_player_task(self, session: GuildSession) -> None:
         """Start this server's player. Caller holds session.lock."""
@@ -2526,152 +3413,337 @@ class Music(Cog):
             session.running = False
             session.halt = False
             session.current_entry = None
+            session.active_playback_token = 0
+            session.active_lavalink_track = None
             session.task = None
             pending = not session.music_queue.empty() or (
                 session.repeat_enabled and session.repeated_entry is not None
             )
             cancelling = current is not None and current.cancelling()
-            if pending and not cancelling:
+            if pending and not cancelling and not session.node_disconnected:
                 self._ensure_player_task(session)
-            elif not cancelling:
+            elif not cancelling and not session.node_disconnected:
                 log.info("Music queue empty in guild %s", session.guild_id)
-            went_idle = not pending and not cancelling
+            went_idle = not pending and not cancelling and not session.node_disconnected
         if went_idle:
             await self.refresh_music_presence()
+
+    async def _notify_repeated_track_failure(self, entry: MusicEntry, *, mode: str) -> None:
+        title = _plain(getattr(entry.track, "title", None) or "Unknown track")
+        if mode == "repeat":
+            action = "Disabled Repeat so playback doesn't keep retrying it."
+        else:
+            action = "Removed it from the loop so playback doesn't keep retrying it."
+        embed = discord.Embed(
+            title="Stopped retrying track",
+            description=(
+                f"**{title}** failed {TRACK_CONSECUTIVE_FAILURE_CAP} times in a row. "
+                f"{action}"
+            ),
+            colour=discord.Colour.red(),
+        )
+        try:
+            await entry.ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
+        except discord.HTTPException:
+            log.warning("Could not send repeated failure notice for %r", title)
 
     async def _run_guild_player(self, session: GuildSession) -> None:
         """Play this server's queue until it is idle or the cog is unloaded."""
         try:
             while True:
+                resumed_track = False
+                play_started_at: float | None = None
                 async with session.lock:
-                    repeating = session.repeat_enabled and session.repeated_entry is not None
-                    if session.music_queue.empty() and not repeating:
-                        return
-
-                entry = await self._get_entry(session)
-                async with session.lock:
-                    if session.halt:
-                        session.halt = False
-                        session.current_entry = None
-                        abandoned = True
-                    else:
-                        session.current_entry = entry
-                        abandoned = False
-                if abandoned:
-                    await self.invalidate_current_np(session.guild_id, entry)
-                    continue
-
-                if not await self._ensure_connected_for_entry(session, entry):
-                    await self._give_up_session(session, entry, "I couldn't join a voice channel, so I cleared the queue.")
-                    continue
-
-                if await self._alone_in_channel(session, entry):
-                    await self.invalidate_current_np(session.guild_id, entry)
-                    continue
-
-                player = self._get_player(entry.ctx.guild)
-                if not player:
-                    log.error("No Wavelink player for guild %s", session.guild_id)
-                    await self._give_up_session(session, entry, "Playback stopped because the voice connection dropped.")
-                    continue
-
-                async with session.lock:
-                    if session.halt:
-                        session.halt = False
-                        session.current_entry = None
-                        stopped = True
-                    else:
-                        stopped = False
-                if stopped:
-                    await self.invalidate_current_np(session.guild_id, entry)
-                    continue
-
-                requeued = False
-                try:
+                    pending_resume = session.resume_entry
+                    pending_resume_lavalink = session.resume_lavalink_track
+                    session.resume_entry = None
+                    session.resume_lavalink_track = None
+                if pending_resume is not None:
+                    entry = pending_resume
+                    lavalink_track = pending_resume_lavalink
+                    resumed_track = True
+                    requeued = bool(session.loop_enabled and not session.repeat_enabled)
+                    player = self._get_player(entry.ctx.guild)
+                    if player is None or self._voice_is_dead(entry.ctx.guild, player):
+                        async with session.lock:
+                            if session.node_disconnected:
+                                return
+                        continue
                     async with session.lock:
+                        if session.node_disconnected:
+                            return
                         if session.halt:
                             session.halt = False
                             session.current_entry = None
                             stopped = True
                         else:
                             stopped = False
-                            if session.loop_enabled and not session.repeat_enabled:
-                                session.put(entry)
-                                requeued = True
-                    if stopped:
-                        await self.invalidate_current_np(session.guild_id, entry)
-                        continue
-                    await self.present_now_playing(entry, session=session)
-                    # Drop a stale end, then read halt. Stop sets next_song and
-                    # halt together, so a stop during the card edit is still
-                    # visible on the lock below.
-                    session.next_song.clear()
-                    async with session.lock:
-                        if session.halt:
-                            session.halt = False
-                            session.current_entry = None
-                            stopped = True
-                        else:
-                            stopped = False
-                    if stopped:
-                        if requeued:
-                            async with session.lock:
-                                _discard_queued(session, entry)
-                        await self.invalidate_current_np(session.guild_id, entry)
-                        continue
-                    await self._apply_volume(player, session)
-                    # Omit volume. Passing it resets a !volume the listener just set.
-                    await player.play(entry.track)
-                    async with session.lock:
-                        # A late end from the track we just replaced can land
-                        # during play(). Drop it when this track is actually up.
-                        # Halt stays latched so stop still wakes the wait.
-                        if not session.halt and stale_end_during_startup(
-                            event_is_set=session.next_song.is_set(),
-                            started_track_is_playing=started_track_is_playing(player, entry.track),
-                        ):
+                            session.current_entry = entry
+                            session.playback_token += 1
+                            token = session.playback_token
+                            session.active_playback_token = token
+                            session.signaled_playback_token = 0
+                            session.active_lavalink_track = (
+                                lavalink_track or getattr(player, "current", None)
+                            )
+                            session.last_end_reason = None
+                            session.had_track_exception = False
+                            session.user_skipped = False
+                            session.last_play_elapsed = 0.0
+                            session.resumed_from_pause = False
+                            session.suppressed_load_failed_track = None
+                            session.suppressed_load_failed_token = 0
+                            session.suppressed_stopped_tracks = ()
+                            session.suppressed_stopped_token = 0
                             session.next_song.clear()
-                        if session.repeat_enabled:
-                            session.repeated_entry = entry
-                            if requeued:
-                                _discard_queued(session, entry)
-                    await self.refresh_music_presence()
-                    async with session.lock:
-                        # halt is set before the status is cleared. This read
-                        # and the schedule below do not await, so stop cannot
-                        # land between them.
-                        publish_status = not session.halt
-                    channel = getattr(player, "channel", None)
-                    if publish_status and channel is not None:
-                        self._schedule_voice_status(channel, entry.track)
-                except Exception as e:
-                    async with session.lock:
-                        stopped = session.halt
-                        if stopped:
-                            session.halt = False
-                        session.repeated_entry = None
-                        session.current_entry = None
-                        if requeued:
-                            _discard_queued(session, entry)
                     if stopped:
                         await self.invalidate_current_np(session.guild_id, entry)
-                        await self.refresh_music_presence()
                         continue
-                    log.error("Unexpected error while playing %s: %s", entry.track.uri, e)
-                    await self.error_playing_embed(entry)
-                    if not self._playback_will_continue(session):
-                        await self.invalidate_current_np(session.guild_id, entry)
-                        await self.refresh_music_presence()
-                    continue
+                    if not (getattr(player, "playing", False) or getattr(player, "paused", False)):
+                        async with session.lock:
+                            self._retire_active_track_locked(session, entry)
+                            session.current_entry = None
+                        if not self._playback_will_continue(session):
+                            await self.invalidate_current_np(session.guild_id, entry)
+                        continue
+                else:
+                    async with session.lock:
+                        if session.node_disconnected:
+                            return
+                        repeating = session.repeat_enabled and session.repeated_entry is not None
+                        if session.music_queue.empty() and not repeating:
+                            return
 
-                await self._wait_for_track_end(session, entry, player)
+                    entry = await self._get_entry(session)
+                    async with session.lock:
+                        if session.node_disconnected:
+                            return
+                        if session.halt:
+                            session.halt = False
+                            session.current_entry = None
+                            abandoned = True
+                        else:
+                            session.current_entry = entry
+                            abandoned = False
+                    if abandoned:
+                        await self.invalidate_current_np(session.guild_id, entry)
+                        continue
+
+                    if not await self._ensure_connected_for_entry(session, entry):
+                        if session.node_disconnected:
+                            return
+                        await self._give_up_session(session, entry, "I couldn't join a voice channel, so I cleared the queue.")
+                        continue
+
+                    if await self._alone_in_channel(session, entry):
+                        await self.invalidate_current_np(session.guild_id, entry)
+                        continue
+
+                    player = self._get_player(entry.ctx.guild)
+                    if not player:
+                        if session.node_disconnected:
+                            return
+                        log.error("No Wavelink player for guild %s", session.guild_id)
+                        await self._give_up_session(session, entry, "Playback stopped because the voice connection dropped.")
+                        continue
+
+                    async with session.lock:
+                        if session.node_disconnected:
+                            return
+                        if session.halt:
+                            session.halt = False
+                            session.current_entry = None
+                            stopped = True
+                        else:
+                            stopped = False
+                    if stopped:
+                        await self.invalidate_current_np(session.guild_id, entry)
+                        continue
+
+                    requeued = False
+                    token = 0
+                    try:
+                        async with session.lock:
+                            if session.node_disconnected:
+                                return
+                            if session.halt:
+                                session.halt = False
+                                session.current_entry = None
+                                stopped = True
+                            else:
+                                stopped = False
+                                if session.loop_enabled and not session.repeat_enabled:
+                                    session.put(entry)
+                                    requeued = True
+                        if stopped:
+                            await self.invalidate_current_np(session.guild_id, entry)
+                            continue
+                        await self.present_now_playing(entry, session=session)
+                        # Drop a stale end, then read halt / node_disconnected. Stop sets
+                        # next_song and halt together, so a stop or node drop during the card
+                        # edit is still visible on the lock below.
+                        async with session.lock:
+                            node_lost = session.node_disconnected
+                            if session.halt or node_lost:
+                                if session.halt:
+                                    session.halt = False
+                                session.current_entry = None
+                                stopped = True
+                            else:
+                                stopped = False
+                                session.playback_token += 1
+                                token = session.playback_token
+                                session.active_playback_token = token
+                                session.signaled_playback_token = 0
+                                session.active_lavalink_track = None
+                                session.last_end_reason = None
+                                session.had_track_exception = False
+                                session.user_skipped = False
+                                session.last_play_elapsed = 0.0
+                                session.resumed_from_pause = False
+                                session.suppressed_load_failed_track = None
+                                session.suppressed_load_failed_token = 0
+                                session.suppressed_stopped_tracks = ()
+                                session.suppressed_stopped_token = 0
+                                session.next_song.clear()
+                        if stopped:
+                            if requeued and not node_lost:
+                                async with session.lock:
+                                    _discard_queued(session, entry)
+                            if node_lost:
+                                return
+                            await self.invalidate_current_np(session.guild_id, entry)
+                            continue
+                        await self._apply_volume(player, session)
+                        play_started_at = self._clock()
+                        # Omit volume. Passing it resets a !volume the listener just set.
+                        await player.play(entry.track)
+                        async with session.lock:
+                            # A late end from the track we just replaced can land
+                            # during play(). Drop it when this track is actually up.
+                            # Halt and user_skipped stay latched so stop/skip still wake the wait.
+                            if (
+                                not session.halt
+                                and not session.user_skipped
+                                and not session.had_track_exception
+                                and session.last_end_reason != "loadFailed"
+                                and stale_end_during_startup(
+                                    event_is_set=session.next_song.is_set(),
+                                    started_track_is_playing=started_track_is_playing(player, entry.track),
+                                )
+                            ):
+                                session.next_song.clear()
+                                if session.signaled_playback_token == token:
+                                    session.signaled_playback_token = 0
+                            if session.repeat_enabled:
+                                session.repeated_entry = entry
+                                if requeued:
+                                    _discard_queued(session, entry)
+                                    requeued = False
+                        await self.refresh_music_presence()
+                        async with session.lock:
+                            # halt is set before the status is cleared. This read
+                            # and the schedule below do not await, so stop cannot
+                            # land between them.
+                            publish_status = not session.halt and not session.node_disconnected
+                        channel = getattr(player, "channel", None)
+                        if publish_status and channel is not None:
+                            self._schedule_voice_status(channel, entry.track)
+                    except Exception as e:
+                        async with session.lock:
+                            stopped = session.halt
+                            node_lost = session.node_disconnected
+                            if stopped:
+                                session.halt = False
+                            if not node_lost:
+                                session.repeated_entry = None
+                            session.current_entry = None
+                            self._retire_active_track_locked(session, entry)
+                            if requeued and not node_lost:
+                                _discard_queued(session, entry)
+                        if node_lost:
+                            return
+                        if stopped:
+                            await self.invalidate_current_np(session.guild_id, entry)
+                            await self.refresh_music_presence()
+                            continue
+                        log.error("Unexpected error while playing %s: %s", entry.track.uri, e)
+                        await self.error_playing_embed(entry)
+                        if not self._playback_will_continue(session):
+                            await self.invalidate_current_np(session.guild_id, entry)
+                            await self.refresh_music_presence()
+                        continue
+
+                await self._wait_for_track_end(
+                    session,
+                    entry,
+                    player,
+                    play_started_at=play_started_at,
+                )
+                backoff_delay = 0.0
+                failure_notice_reason: str | None = None
                 async with session.lock:
                     stopped = session.halt
+                    node_lost = session.node_disconnected
                     if stopped:
                         session.halt = False
+                    end_reason = session.last_end_reason
+                    had_exception = session.had_track_exception
+                    user_skipped = session.user_skipped
+                    played_for = session.last_play_elapsed
+                    self._retire_active_track_locked(session, entry)
                     session.current_entry = None
+
+                    if not stopped and not node_lost:
+                        length_ms = getattr(entry.track, "length", None)
+                        rapid_end = (
+                            not resumed_track
+                            and not (end_reason == "finished" and session.resumed_from_pause)
+                            and is_rapid_track_failure(
+                                end_reason=end_reason,
+                                played_for=played_for,
+                                length_ms=length_ms,
+                                user_skipped=user_skipped,
+                            )
+                        )
+                        failed = not user_skipped and (
+                            end_reason == "loadFailed" or had_exception or rapid_end
+                        )
+                        entry_key = track_identity(entry.track) or id(entry.track)
+                        will_replay = session.repeat_enabled or requeued
+                        if failed and will_replay:
+                            failures = session.track_failure_counts.get(entry_key, 0) + 1
+                            session.track_failure_counts[entry_key] = failures
+                            if failures >= TRACK_CONSECUTIVE_FAILURE_CAP:
+                                disabled_repeat = False
+                                dropped_loop = False
+                                if session.repeat_enabled:
+                                    session.repeat_enabled = False
+                                    session.repeated_entry = None
+                                    disabled_repeat = True
+                                if requeued:
+                                    _discard_queued(session, entry)
+                                    dropped_loop = True
+                                session.track_failure_counts.pop(entry_key, None)
+                                if dropped_loop and session.music_queue.empty():
+                                    session.loop_enabled = False
+                                if disabled_repeat:
+                                    failure_notice_reason = "repeat"
+                                elif dropped_loop:
+                                    failure_notice_reason = "loop"
+                            else:
+                                backoff_delay = TRACK_FAILURE_BACKOFF_SECONDS * failures
+                        else:
+                            session.track_failure_counts.pop(entry_key, None)
+
+                if node_lost:
+                    return
+                if failure_notice_reason is not None:
+                    await self._notify_repeated_track_failure(entry, mode=failure_notice_reason)
                 if stopped or not self._playback_will_continue(session):
                     await self.invalidate_current_np(session.guild_id, entry)
+                elif backoff_delay > 0:
+                    await self._sleep(backoff_delay)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -2736,52 +3808,64 @@ class Music(Cog):
     async def _stop_session(self, guild: discord.Guild) -> None:
         """Stop one server: clear its queue/radio and modes, and leave voice if audio is up."""
         session = self._session(guild.id)
-        if session.radio is not None:
+        async with session.mode_lock:
+            session.mode_generation += 1
+            session.pending_node_recovery = None
+            session.resume_entry = None
+            session.resume_lavalink_track = None
+            session.node_disconnected = False
+            if session.radio is not None:
+                async with session.lock:
+                    session.reset_modes()
+                    session.drain()
+                    session.alone_notice_sent = False
+                await self._stop_radio(guild, disconnect=True)
+                return
             async with session.lock:
                 session.reset_modes()
                 session.drain()
                 session.alone_notice_sent = False
-            await self._stop_radio(guild, disconnect=True)
-            return
-        async with session.lock:
-            session.reset_modes()
-            session.drain()
-            session.alone_notice_sent = False
-            in_flight = session.current_entry is not None
-            session.halt = in_flight
-            session.queue_ready.set()
-        session.next_song.set()
-        player = self._get_player(guild)
-        channel = getattr(player, "channel", None) if player is not None else None
-        if channel is None:
-            voice_client = getattr(guild, "voice_client", None)
-            channel = getattr(voice_client, "channel", None)
-        await self._clear_voice_status(channel)
-        if player is not None and (in_flight or player.playing or player.paused):
-            try:
-                player.queue.clear()
-            except Exception:
-                log.exception("Failed to clear the Lavalink queue in guild %s", guild.id)
-            try:
-                await player.disconnect()
-            except Exception:
-                log.exception("Failed to disconnect player in guild %s", guild.id)
-        await self.invalidate_current_np(guild.id)
-        await self.refresh_music_presence()
+                in_flight = session.current_entry is not None
+                session.halt = in_flight
+                session.queue_ready.set()
+            session.next_song.set()
+            player = self._get_player(guild)
+            channel = getattr(player, "channel", None) if player is not None else None
+            if channel is None:
+                voice_client = getattr(guild, "voice_client", None)
+                channel = getattr(voice_client, "channel", None)
+            await self._clear_voice_status(channel)
+            if player is not None and (in_flight or player.playing or player.paused):
+                try:
+                    player.queue.clear()
+                except Exception:
+                    log.exception("Failed to clear the Lavalink queue in guild %s", guild.id)
+                try:
+                    await player.disconnect()
+                except Exception:
+                    log.exception("Failed to disconnect player in guild %s", guild.id)
+            await self.invalidate_current_np(guild.id)
+            await self.refresh_music_presence()
 
     async def _abandon_voice(self, guild: discord.Guild) -> None:
         """The channel is empty or Discord dropped the session. Stop this server only."""
         session = self._sessions.get(guild.id)
-        if session is not None and session.radio is not None:
-            await self._stop_radio(guild, disconnect=False)
         if session is not None:
-            async with session.lock:
-                session.reset_modes()
-                session.drain()
-                session.alone_notice_sent = False
-                session.halt = session.current_entry is not None
-                session.queue_ready.set()
-            session.next_song.set()
+            async with session.mode_lock:
+                session.mode_generation += 1
+                session.pending_node_recovery = None
+                session.resume_entry = None
+                session.resume_lavalink_track = None
+                session.node_disconnected = False
+                if session.radio is not None:
+                    await self._stop_radio(guild, disconnect=False)
+                async with session.lock:
+                    session.reset_modes()
+                    session.drain()
+                    session.alone_notice_sent = False
+                    session.halt = session.current_entry is not None
+                    session.queue_ready.set()
+                session.next_song.set()
         await self._drop_voice_client(guild)
         await self.invalidate_current_np(guild.id)
         await self.refresh_music_presence()
@@ -2895,10 +3979,22 @@ class Music(Cog):
         The queue also listens for the stopped event. Setting the signal here
         means a skip does not sit silent until that song's original time runs out.
         """
+        session = self._sessions.get(guild.id)
         player = self._get_player(guild)
-        if player and (player.playing or player.paused):
-            await player.skip(force=True)
-        self._signal_guild(guild.id)
+        token: int | None = None
+        if session is not None:
+            token = session.active_playback_token or None
+            session.user_skipped = True
+            self._suppress_stopped_track(
+                session,
+                extra_track=getattr(player, "current", None),
+                token=token,
+            )
+        try:
+            if player and (player.playing or player.paused):
+                await player.skip(force=True)
+        finally:
+            self._signal_guild(guild.id, token=token)
 
     async def _button_skip(self, interaction):
         if self._radio_active(interaction.guild.id):
@@ -2930,6 +4026,9 @@ class Music(Cog):
         player = self._get_player(interaction.guild)
         if player and player.paused:
             await player.pause(False)
+            session = self._sessions.get(interaction.guild.id)
+            if session is not None and session.radio is not None:
+                session.radio.resume_event.set()
             await interaction.response.defer()
         else:
             await interaction.response.send_message("Player is not paused.", ephemeral=True)
@@ -3025,9 +4124,9 @@ class Music(Cog):
             return
         if picked is not None:
             shown = linked_track_title(picked.title, picked.uri)
-            await self._play(ctx, shown, entry_ctx=entry_ctx, picked=picked)
+            await self._play(ctx, shown, entry_ctx=entry_ctx, picked=picked, interaction=interaction)
             return
-        await self._play(ctx, query, entry_ctx=entry_ctx)
+        await self._play(ctx, query, entry_ctx=entry_ctx, interaction=interaction)
 
     @play_slash.autocomplete("query")
     async def play_slash_autocomplete(
@@ -3062,6 +4161,7 @@ class Music(Cog):
             )
             return
 
+        session = self._session(ctx.guild.id)
         conflict_prompted = False
         if self._queue_active(ctx.guild):
             if not self._lavalink_ready():
@@ -3077,7 +4177,12 @@ class Music(Cog):
             )
             if not confirmed:
                 return
-            await self._stop_queue_for_radio(ctx.guild)
+            async with session.mode_lock:
+                if self._queue_active(ctx.guild):
+                    await self._stop_queue_for_radio(ctx.guild)
+                elif self._radio_active(ctx.guild.id):
+                    await self._stop_radio(ctx.guild, disconnect=False)
+                gen = session.mode_generation
         elif self._radio_active(ctx.guild.id):
             if not self._lavalink_ready():
                 await ctx.send("Lavalink is not connected. Bot owner: `!lavalink start`")
@@ -3085,19 +4190,39 @@ class Music(Cog):
             if hasattr(ctx.author, "voice") and (not ctx.author.voice or not ctx.author.voice.channel):
                 await ctx.send("You are not connected to a voice channel.")
                 return
-            await self._stop_radio(ctx.guild, disconnect=False)
+            async with session.mode_lock:
+                if self._radio_active(ctx.guild.id):
+                    await self._stop_radio(ctx.guild, disconnect=False)
+                elif self._queue_active(ctx.guild):
+                    await self._stop_queue_for_radio(ctx.guild)
+                gen = session.mode_generation
+        else:
+            gen = session.mode_generation
 
         try:
             await self._join_author_voice(ctx)
         except commands.CommandError:
             return
 
+        if (
+            session.mode_generation != gen
+            or self._queue_active(ctx.guild)
+            or self._radio_active(ctx.guild.id)
+        ):
+            await self._finish_aborted_interaction(ctx, interaction=interaction)
+            return
+
         entry_ctx = ChannelContext(ctx)
-        started = await self._start_radio(ctx, chosen, entry_ctx=entry_ctx)
+        started = await self._start_radio(
+            ctx,
+            chosen,
+            entry_ctx=entry_ctx,
+            expected_generation=gen,
+            interaction=interaction,
+        )
         if not started:
             return
 
-        session = self._session(ctx.guild.id)
         card_shown = bool(session.radio and session.radio.card_shown)
         if not card_shown:
             embed = discord.Embed(
@@ -3372,6 +4497,7 @@ class Music(Cog):
         *,
         entry_ctx=None,
         picked: wavelink.Playable | None = None,
+        interaction: discord.Interaction | None = None,
     ):
         if not self._lavalink_ready():
             embed = discord.Embed(
@@ -3382,6 +4508,8 @@ class Music(Cog):
             await ctx.send(embed=embed)
             return
 
+        session = self._session(ctx.guild.id)
+        gen = session.mode_generation
         if self._radio_active(ctx.guild.id):
             confirmed = await self._confirm_mode_switch(
                 ctx,
@@ -3389,10 +4517,17 @@ class Music(Cog):
             )
             if not confirmed:
                 return
-            if self._radio_active(ctx.guild.id):
-                await self._stop_radio(ctx.guild, disconnect=False)
+            async with session.mode_lock:
+                if self._radio_active(ctx.guild.id):
+                    await self._stop_radio(ctx.guild, disconnect=False)
+                gen = session.mode_generation
             if not await self._ensure_voice_after_mode_switch(ctx):
                 return
+            if session.mode_generation != gen or self._radio_active(ctx.guild.id):
+                await self._finish_aborted_interaction(ctx, interaction=interaction)
+                return
+
+        had_player = self._get_player(ctx.guild) is not None
 
         async with ctx.typing():
             if picked is not None:
@@ -3407,13 +4542,32 @@ class Music(Cog):
 
             queued = 0
             skipped = 0
-            if outcome.tracks:
-                if shuffle:
-                    random.shuffle(outcome.tracks)
-                if entry_ctx is None:
-                    queued, skipped = await self._enqueue(ctx, outcome.tracks)
-                else:
-                    queued, skipped = await self._enqueue(ctx, outcome.tracks, entry_ctx=entry_ctx)
+            aborted = False
+            async with session.mode_lock:
+                if session.mode_generation != gen or self._radio_active(ctx.guild.id):
+                    log.info(
+                        "Aborting play enqueue in guild %s; mode changed or stopped during resolve",
+                        ctx.guild.id,
+                    )
+                    aborted = True
+                elif had_player:
+                    current_player = self._get_player(ctx.guild)
+                    if current_player is None or self._voice_is_dead(ctx.guild, current_player):
+                        log.info(
+                            "Aborting play enqueue in guild %s; voice connection lost during resolve",
+                            ctx.guild.id,
+                        )
+                        aborted = True
+                if not aborted and outcome.tracks:
+                    if shuffle:
+                        random.shuffle(outcome.tracks)
+                    if entry_ctx is None:
+                        queued, skipped = await self._enqueue(ctx, outcome.tracks)
+                    else:
+                        queued, skipped = await self._enqueue(ctx, outcome.tracks, entry_ctx=entry_ctx)
+            if aborted:
+                await self._finish_aborted_interaction(ctx, interaction=interaction)
+                return
             notice = queue_result_copy(url, queued, skipped, outcome)
             colour = discord.Colour.red() if notice.error else discord.Colour.blue()
             embed = discord.Embed(
@@ -3509,6 +4663,9 @@ class Music(Cog):
         player = self._get_player(ctx.guild)
         if player and player.paused:
             await player.pause(False)
+            session = self._sessions.get(ctx.guild.id)
+            if session is not None and session.radio is not None:
+                session.radio.resume_event.set()
             await self._refresh_live_card(ctx.guild)
 
     @commands.command()
@@ -3590,14 +4747,30 @@ class Music(Cog):
                 log.exception("Failed to start Lavalink: %s", e)
 
         connected = await connect_lavalink_with_retry(self.bot, load_credentials())
+        if callable(getattr(server, "is_running", None)):
+            try:
+                await server.is_running()
+            except Exception:
+                log.exception("Failed to refresh Lavalink running state after bootstrap")
         if connected:
             log.info("Lavalink bootstrap finished; music is available.")
         else:
             log.warning("Lavalink bootstrap finished without a Wavelink connection; music is unavailable.")
 
+    async def _close_wavelink_pool(self) -> None:
+        from cogs.utils.lavalink_client import _eject_pool_nodes
+
+        try:
+            await _eject_pool_nodes()
+        except Exception:
+            log.exception("Failed to close/eject Wavelink pool nodes during unload")
+
     async def cog_unload(self):
-        self.idle_timeout.cancel()
-        cleanup = self._voice_status_cleanup_task
+        self._unloading = True
+        idle_loop = getattr(self, "idle_timeout", None)
+        if idle_loop is not None:
+            idle_loop.cancel()
+        cleanup = getattr(self, "_voice_status_cleanup_task", None)
         if cleanup is not None and not cleanup.done():
             cleanup.cancel()
             try:
@@ -3606,6 +4779,10 @@ class Music(Cog):
                 pass
         pending = []
         for session in list(self._sessions.values()):
+            session.pending_node_recovery = None
+            session.resume_entry = None
+            session.resume_lavalink_track = None
+            session.node_disconnected = False
             if session.task is not None and not session.task.done():
                 session.task.cancel()
                 pending.append(session.task)
@@ -3615,6 +4792,7 @@ class Music(Cog):
                 radio.stopping = True
                 radio.stop_event.set()
                 radio.stream_ended.set()
+                radio.resume_event.set()
                 if radio.task is not None and not radio.task.done():
                     radio.task.cancel()
                     pending.append(radio.task)
@@ -3627,13 +4805,28 @@ class Music(Cog):
             except Exception:
                 log.exception("Music player task failed during unload")
 
-        await self.shutdown_lavalink()
+        # 1. Invalidate and stop all NowPlayingView instances so dead cog refs are released.
+        self._ensure_np_state()
+        np_guilds = (
+            set(self.current_np_view)
+            | set(self.current_np_message)
+            | set(self.current_np_entry)
+        )
+        for gid in list(np_guilds):
+            try:
+                await self.invalidate_current_np(gid)
+            except Exception:
+                log.exception("Failed to invalidate now playing card in guild %s during unload", gid)
+            self._forget_np(gid)
 
-        pending_status = [task for task in list(self._voice_status_tasks) if not task.done()]
+        pending_status = [
+            task for task in list(getattr(self, "_voice_status_tasks", ()) or ()) if not task.done()
+        ]
         if pending_status:
             await asyncio.gather(*pending_status, return_exceptions=True)
 
-        for voice_client in list(self.bot.voice_clients):
+        # 2. Clear voice statuses and disconnect voice clients while Lavalink is still up.
+        for voice_client in list(getattr(self.bot, "voice_clients", ()) or ()):
             channel = getattr(voice_client, "channel", None)
             if channel is not None:
                 await self._clear_voice_status(channel)
@@ -3641,7 +4834,15 @@ class Music(Cog):
                 await voice_client.disconnect()
             except Exception:
                 pass
-        self.voice_status.uninstall()
+        voice_status = getattr(self, "voice_status", None)
+        if voice_status is not None:
+            voice_status.uninstall()
+
+        # 3. Close and eject Wavelink Pool nodes so reconnect loops don't outlive the cog.
+        await self._close_wavelink_pool()
+
+        # 4. Shut down Lavalink last.
+        await self.shutdown_lavalink()
         await self.refresh_music_presence(idle=True)
 
     @play.before_invoke

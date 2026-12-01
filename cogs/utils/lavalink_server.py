@@ -24,6 +24,7 @@ TEMPLATE_NAME = "application.yml.template"
 GENERATED_CONFIG_NAME = "application.yml"
 JAR_NAME = "Lavalink.jar"
 WRAPPER_NAME = "yt-dlp-wrapper.bat"
+_SUBPROCESS_TIMEOUT_SECONDS = 10
 
 
 @dataclass
@@ -223,6 +224,12 @@ def _lavalink_reachable(host: str, port: int) -> bool:
     return _lavalink_http_ready(host, port) or _port_listening(host, port)
 
 
+async def _lavalink_reachable_async(host: str, port: int) -> bool:
+    if await asyncio.to_thread(_lavalink_http_ready, host, port):
+        return True
+    return await asyncio.to_thread(_port_listening, host, port)
+
+
 def _subprocess_flags() -> int:
     return subprocess.CREATE_NO_WINDOW if sys.platform == "win32" else 0
 
@@ -248,12 +255,17 @@ def _pids_listening_on_port(port: int) -> set[int]:
     """Return PIDs bound to the given TCP listen port."""
     pids: set[int] = set()
     if sys.platform == "win32":
-        result = subprocess.run(
-            ["netstat", "-ano"],
-            capture_output=True,
-            text=True,
-            creationflags=_subprocess_flags(),
-        )
+        try:
+            result = subprocess.run(
+                ["netstat", "-ano"],
+                capture_output=True,
+                text=True,
+                creationflags=_subprocess_flags(),
+                timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            log.warning("Failed to run netstat while inspecting port %s: %s", port, exc)
+            return pids
         for line in result.stdout.splitlines():
             upper = line.upper()
             if "LISTENING" not in upper:
@@ -280,8 +292,9 @@ def _pids_listening_on_port(port: int) -> set[int]:
                 capture_output=True,
                 text=True,
                 creationflags=_subprocess_flags(),
+                timeout=_SUBPROCESS_TIMEOUT_SECONDS,
             )
-        except FileNotFoundError:
+        except (FileNotFoundError, subprocess.TimeoutExpired, OSError):
             continue
         if result.returncode != 0 and not result.stdout.strip():
             continue
@@ -301,12 +314,17 @@ def _kill_pid(pid: int) -> bool:
     if pid <= 0:
         return False
     if sys.platform == "win32":
-        result = subprocess.run(
-            ["taskkill", "/PID", str(pid), "/F"],
-            capture_output=True,
-            text=True,
-            creationflags=_subprocess_flags(),
-        )
+        try:
+            result = subprocess.run(
+                ["taskkill", "/PID", str(pid), "/F"],
+                capture_output=True,
+                text=True,
+                creationflags=_subprocess_flags(),
+                timeout=_SUBPROCESS_TIMEOUT_SECONDS,
+            )
+        except (subprocess.TimeoutExpired, OSError) as exc:
+            log.warning("Failed to terminate pid=%s via taskkill: %s", pid, exc)
+            return False
         return result.returncode == 0
     try:
         os.kill(pid, signal.SIGTERM)
@@ -320,10 +338,10 @@ def _kill_pid(pid: int) -> bool:
 
 async def _wait_for_port_free(host: str, port: int, timeout_seconds: int = 15) -> bool:
     for _ in range(timeout_seconds):
-        if not _port_listening(host, port):
+        if not await asyncio.to_thread(_port_listening, host, port):
             return True
         await asyncio.sleep(1)
-    return not _port_listening(host, port)
+    return not await asyncio.to_thread(_port_listening, host, port)
 
 
 class LavalinkServerManager:
@@ -334,12 +352,21 @@ class LavalinkServerManager:
         self.credentials = credentials
         self._process: Optional[subprocess.Popen] = None
         self._started_by_bot = False
+        self._last_reachable = False
 
     @property
     def running(self) -> bool:
         if self._process is not None and self._process.poll() is None:
             return True
-        return _lavalink_reachable(self.settings.host, self.settings.port)
+        return self._last_reachable
+
+    async def is_running(self) -> bool:
+        """Async reachability check that updates cached running state off the event loop."""
+        if self._process is not None and self._process.poll() is None:
+            return True
+        reachable = await _lavalink_reachable_async(self.settings.host, self.settings.port)
+        self._last_reachable = reachable
+        return reachable
 
     @property
     def started_by_bot(self) -> bool:
@@ -348,7 +375,7 @@ class LavalinkServerManager:
     async def kill_existing_on_port(self) -> list[int]:
         """Terminate any process listening on the configured Lavalink port."""
         port = self.settings.port
-        pids = _pids_listening_on_port(port)
+        pids = await asyncio.to_thread(_pids_listening_on_port, port)
         if self._process is not None and self._process.poll() is None:
             pids.add(self._process.pid)
 
@@ -357,7 +384,7 @@ class LavalinkServerManager:
             if pid == os.getpid():
                 continue
             log.info("Killing existing process on port %s (pid=%s)", port, pid)
-            if _kill_pid(pid):
+            if await asyncio.to_thread(_kill_pid, pid):
                 killed.append(pid)
             else:
                 log.warning("Failed to kill pid=%s on port %s", pid, port)
@@ -380,25 +407,28 @@ class LavalinkServerManager:
 
     async def start(self, *, wait: bool = True) -> bool:
         if not self.settings.enabled:
+            self._last_reachable = False
             log.info("Lavalink disabled in config; skipping server start.")
             return False
 
-        start_somafm_relay()
+        await asyncio.to_thread(start_somafm_relay)
 
         host = self.settings.host
         port = self.settings.port
 
         if not self.settings.managed:
-            if _lavalink_reachable(host, port):
+            if await _lavalink_reachable_async(host, port):
                 log.info("Using external Lavalink at %s:%s", host, port)
                 self._started_by_bot = False
+                self._last_reachable = True
                 return True
+            self._last_reachable = False
             log.warning(
                 "Lavalink is not reachable and lavalink.managed is false; start Lavalink externally."
             )
             return False
 
-        if self.settings.kill_existing and _lavalink_reachable(host, port):
+        if self.settings.kill_existing and await _lavalink_reachable_async(host, port):
             killed = await self.kill_existing_on_port()
             if killed:
                 log.info(
@@ -406,24 +436,27 @@ class LavalinkServerManager:
                     port,
                     ", ".join(str(pid) for pid in killed),
                 )
-            elif _port_listening(host, port):
+            elif await asyncio.to_thread(_port_listening, host, port):
                 log.warning(
                     "Port %s is still in use but no owning PID was found; spawn may fail.",
                     port,
                 )
             self._process = None
             self._started_by_bot = False
-        elif _lavalink_http_ready(host, port):
+            self._last_reachable = False
+        elif await asyncio.to_thread(_lavalink_http_ready, host, port):
             log.info("Lavalink already running at %s:%s (reusing)", host, port)
             self._started_by_bot = False
+            self._last_reachable = True
             return True
-        elif _port_listening(host, port):
+        elif await asyncio.to_thread(_port_listening, host, port):
             log.warning(
                 "Port %s is in use but Lavalink did not respond to health checks; "
                 "assuming an existing instance and skipping spawn.",
                 port,
             )
             self._started_by_bot = False
+            self._last_reachable = True
             return True
 
         await self.prepare()
@@ -450,12 +483,13 @@ class LavalinkServerManager:
             env=env,
         )
         self._started_by_bot = True
+        self._last_reachable = False
 
         if wait:
             ready = await self.wait_until_ready()
             if not ready:
                 process_alive = self._process is not None and self._process.poll() is None
-                if process_alive and _port_listening(host, port):
+                if process_alive and await asyncio.to_thread(_port_listening, host, port):
                     log.warning(
                         "Lavalink health check failed but the process is still listening on %s:%s; leaving it running.",
                         host,
@@ -480,7 +514,8 @@ class LavalinkServerManager:
                 exit_code = self._process.returncode
                 self._process = None
                 self._started_by_bot = False
-                if _lavalink_reachable(host, port) and not self.settings.kill_existing:
+                if not self.settings.kill_existing and await _lavalink_reachable_async(host, port):
+                    self._last_reachable = True
                     log.warning(
                         "Bot-managed Lavalink exited (code %s) but %s:%s is up; using existing instance.",
                         exit_code,
@@ -488,6 +523,7 @@ class LavalinkServerManager:
                         port,
                     )
                     return True
+                self._last_reachable = False
                 log.error(
                     "Lavalink process exited early with code %s. "
                     "If port %s is taken, stop the other Lavalink/Java process or change lavalink.port in config.json. "
@@ -496,15 +532,19 @@ class LavalinkServerManager:
                     port,
                 )
                 return False
-            if _lavalink_http_ready(host, port, self.settings.password):
+            if await asyncio.to_thread(_lavalink_http_ready, host, port, self.settings.password):
                 log.info("Lavalink is ready at %s:%s", host, port)
                 return True
-            if self._started_by_bot and _port_listening(host, port):
+            if self._started_by_bot and await asyncio.to_thread(_port_listening, host, port):
                 log.info("Lavalink is listening at %s:%s", host, port)
                 return True
             await asyncio.sleep(1)
 
-        if self._process is not None and self._process.poll() is None and _port_listening(host, port):
+        if (
+            self._process is not None
+            and self._process.poll() is None
+            and await asyncio.to_thread(_port_listening, host, port)
+        ):
             log.warning("Timed out on Lavalink HTTP health check, but %s:%s is listening; proceeding.", host, port)
             return True
 
@@ -512,31 +552,40 @@ class LavalinkServerManager:
         return False
 
     async def stop(self) -> None:
-        stop_somafm_relay()
+        await asyncio.to_thread(stop_somafm_relay)
         if self._process is not None and self._process.poll() is None:
-            log.info("Stopping Lavalink process (pid=%s)", self._process.pid)
-            self._process.terminate()
+            proc = self._process
+            log.info("Stopping Lavalink process (pid=%s)", proc.pid)
+            proc.terminate()
             try:
-                self._process.wait(timeout=10)
+                await asyncio.to_thread(proc.wait, timeout=10)
             except subprocess.TimeoutExpired:
                 log.warning("Lavalink did not exit cleanly; killing process.")
-                self._process.kill()
-                self._process.wait(timeout=5)
+                proc.kill()
+                try:
+                    await asyncio.to_thread(proc.wait, timeout=5)
+                except subprocess.TimeoutExpired:
+                    log.warning("Lavalink process (pid=%s) did not exit after kill.", proc.pid)
 
         self._process = None
         self._started_by_bot = False
+        self._last_reachable = False
 
-        if self.settings.managed and self.settings.kill_existing:
+        if self.settings.enabled:
             host = self.settings.host
             port = self.settings.port
-            if _port_listening(host, port):
-                killed = await self.kill_existing_on_port()
-                if killed:
-                    log.info(
-                        "Stopped Lavalink on port %s (killed pids: %s)",
-                        port,
-                        ", ".join(str(pid) for pid in killed),
-                    )
+            if self.settings.managed and self.settings.kill_existing:
+                if await asyncio.to_thread(_port_listening, host, port):
+                    killed = await self.kill_existing_on_port()
+                    if killed:
+                        log.info(
+                            "Stopped Lavalink on port %s (killed pids: %s)",
+                            port,
+                            ", ".join(str(pid) for pid in killed),
+                        )
+                    self._last_reachable = await asyncio.to_thread(_port_listening, host, port)
+            else:
+                self._last_reachable = await asyncio.to_thread(_port_listening, host, port)
 
     def status_summary(self) -> str:
         if not self.settings.enabled:

@@ -4,6 +4,27 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.3 — 2026-11-30
+
+### New stuff
+
+- If Lavalink hiccups or restarts, the music now picks itself back up instead of standing in the corner in silence.
+- A broken song on Repeat or Loop no longer gets retried forever like a jukebox with a grudge. Three strikes and it's out.
+- Mashing `/play`, `/radio`, and `!stop` at the same time no longer makes the bot play two things at once. One DJ at a time.
+- Pausing a song no longer makes the bot think it got stuck and skip it. Take your snack break.
+- A skip or a stuck track now moves the queue forward exactly once, so the next song in line doesn't get skipped too.
+- SomaFM stations shrug off flaky connections without spitting garbage into your ears.
+
+### Background
+
+- Lavalink node drops are tracked per server. A quick reconnect re-attaches to whatever was still playing; a full Lavalink restart rejoins voice and resumes the queue or station.
+- Repeat and Loop failures are counted per track with a short backoff. A track that fails three times in a row is dropped or Repeat is turned off, and an all-failing loop ends instead of spinning.
+- Radio and queue switches take a per-server lock and re-check after every slow step. The idle leave only stops the station it started with, and a cancelled `/play` or `/radio` says so instead of hanging on "thinking".
+- Paused time no longer counts toward a track's timeout, and each started track can advance the queue only once.
+- Cog unload now retires now-playing cards, leaves voice, closes the Lavalink connection, and only then stops Lavalink.
+- The Lavalink manager's blocking checks moved off the bot's event loop with timeouts, and `!status` / `!lavalink status` ask Lavalink fresh each time.
+- The SomaFM relay never writes an error page into a stream that already started, handles more upstream errors, uses timeouts, and closes its connections on shutdown.
+
 ## v2.9.2 — 2026-11-30
 
 ### New stuff

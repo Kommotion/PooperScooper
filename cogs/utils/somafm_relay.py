@@ -8,10 +8,14 @@ URLs with User-Agent "Java/17.0.1" and streams bytes through to Lavalink.
 
 from __future__ import annotations
 
+import asyncio
 import errno
 import logging
 import re
+import socket
+import sys
 import threading
+from http.client import HTTPException
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -30,6 +34,7 @@ _RELAY_PATH_RE = re.compile(r"^/([a-z0-9]+)/([a-z0-9-]+)$")
 _FORWARD_REQUEST_HEADERS = ("Icy-Metadata", "Icy-MetaData", "Range", "Accept")
 _STREAM_CHUNK_SIZE = 16384
 _UPSTREAM_TIMEOUT_SECONDS = 15
+_CLIENT_TIMEOUT_SECONDS = 30
 
 _relay_lock = threading.Lock()
 _relay_server: _SomaFMRelayServer | None = None
@@ -40,11 +45,66 @@ def _is_client_disconnect(exc: BaseException) -> bool:
     if isinstance(exc, (ConnectionResetError, ConnectionAbortedError, BrokenPipeError)):
         return True
     if isinstance(exc, OSError):
-        if exc.errno in (errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE):
+        if exc.errno in (errno.ECONNRESET, errno.ECONNABORTED, errno.EPIPE, errno.EBADF, errno.ENOTCONN):
             return True
-        if getattr(exc, "winerror", None) in (10053, 10054):
+        if getattr(exc, "winerror", None) in (10038, 10053, 10054, 10057, 10058):
             return True
     return False
+
+
+def _extract_upstream_socket(resp: object) -> socket.socket | None:
+    fp = getattr(resp, "fp", None)
+    raw = getattr(fp, "raw", None)
+    sock = getattr(raw, "_sock", None)
+    if isinstance(sock, socket.socket):
+        return sock
+    for attr in ("sock", "_sock"):
+        candidate = getattr(resp, attr, None)
+        if isinstance(candidate, socket.socket):
+            return candidate
+    return None
+
+
+def _ensure_upstream_timeout(resp: object, timeout: float) -> None:
+    sock = _extract_upstream_socket(resp)
+    if sock is None:
+        return
+    try:
+        if sock.gettimeout() is None:
+            sock.settimeout(timeout)
+    except OSError:
+        pass
+
+
+def _close_socket(sock: object) -> None:
+    if sock is None:
+        return
+    shutdown = getattr(sock, "shutdown", None)
+    if callable(shutdown):
+        try:
+            shutdown(socket.SHUT_RDWR)
+        except OSError:
+            pass
+    close = getattr(sock, "close", None)
+    if callable(close):
+        try:
+            close()
+        except OSError:
+            pass
+
+
+def _close_upstream(resp: object) -> None:
+    if resp is None:
+        return
+    sock = _extract_upstream_socket(resp)
+    if sock is not None:
+        _close_socket(sock)
+    close = getattr(resp, "close", None)
+    if callable(close):
+        try:
+            close()
+        except Exception:
+            pass
 
 
 def _parse_relay_target(raw_path: str) -> tuple[str, str] | None:
@@ -96,13 +156,36 @@ def rewrite_somafm_stream_url(
 class _SomaFMRelayHandler(BaseHTTPRequestHandler):
     """HTTP handler that proxies allowlisted SomaFM ice* streams."""
 
+    timeout = _CLIENT_TIMEOUT_SECONDS
+
+    def setup(self) -> None:
+        super().setup()
+        server = self.server if isinstance(self.server, _SomaFMRelayServer) else None
+        if server is not None and not server.register_client(self.connection):
+            self.close_connection = True
+
+    def finish(self) -> None:
+        try:
+            super().finish()
+        finally:
+            server = self.server if isinstance(self.server, _SomaFMRelayServer) else None
+            if server is not None:
+                server.unregister_client(self.connection)
+
     def log_message(self, format: str, *args) -> None:
         log.debug("SomaFM relay: " + format, *args)
+
+    def _safe_send_error(self, code: int, message: str) -> None:
+        try:
+            self.send_error(code, message)
+        except OSError as send_exc:
+            if not _is_client_disconnect(send_exc):
+                log.debug("SomaFM relay failed to send %s response: %s", code, send_exc)
 
     def _handle_stream(self, method: str) -> None:
         target = _parse_relay_target(self.path)
         if target is None:
-            self.send_error(403, "Forbidden")
+            self._safe_send_error(403, "Forbidden")
             return
 
         upstream_url, _host = target
@@ -113,41 +196,72 @@ class _SomaFMRelayHandler(BaseHTTPRequestHandler):
                 req_headers[header_name] = value
 
         req = Request(upstream_url, headers=req_headers, method=method)
+        server = self.server if isinstance(self.server, _SomaFMRelayServer) else None
+        headers_sent = False
+        resp = None
         try:
-            with urlopen(req, timeout=_UPSTREAM_TIMEOUT_SECONDS) as resp:
+            resp = urlopen(req, timeout=_UPSTREAM_TIMEOUT_SECONDS)
+            _ensure_upstream_timeout(resp, _UPSTREAM_TIMEOUT_SECONDS)
+            if server is not None and not server.register_upstream(resp):
+                self.close_connection = True
+                return
+
+            with resp:
                 self.send_response(resp.status)
                 for key, value in resp.headers.items():
                     lower = key.lower()
                     if lower in ("content-type", "content-length", "accept-ranges") or lower.startswith("icy-"):
                         self.send_header(key, value)
+                headers_sent = True
                 self.end_headers()
 
                 if method == "HEAD":
                     return
 
+                read_chunk = getattr(resp, "read1", resp.read)
                 while True:
-                    chunk = resp.read(_STREAM_CHUNK_SIZE)
+                    chunk = read_chunk(_STREAM_CHUNK_SIZE)
                     if not chunk:
                         break
                     self.wfile.write(chunk)
                     self.wfile.flush()
         except HTTPError as exc:
-            try:
-                self.send_error(exc.code, exc.reason or "Upstream error")
-            except OSError as send_exc:
-                if not _is_client_disconnect(send_exc):
-                    raise
-        except (URLError, TimeoutError) as exc:
-            log.warning("SomaFM relay upstream error for %s: %s", upstream_url, exc)
-            try:
-                self.send_error(502, "Bad Gateway")
-            except OSError as send_exc:
-                if not _is_client_disconnect(send_exc):
-                    raise
+            if not headers_sent:
+                self._safe_send_error(exc.code, exc.reason or "Upstream error")
+            else:
+                log.warning("SomaFM relay upstream HTTP error after headers for %s: %s", upstream_url, exc)
+                self.close_connection = True
+        except (URLError, HTTPException, TimeoutError) as exc:
+            if not headers_sent:
+                if server is None or not server.is_closing:
+                    log.warning("SomaFM relay upstream error for %s: %s", upstream_url, exc)
+                    self._safe_send_error(502, "Bad Gateway")
+                else:
+                    self.close_connection = True
+            else:
+                if server is None or not server.is_closing:
+                    log.warning("SomaFM relay stream interrupted for %s: %s", upstream_url, exc)
+                self.close_connection = True
         except OSError as exc:
-            if _is_client_disconnect(exc):
+            if _is_client_disconnect(exc) or (server is not None and server.is_closing):
+                self.close_connection = True
                 return
-            log.warning("SomaFM relay I/O error for %s: %s", upstream_url, exc)
+            if not headers_sent:
+                log.warning("SomaFM relay I/O error before headers for %s: %s", upstream_url, exc)
+                self._safe_send_error(502, "Bad Gateway")
+            else:
+                log.warning("SomaFM relay I/O error for %s: %s", upstream_url, exc)
+                self.close_connection = True
+        except ValueError:
+            if server is not None and server.is_closing:
+                self.close_connection = True
+                return
+            raise
+        finally:
+            if resp is not None:
+                if server is not None:
+                    server.unregister_upstream(resp)
+                _close_upstream(resp)
 
     def do_GET(self) -> None:
         self._handle_stream("GET")
@@ -158,13 +272,73 @@ class _SomaFMRelayHandler(BaseHTTPRequestHandler):
 
 class _SomaFMRelayServer(ThreadingHTTPServer):
     daemon_threads = True
+    block_on_close = False
     allow_reuse_address = True
 
-    def handle_error(self, request, client_address) -> None:
-        import sys
+    def __init__(self, server_address, RequestHandlerClass) -> None:
+        super().__init__(server_address, RequestHandlerClass)
+        self._active_lock = threading.Lock()
+        self._active_clients: dict[int, socket.socket] = {}
+        self._active_upstreams: dict[int, object] = {}
+        self._closing = False
 
+    @property
+    def is_closing(self) -> bool:
+        return self._closing
+
+    def register_client(self, conn: socket.socket) -> bool:
+        with self._active_lock:
+            if self._closing:
+                closing = True
+            else:
+                closing = False
+                self._active_clients[id(conn)] = conn
+        if closing:
+            _close_socket(conn)
+            return False
+        return True
+
+    def unregister_client(self, conn: socket.socket) -> None:
+        with self._active_lock:
+            self._active_clients.pop(id(conn), None)
+
+    def register_upstream(self, resp: object) -> bool:
+        with self._active_lock:
+            if self._closing:
+                closing = True
+            else:
+                closing = False
+                self._active_upstreams[id(resp)] = resp
+        if closing:
+            _close_upstream(resp)
+            return False
+        return True
+
+    def unregister_upstream(self, resp: object) -> None:
+        with self._active_lock:
+            self._active_upstreams.pop(id(resp), None)
+
+    def close_active_connections(self) -> None:
+        with self._active_lock:
+            self._closing = True
+            clients = list(self._active_clients.values())
+            upstreams = list(self._active_upstreams.values())
+            self._active_clients.clear()
+            self._active_upstreams.clear()
+        for resp in upstreams:
+            _close_upstream(resp)
+        for conn in clients:
+            _close_socket(conn)
+
+    def server_close(self) -> None:
+        self.close_active_connections()
+        super().server_close()
+
+    def handle_error(self, request, client_address) -> None:
+        if self._closing:
+            return
         _, exc, _ = sys.exc_info()
-        if exc is not None and _is_client_disconnect(exc):
+        if exc is not None and (_is_client_disconnect(exc) or isinstance(exc, TimeoutError)):
             return
         super().handle_error(request, client_address)
 
@@ -214,8 +388,17 @@ def stop_somafm_relay() -> None:
         except Exception:
             pass
         try:
+            server.close_active_connections()
+        except Exception:
+            pass
+        try:
             server.server_close()
         except Exception:
             pass
     if thread is not None and thread.is_alive():
         thread.join(timeout=5)
+
+
+async def stop_somafm_relay_async() -> None:
+    """Async wrapper for stop_somafm_relay that runs shutdown off the event loop."""
+    await asyncio.to_thread(stop_somafm_relay)
