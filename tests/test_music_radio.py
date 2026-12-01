@@ -717,21 +717,34 @@ def test_real_server_config_files_match_radio_expectations():
     assert example_cfg.music_radio_idle_minutes == 2.0
     assert example_cfg.music_radio_stations == [(s.name, s.url, None) for s in DEFAULT_RADIO_STATIONS]
 
+    assert len(RADIO_CATEGORIES) == 17
     expected_counts = {
         "Hip Hop & R&B": 7,
         "Pop & Top 40": 8,
-        "Rock & Metal": 7,
-        "Electronic & Dance": 4,
+        "Rock & Metal": 4,
+        "Indie/Alternative": 7,
+        "Electronic & Dance": 3,
+        "Progressive House": 3,
+        "Progressive Rock & Metal": 1,
         "Chill & Lo-fi": 8,
+        "Lounge": 3,
+        "Relaxation": 4,
+        "Country": 4,
+        "Classical": 4,
+        "Anime": 3,
+        "K-pop": 3,
+        "Latino": 4,
+        "Phonk": 2,
         "Eclectic": 3,
     }
+    assert set(expected_counts) == set(RADIO_CATEGORIES)
     for filename in ("932057681307512922.json", "1045144253627637830.json"):
         data = json.loads((configs_dir / filename).read_text(encoding="utf-8"))
         cfg = ServerConfig(1, data)
         assert cfg.music_radio_idle_minutes == 2.0
         raw_stations = data["music"]["radio_stations"]
         expected = [(row["name"], row["url"], row["category"]) for row in raw_stations]
-        assert len(expected) == 37
+        assert len(expected) == 71
         assert cfg.music_radio_stations == expected
         counts = {cat: sum(1 for _, _, c in cfg.music_radio_stations if c == cat) for cat in RADIO_CATEGORIES}
         assert counts == expected_counts
@@ -751,7 +764,7 @@ def test_radio_category_autocomplete_filtering_and_normalized_matching(monkeypat
     music = _music()
     monkeypatch.setattr(music_module, "_guild_config", lambda gid: mts_cfg if gid == 932057681307512922 else None)
 
-    # Omitting category searches the full 37-station list and caps at 25.
+    # Omitting category searches the full 71-station list and caps at 25.
     unfiltered = asyncio.run(
         Music.radio_autocomplete(music, _fake_interaction(guild_id=932057681307512922), "")
     )
@@ -770,7 +783,7 @@ def test_radio_category_autocomplete_filtering_and_normalized_matching(monkeypat
     assert find_radio_station(mts_stations, "1.FM lo-fi").name == "1.FM lo-fi"
     assert find_radio_station(mts_stations, "1fm lofi").name == "1.FM lo-fi"
 
-    # Each of the six categories filters autocomplete strictly to that category.
+    # Each of the 17 categories filters autocomplete strictly to that category.
     for category in RADIO_CATEGORIES:
         expected_names = [s.name for s in mts_stations if s.category == category]
         choices = asyncio.run(
@@ -1267,7 +1280,7 @@ def test_radio_card_category_select_rerenders_without_changing_playback(monkeypa
     async def scenario():
         cfg = _load_support_config()
         stations = radio_stations_for(cfg)
-        assert len(stations) == 37
+        assert len(stations) == 71
         monkeypatch.setattr(music_module, "_guild_config", lambda _gid: cfg)
 
         music = _music()
@@ -1290,7 +1303,9 @@ def test_radio_card_category_select_rerenders_without_changing_playback(monkeypa
             selects = _selects(view)
             assert [s.custom_id for s in selects] == ["np_radio_category", "np_radio_station"]
             cat_select, st_select = selects
+            assert len(cat_select.options) == 17
             assert [o.label for o in cat_select.options] == list(RADIO_CATEGORIES)
+            assert [o.value for o in cat_select.options] == list(RADIO_CATEGORIES)
             assert [o.value for o in cat_select.options if o.default] == ["Hip Hop & R&B"]
             hh_keys = {s.key for s in stations if s.category == "Hip Hop & R&B"}
             assert initial_station.key not in {o.value for o in st_select.options}
@@ -2188,6 +2203,68 @@ def test_radio_title_updater_updates_card_skips_unchanged_and_cancels_on_stop_an
         assert len(fetch_calls) == fetch_count_before_yt
         assert "🎵" not in _texts(music.current_np_view[guild.id])
         await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_title_updater_handles_no_title_station_without_wiping_card(monkeypatch):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock=clock)
+        guild, vc_chan, _player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = RadioStation(
+            "IMER Tropicalisima",
+            "https://s2.mexside.net/8022/stream",
+            "Latino",
+        )
+        stream_track = playable("imer-trop", station.name, station.url)
+
+        async def fake_search(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return None
+            return [stream_track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        fetch_calls: list[str] = []
+
+        async def fake_fetch(url: str):
+            fetch_calls.append(url)
+            return None
+
+        monkeypatch.setattr(music_module, "fetch_radio_song_title", fake_fetch)
+
+        poll_gate = asyncio.Event()
+        poll_waiting = asyncio.Event()
+
+        async def fake_title_sleep(seconds: float):
+            poll_waiting.set()
+            await poll_gate.wait()
+            poll_gate.clear()
+            poll_waiting.clear()
+            clock.now += seconds
+
+        music._title_sleep = fake_title_sleep
+
+        assert await music._start_radio(ctx, station)
+        card_msg = ctx.channel.sent[0]
+        try:
+            # First two polls return None -> no crash, no card edit, card stays intact.
+            await asyncio.wait_for(poll_waiting.wait(), timeout=1.0)
+            poll_gate.set()
+            await asyncio.wait_for(poll_waiting.wait(), timeout=1.0)
+
+            assert len(fetch_calls) == 2
+            assert card_msg.edits == []
+            assert "LIVE RADIO" in _texts(card_msg.view)
+            assert "IMER Tropicalisima" in _texts(card_msg.view)
+            assert "🎵" not in _texts(card_msg.view)
+            assert [s.custom_id for s in _selects(card_msg.view)] == ["np_radio_category", "np_radio_station"]
+            assert {b.custom_id for b in _buttons(card_msg.view)} == {"np_stop", "np_pause", "np_resume"}
+        finally:
+            await music._stop_radio(guild, disconnect=False)
 
     asyncio.run(scenario())
 

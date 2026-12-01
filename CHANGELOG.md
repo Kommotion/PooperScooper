@@ -4,6 +4,22 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.11 — 2026-12-01
+
+### New stuff
+
+- Expanded the `/radio` dial from 6 genres and 37 stations to **17 categories and 71 stations**—now covering Country, Classical, Anime, K-pop, Latino, Phonk, Lounge, Relaxation, Indie/Alternative, Progressive House, and Progressive Rock & Metal, so everyone from drift-phonk enjoyers to Mozart purists gets a preset.
+- Gave Indie/Alternative its own home outside Rock & Metal (moving SomaFM Indie Pop Rocks!, 1.FM Alternative Rock, and 181.FM The Buzz) and spun SomaFM The Trip out of Electronic & Dance into Progressive House.
+- Note: `/radio` needs a command sync (`!sync_commands`) before Discord shows the new 17 category choices in the slash command UI.
+
+### Background
+
+- Updated `RADIO_CATEGORIES` in `cogs/music.py` to the 17-category tuple (`Hip Hop & R&B`, `Pop & Top 40`, `Rock & Metal`, `Indie/Alternative`, `Electronic & Dance`, `Progressive House`, `Progressive Rock & Metal`, `Chill & Lo-fi`, `Lounge`, `Relaxation`, `Country`, `Classical`, `Anime`, `K-pop`, `Latino`, `Phonk`, `Eclectic`).
+- Both `/radio`'s `category` choices and `NowPlayingView`'s `np_radio_category` select (`17` options, within Discord's 25-option cap) are driven directly from `RADIO_CATEGORIES`; `DEFAULT_RADIO_STATIONS` remains unchanged for fallback configs.
+- MTS (`server_configs/932057681307512922.json`) and Support (`server_configs/1045144253627637830.json`) now carry 71 stations across all 17 categories, including the 4 category moves.
+- Verified `fetch_radio_song_title()` and the radio title updater safely treat streams without ICY/API titles (such as IMER stations) as `None` without wiping or breaking the now-playing card.
+- Updated radio, SomaFM metadata, and version test suites to match 17 categories, 71 stations (20 SomaFM stations), and `2.9.11`.
+
 ## v2.9.10 — 2026-11-30
 
 ### New stuff

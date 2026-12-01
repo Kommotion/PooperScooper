@@ -85,7 +85,7 @@ class _FakeClientSession:
         return None
 
 
-def test_somafm_slug_mapping_covers_all_13_configured_stations_and_relay():
+def test_somafm_slug_mapping_covers_all_20_configured_stations_and_relay():
     mts_path = Path(__file__).resolve().parents[1] / "server_configs" / "932057681307512922.json"
     data = json.loads(mts_path.read_text(encoding="utf-8"))
     somafm_urls = [
@@ -93,7 +93,7 @@ def test_somafm_slug_mapping_covers_all_13_configured_stations_and_relay():
         for row in data["music"]["radio_stations"]
         if "somafm.com" in row["url"]
     ]
-    assert len(somafm_urls) == 13
+    assert len(somafm_urls) == 20
     slugs = [somafm_channel_slug(u) for u in somafm_urls]
     assert slugs == [
         "christmas",
@@ -109,6 +109,13 @@ def test_somafm_slug_mapping_covers_all_13_configured_stations_and_relay():
         "u80s",
         "seventies",
         "reggae",
+        "folkfwd",
+        "digitalis",
+        "secretagent",
+        "illstreet",
+        "deepspaceone",
+        "lush",
+        "bootliquor",
     ]
     # Also works on rewritten localhost relay URLs just in case.
     assert somafm_channel_slug("http://127.0.0.1:2335/ice5/groovesalad-128-mp3") == "groovesalad"
@@ -264,6 +271,36 @@ def test_fetch_failures_return_none_silently():
     assert asyncio.run(fetch_somafm_title("groovesalad", session=session)) is None
     assert asyncio.run(fetch_radioparadise_title(0, session=session)) is None
     assert asyncio.run(fetch_icy_title("http://listen.181fm.com/181-hardrock_128k.mp3", session=session)) is None
+
+
+def test_fetch_radio_song_title_returns_none_when_icy_missing_or_empty():
+    # Stream without icy-metaint header (e.g. IMER Tropicalisima / La Popular) -> None, no raise.
+    no_icy_session = _FakeClientSession(
+        lambda _u, _kw: _FakeResponse(status=200, headers={"content-type": "audio/mpeg"})
+    )
+    assert asyncio.run(
+        fetch_radio_song_title("https://s2.mexside.net/8022/stream", session=no_icy_session)
+    ) is None
+
+    # Stream with icy-metaint header but empty StreamTitle=''; -> None, no raise.
+    class _EmptyMetaReader:
+        def __init__(self) -> None:
+            self._chunks = [b"x" * 16, bytes([2]), b"StreamTitle='';".ljust(32, b"\x00")]
+
+        async def readexactly(self, n: int) -> bytes:
+            chunk = self._chunks.pop(0)
+            assert len(chunk) == n
+            return chunk
+
+    class _EmptyIcyResponse(_FakeResponse):
+        def __init__(self) -> None:
+            super().__init__(status=200, headers={"icy-metaint": "16"})
+            self.content = _EmptyMetaReader()
+
+    empty_icy_session = _FakeClientSession(lambda _u, _kw: _EmptyIcyResponse())
+    assert asyncio.run(
+        fetch_radio_song_title("https://s2.mexside.net/8026/stream", session=empty_icy_session)
+    ) is None
 
 
 def test_icy_somafm_and_radioparadise_time_out_without_blocking_event_loop():
