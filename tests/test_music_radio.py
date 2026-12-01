@@ -24,6 +24,8 @@ from cogs.music import (
     RADIO_HEALTHY_SECONDS,
     RADIO_IDLE_MINUTES_DEFAULT,
     RADIO_MAX_RETRIES,
+    RADIO_TITLE_POLL_SECONDS,
+    RADIO_TUNING_TIMEOUT_SECONDS,
     GuildSession,
     ModeConflictView,
     Music,
@@ -31,6 +33,7 @@ from cogs.music import (
     NowPlayingView,
     RadioState,
     RadioStation,
+    _radio_tuning_sound_path,
     find_radio_station,
     radio_backoff,
     radio_idle_seconds_for,
@@ -38,6 +41,8 @@ from cogs.music import (
     radio_stations_for,
 )
 from cogs.utils.server_config import ServerConfig
+
+_REAL_PLAYABLE_SEARCH = wavelink.Playable.search.__func__
 
 
 def playable(identifier: str, title: str | None = None, uri: str | None = None, *, stream: bool = True):
@@ -65,7 +70,12 @@ def no_live_calls(monkeypatch):
     def boom(*_args, **_kwargs):
         raise AssertionError("live Lavalink call")
 
+    async def no_title(*_args, **_kwargs):
+        return None
+
     monkeypatch.setattr(wavelink.Playable, "search", boom)
+    monkeypatch.setattr(wavelink.Pool, "fetch_tracks", boom)
+    monkeypatch.setattr(music_module, "fetch_radio_song_title", no_title)
 
 
 class _Clock:
@@ -448,7 +458,7 @@ def test_radio_starts_nonstop_posts_now_playing_card_with_stop_button(monkeypatc
         assert joined == [ctx]
         assert len(search_calls) == 2
         assert ("http://127.0.0.1:2335/ice5/christmas-128-mp3", {}) in search_calls
-        assert any("radio_tuning.mp3" in q and kw == {} for q, kw in search_calls)
+        assert any("radio_tuning.mp3" in q and kw == {"source": None} for q, kw in search_calls)
         assert player.played == [tuning_track]
 
         # When the tuning clip ends, the station stream starts automatically.
@@ -479,6 +489,7 @@ def test_radio_starts_nonstop_posts_now_playing_card_with_stop_button(monkeypatc
         card_text = _texts(np_view)
         assert "LIVE RADIO" in card_text
         assert "SomaFM Christmas Lounge" in card_text
+        assert "radio_tuning" not in card_text
         buttons = _buttons(np_view)
         button_ids = [b.custom_id for b in buttons]
         assert "np_stop" in button_ids
@@ -1910,5 +1921,334 @@ def test_radio_pause_and_resume_during_tuning_clip(monkeypatch):
         assert player.played == [tuning_track, stream_track]
 
         await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_tuning_resolve_uses_source_none_and_no_search_prefix(monkeypatch):
+    """Regression for 2.9.7: real wavelink Playable.search must NOT add ytmsearch: to local path."""
+    async def scenario():
+        music = _music()
+        tuning_track = playable(
+            "radio_tuning",
+            "radio_tuning",
+            uri="file:///assets/sounds/radio_tuning.mp3",
+            stream=False,
+        )
+        fetched_identifiers: list[str] = []
+
+        async def fake_fetch_tracks(_cls, identifier, **_kwargs):
+            fetched_identifiers.append(identifier)
+            return [tuning_track]
+
+        # Restore real Playable.search so wavelink's actual prefix logic runs!
+        monkeypatch.setattr(wavelink.Playable, "search", classmethod(_REAL_PLAYABLE_SEARCH))
+        monkeypatch.setattr(wavelink.Pool, "fetch_tracks", classmethod(fake_fetch_tracks))
+
+        track = await music._resolve_tuning_track()
+        assert track is tuning_track
+        assert len(fetched_identifiers) == 1
+        sent_id = fetched_identifiers[0]
+        assert sent_id == str(_radio_tuning_sound_path())
+        assert not sent_id.lower().startswith(("ytmsearch:", "ytsearch:", "spsearch:", "scsearch:"))
+
+        # Default _search() for non-URL /play queries still keeps YouTube Music prefix.
+        fetched_identifiers.clear()
+        await music._search("never gonna give you up")
+        assert len(fetched_identifiers) == 1
+        assert fetched_identifiers[0].startswith("ytmsearch:")
+
+    asyncio.run(scenario())
+
+
+def test_radio_tuning_sound_asset_exists_and_duration_is_about_two_seconds():
+    from mutagen.mp3 import MP3
+
+    path = _radio_tuning_sound_path()
+    assert path.is_file(), f"Missing tuning sound asset at {path}"
+    audio = MP3(str(path))
+    duration = float(audio.info.length)
+    assert 1.85 <= duration <= 2.2, f"Expected ~2s tuning clip, got {duration:.3f}s"
+
+
+def test_radio_tuning_safety_timeout_starts_station_when_end_event_never_arrives(monkeypatch):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock=clock)
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = DEFAULT_RADIO_STATIONS[0]
+        tuning_track = playable(
+            "radio_tuning",
+            "radio_tuning",
+            uri="file:///assets/sounds/radio_tuning.mp3",
+            stream=False,
+        )
+        stream_track = playable("xmas-lounge", "Christmas Lounge Stream")
+
+        async def fake_search(query, **kwargs):
+            if "radio_tuning.mp3" in query:
+                assert kwargs == {"source": None}
+                return [tuning_track]
+            return [stream_track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        timeout_gate = asyncio.Event()
+        tuning_sleeps: list[float] = []
+
+        async def controlled_sleep(seconds: float):
+            if seconds == RADIO_TUNING_TIMEOUT_SECONDS:
+                tuning_sleeps.append(seconds)
+                await timeout_gate.wait()
+                clock.now += seconds
+                return
+            await asyncio.sleep(60)
+
+        music._sleep = controlled_sleep
+
+        assert await music._start_radio(ctx, station)
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert player.played == [tuning_track]
+        assert tuning_sleeps == [RADIO_TUNING_TIMEOUT_SECONDS]
+
+        # Track-end never arrives; release the fake 4s safety timeout.
+        timeout_gate.set()
+        for _ in range(15):
+            if len(player.played) >= 2:
+                break
+            await asyncio.sleep(0)
+
+        assert player.played == [tuning_track, stream_track]
+        session = music._session(guild.id)
+        assert session.radio is not None
+        assert session.radio.in_tuning is False
+        assert session.radio.retries == 0
+        card_text = _texts(music.current_np_view[guild.id])
+        assert station.name in card_text
+        assert "LIVE RADIO" in card_text
+        assert "radio_tuning" not in card_text
+
+        await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_card_renders_with_and_without_song_title(monkeypatch):
+    monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+    music = _music()
+    guild, vc_chan, _player = _setup_voice()
+    ctx = _FakeCtx(guild, voice_channel=vc_chan)
+    station = DEFAULT_RADIO_STATIONS[0]
+    track = playable("xmas-lounge", station.name, station.url)
+    session = music._session(guild.id)
+
+    # Without a song title: line omitted.
+    entry_no_title = MusicEntry(track, ctx, radio_station=station)
+    view_no_title = NowPlayingView(music, entry_no_title, session=session)
+    text_no_title = _texts(view_no_title)
+    assert "LIVE RADIO" in text_no_title
+    assert "Started by **Nick**" in text_no_title
+    assert "🎵" not in text_no_title
+
+    # With a song title: shown under LIVE RADIO / Started by details.
+    entry_with_title = MusicEntry(
+        track,
+        ctx,
+        radio_station=station,
+        radio_now_playing="Massive Attack – Teardrop",
+    )
+    view_with_title = NowPlayingView(music, entry_with_title, session=session)
+    text_with_title = _texts(view_with_title)
+    assert "LIVE RADIO" in text_with_title
+    assert "Started by **Nick**" in text_with_title
+    assert "🎵 Massive Attack – Teardrop" in text_with_title
+    assert text_with_title.index("Started by **Nick**") < text_with_title.index(
+        "🎵 Massive Attack – Teardrop"
+    )
+
+    # Ended card omits live song line.
+    view_ended = NowPlayingView(music, entry_with_title, ended=True, session=session)
+    assert "🎵" not in _texts(view_ended)
+
+
+def test_radio_title_updater_updates_card_skips_unchanged_and_cancels_on_stop_and_retune(monkeypatch):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock=clock)
+        guild, vc_chan, _player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station_a = DEFAULT_RADIO_STATIONS[0]  # SomaFM Christmas Lounge
+        station_b = DEFAULT_RADIO_STATIONS[1]  # SomaFM Christmas Rocks!
+        yt_station = DEFAULT_RADIO_STATIONS[2]  # Lofi Girl Christmas (YouTube)
+        track_a = playable("st-a", station_a.name, station_a.url)
+        track_b = playable("st-b", station_b.name, station_b.url)
+        track_yt = playable("st-yt", yt_station.name, yt_station.url)
+
+        async def fake_search(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return None
+            if "xmasrocks" in query:
+                return [track_b]
+            if "youtube.com" in query:
+                return [track_yt]
+            return [track_a]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        titles = iter(
+            [
+                "Bing Crosby – White Christmas",
+                "Bing Crosby – White Christmas",  # unchanged -> no edit!
+                "Nat King Cole – The Christmas Song",
+                RuntimeError("transient HTTP error"),  # silent failure -> omit line!
+                "Trans-Siberian Orchestra – Carol of the Bells",  # after retune
+            ]
+        )
+        fetch_calls: list[str] = []
+
+        async def fake_fetch(url: str):
+            fetch_calls.append(url)
+            val = next(titles, None)
+            if isinstance(val, Exception):
+                raise val
+            return val
+
+        monkeypatch.setattr(music_module, "fetch_radio_song_title", fake_fetch)
+
+        poll_gate = asyncio.Event()
+        poll_waiting = asyncio.Event()
+        poll_sleeps: list[float] = []
+
+        async def fake_title_sleep(seconds: float):
+            poll_sleeps.append(seconds)
+            poll_waiting.set()
+            await poll_gate.wait()
+            poll_gate.clear()
+            poll_waiting.clear()
+            clock.now += seconds
+
+        music._title_sleep = fake_title_sleep
+
+        assert await music._start_radio(ctx, station_a)
+        session = music._session(guild.id)
+        card_msg = ctx.channel.sent[0]
+        first_title_task = session.radio_title_task
+        assert first_title_task is not None
+
+        # 1) Initial fetch populates the song title on the card.
+        await asyncio.wait_for(poll_waiting.wait(), timeout=1.0)
+        assert poll_sleeps == [RADIO_TITLE_POLL_SECONDS]
+        assert len(card_msg.edits) == 1
+        assert "🎵 Bing Crosby – White Christmas" in _texts(card_msg.view)
+
+        # 2) Second poll returns the SAME title -> must NOT trigger an edit.
+        poll_gate.set()
+        await asyncio.wait_for(poll_waiting.wait(), timeout=1.0)
+        assert len(card_msg.edits) == 1
+
+        # 3) Third poll returns a NEW title -> edits card with new song.
+        poll_gate.set()
+        await asyncio.wait_for(poll_waiting.wait(), timeout=1.0)
+        assert len(card_msg.edits) == 2
+        assert "🎵 Nat King Cole – The Christmas Song" in _texts(card_msg.view)
+
+        # 4) Fourth poll raises -> fails silently, omits song line, posts no error embed.
+        poll_gate.set()
+        await asyncio.wait_for(poll_waiting.wait(), timeout=1.0)
+        assert len(card_msg.edits) == 3
+        assert "🎵" not in _texts(card_msg.view)
+        assert len(ctx.channel.sent) == 1  # no error embed sent
+
+        # 5) Retune cancels the first updater task and starts one for station B.
+        tuner = _fake_interaction(guild=guild, user_id=99, voice_channel=vc_chan)
+        tuner.user.display_name = "Alex"
+        tuner.user.name = "Alex"
+        assert await music._retune_radio(tuner, station_b)
+        assert first_title_task.done()
+        second_title_task = session.radio_title_task
+        assert second_title_task is not None and second_title_task is not first_title_task
+
+        await asyncio.wait_for(poll_waiting.wait(), timeout=1.0)
+        assert "🎵 Trans-Siberian Orchestra – Carol of the Bells" in _texts(card_msg.view)
+
+        # 6) Stop cancels the active updater task cleanly.
+        await music._stop_radio(guild, disconnect=False)
+        assert second_title_task.done()
+        assert session.radio_title_task is None
+
+        # 7) YouTube station never starts a title updater and never fetches metadata.
+        fetch_count_before_yt = len(fetch_calls)
+        assert await music._start_radio(ctx, yt_station)
+        assert session.radio_title_task is None
+        assert session.radio.title_task is None
+        assert len(fetch_calls) == fetch_count_before_yt
+        assert "🎵" not in _texts(music.current_np_view[guild.id])
+        await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_title_updater_aborts_on_generation_change_and_cancels_on_unload(monkeypatch):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock=clock)
+        music._unloading = False
+        music._voice_status_cleanup_task = None
+        music._voice_status_tasks = set()
+        guild, vc_chan, _player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = DEFAULT_RADIO_STATIONS[0]
+        stream_track = playable("xmas-lounge", station.name, station.url)
+
+        async def fake_search(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return None
+            return [stream_track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        fetch_started = asyncio.Event()
+        fetch_release = asyncio.Event()
+
+        async def slow_fetch(_url: str):
+            fetch_started.set()
+            await fetch_release.wait()
+            return "Late Artist – Late Song"
+
+        monkeypatch.setattr(music_module, "fetch_radio_song_title", slow_fetch)
+
+        assert await music._start_radio(ctx, station)
+        session = music._session(guild.id)
+        card_msg = ctx.channel.sent[0]
+        title_task = session.radio_title_task
+        assert title_task is not None
+
+        # Bump mode_generation while fetch is in flight -> updater aborts without editing card!
+        await asyncio.wait_for(fetch_started.wait(), timeout=1.0)
+        session.mode_generation += 1
+        fetch_release.set()
+        await asyncio.wait_for(title_task, timeout=1.0)
+        assert card_msg.edits == []
+        assert "🎵" not in _texts(card_msg.view)
+        await music._stop_radio(guild, disconnect=False)
+
+        # Also verify cog_unload cancels an active title updater task.
+        fetch_started.clear()
+        fetch_release.clear()
+        assert await music._start_radio(ctx, station)
+        unload_title_task = session.radio_title_task
+        assert unload_title_task is not None and not unload_title_task.done()
+        await asyncio.wait_for(fetch_started.wait(), timeout=1.0)
+
+        monkeypatch.setattr(music, "_close_wavelink_pool", _noop_async)
+        monkeypatch.setattr(music, "shutdown_lavalink", _noop_async)
+        await music.cog_unload()
+        assert unload_title_task.done()
+        assert session.radio_title_task is None
 
     asyncio.run(scenario())

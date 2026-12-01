@@ -61,7 +61,12 @@ def no_live_calls(monkeypatch):
     def boom(*_args, **_kwargs):
         raise AssertionError("live Lavalink call")
 
+    async def no_title(*_args, **_kwargs):
+        return None
+
     monkeypatch.setattr(wavelink.Playable, "search", boom)
+    monkeypatch.setattr(wavelink.Pool, "fetch_tracks", boom)
+    monkeypatch.setattr(music_module, "fetch_radio_song_title", no_title)
 
 
 class _Clock:

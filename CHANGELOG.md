@@ -4,6 +4,20 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.8 — 2026-11-30
+
+### New stuff
+
+- `/radio` tuning static actually plays now—complete with mechanical dial clicks—instead of politely searching YouTube Music for a Windows file path and pretending nothing happened.
+- The live radio card now shows what's currently spinning (`Artist – Title`) whenever the station tells us, refreshing in place every 30 seconds so you don't have to Shazam your own bot.
+
+### Background
+
+- Fixed the 2.9.7 static-clip bug in `Music._resolve_tuning_track()` (`cogs/music.py`): routing a local Windows file path through `_search()` omitted `source=`, so Wavelink 3.5.2 defaulted to `TrackSource.YouTubeMusic` and sent `ytmsearch:<path>` to Lavalink. `_resolve_tuning_track()` now calls `wavelink.Playable.search(str(path), source=None)` so the bare path hits Lavalink's `local` source with no search prefix, while default `/play` search behavior stays unchanged.
+- Added `RADIO_TUNING_TIMEOUT_SECONDS = 4.0` and `Music._wait_radio_tuning()` so the full ~2s tuning clip (`assets/sounds/radio_tuning.mp3`, 2.04s with mechanical start/end dial clicks) finishes on track-end before starting the already-resolved station, with a 4-second safety timeout if Lavalink never emits track-end—still respecting pause/resume, `mode_lock`, `mode_generation`, and stop/retune cancellation without triggering stream-disconnect retries.
+- Added `cogs/utils/radio_metadata.py` and a per-guild 30-second title updater (`Music._start_radio_title_updater` / `_run_radio_title_updater` / `_apply_radio_title_update`) that polls SomaFM's public songs JSON API (`somafm.com/songs/<channel>.json`), Radio Paradise's now-playing API (`api.radioparadise.com/api/now_playing?chan=0`, with ICY fallback), and Icecast/Shoutcast ICY `StreamTitle` blocks (skipping empty first blocks and junk asset IDs, with off-thread fallback for raw Shoutcast v1).
+- YouTube stations omit the live song line without making network requests; unchanged titles skip card edits, failures fail silently and omit the line, edits preserve pause state and `browse_category` under `mode_lock`/`mode_generation`, and the per-guild updater task cancels cleanly on stop, retune, disconnect, node loss, and cog unload.
+
 ## v2.9.7 — 2026-11-30
 
 ### New stuff

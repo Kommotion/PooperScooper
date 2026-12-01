@@ -30,6 +30,7 @@ from cogs.utils.lavalink_server import (
     LavalinkServerManager,
     load_lavalink_settings,
 )
+from cogs.utils.radio_metadata import fetch_radio_song_title, station_supports_live_titles
 from cogs.utils.somafm_relay import rewrite_somafm_stream_url
 from cogs.utils.utils import load_credentials
 from cogs.utils.voice_status import VoiceStatusManager
@@ -77,6 +78,9 @@ RADIO_HEALTHY_SECONDS = 30.0
 # How often a quiet stream is checked for a dead link or silent player.
 RADIO_WATCH_SECONDS = 10.0
 RADIO_TUNING_SOUND_REL_PATH = Path("assets") / "sounds" / "radio_tuning.mp3"
+RADIO_TUNING_TIMEOUT_SECONDS = 4.0
+RADIO_TITLE_POLL_SECONDS = 30.0
+RADIO_TITLE_MIN_EDIT_INTERVAL_SECONDS = 5.0
 CONFIRM_TIMEOUT_SECONDS = 30.0
 
 
@@ -223,9 +227,11 @@ class RadioState:
         self.ctx = ctx
         self.idle_seconds = idle_seconds
         self.task: asyncio.Task | None = None
+        self.title_task: asyncio.Task | None = None
         self.track = None
         self.in_tuning = False
         self.pending_station_track = None
+        self.now_playing: str | None = None
         self.retries = 0
         self.stopping = False
         self.alone_since: float | None = None
@@ -1145,12 +1151,14 @@ class MusicEntry:
         *,
         radio_station: RadioStation | None = None,
         radio_tuned: bool = False,
+        radio_now_playing: str | None = None,
     ):
         self.track = track
         self.ctx = ctx
         self.started_at: datetime | None = None
         self.radio_station = radio_station
         self.radio_tuned = radio_tuned
+        self.radio_now_playing = radio_now_playing
 
 
 @dataclass
@@ -1195,6 +1203,7 @@ class GuildSession:
         self.volume = DEFAULT_VOLUME
         self.alone_notice_sent = False
         self.radio: RadioState | None = None
+        self.radio_title_task: asyncio.Task | None = None
         # F1: Node disconnect / recovery state
         self.node_disconnected = False
         self.pending_node_recovery: _NodeRecovery | None = None
@@ -1351,6 +1360,9 @@ class NowPlayingView(discord.ui.LayoutView):
             else:
                 status = "⏸️ **Paused**" if is_paused else "📻 **Live radio**"
                 lines = [status, f"{by_label} **{name}**"]
+                now_playing = getattr(self.entry, "radio_now_playing", None)
+                if now_playing:
+                    lines.append(f"🎵 {_plain(now_playing)}")
                 started = getattr(self.entry, "started_at", None)
                 if started is not None:
                     lines.append(f"-# <t:{int(started.timestamp())}:R>")
@@ -2394,13 +2406,13 @@ class Music(Cog):
         return first_loaded_track(result)
 
     async def _resolve_tuning_track(self) -> wavelink.Playable | None:
-        """Resolve the local radio-tuning static clip via Lavalink's local source."""
+        """Resolve the local radio-tuning static clip as a raw Lavalink identifier."""
         path = _radio_tuning_sound_path()
         if not path.is_file():
             log.warning("Radio tuning sound file missing: %s", path)
             return None
         try:
-            result = await self._search(str(path))
+            result = await wavelink.Playable.search(str(path), source=None)
         except Exception as exc:
             log.warning("Could not load radio tuning sound %s: %s", path, exc)
             return None
@@ -2408,6 +2420,223 @@ class Music(Cog):
         if track is None:
             log.warning("Radio tuning sound %s returned no playable tracks", path)
         return track
+
+    async def _fetch_radio_title(self, station: RadioStation) -> str | None:
+        """Fetch the current song title for a radio station (silent None on failure)."""
+        return await fetch_radio_song_title(station.url)
+
+    async def _wait_radio_title_poll(self, event: asyncio.Event, seconds: float) -> bool:
+        """Wait for `event` or `seconds` using `_title_sleep` so title polls stay isolated."""
+        if event.is_set():
+            return True
+        sleep_fn = getattr(self, "_title_sleep", asyncio.sleep)
+        waiter = asyncio.create_task(event.wait())
+        sleeper = asyncio.create_task(sleep_fn(seconds))
+        try:
+            done, pending = await asyncio.wait(
+                {waiter, sleeper},
+                return_when=asyncio.FIRST_COMPLETED,
+            )
+            for task in pending:
+                task.cancel()
+            if pending:
+                await asyncio.gather(*pending, return_exceptions=True)
+            return waiter in done and not waiter.cancelled()
+        except asyncio.CancelledError:
+            waiter.cancel()
+            sleeper.cancel()
+            await asyncio.gather(waiter, sleeper, return_exceptions=True)
+            raise
+
+    @staticmethod
+    def _cancel_radio_title_task_nowait(
+        session: GuildSession | None,
+        radio: RadioState | None = None,
+    ) -> list[asyncio.Task]:
+        """Cancel any active radio title-updater task(s) and return tasks safe to await."""
+        current = asyncio.current_task()
+        to_await: list[asyncio.Task] = []
+        seen: set[int] = set()
+        candidates = []
+        if session is not None and getattr(session, "radio_title_task", None) is not None:
+            candidates.append(session.radio_title_task)
+            session.radio_title_task = None
+        if radio is not None and getattr(radio, "title_task", None) is not None:
+            candidates.append(radio.title_task)
+            radio.title_task = None
+        for task in candidates:
+            if id(task) in seen:
+                continue
+            seen.add(id(task))
+            if task is current:
+                continue
+            if not task.done():
+                task.cancel()
+                to_await.append(task)
+        return to_await
+
+    async def _cancel_radio_title_task(
+        self,
+        session: GuildSession | None,
+        radio: RadioState | None = None,
+    ) -> None:
+        tasks_to_await = self._cancel_radio_title_task_nowait(session, radio)
+        for task in tasks_to_await:
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.debug("Radio title updater task ended with error during cancel", exc_info=True)
+
+    def _start_radio_title_updater(
+        self,
+        session: GuildSession,
+        radio: RadioState,
+        expected_generation: int,
+    ) -> asyncio.Task | None:
+        """Ensure at most one title-updater task per guild is running for `radio`."""
+        self._cancel_radio_title_task_nowait(session, radio)
+        if not station_supports_live_titles(radio.station.url):
+            return None
+        task = asyncio.create_task(
+            self._run_radio_title_updater(session, radio, expected_generation),
+            name=f"pooperscooper-radio-title-{session.guild_id}",
+        )
+        radio.title_task = task
+        session.radio_title_task = task
+        return task
+
+    async def _apply_radio_title_update(
+        self,
+        session: GuildSession,
+        radio: RadioState,
+        expected_generation: int,
+        title: str | None,
+    ) -> bool:
+        async with session.mode_lock:
+            if (
+                radio.stopping
+                or session.radio is not radio
+                or session.mode_generation != expected_generation
+                or session.node_disconnected
+            ):
+                return False
+            if title == radio.now_playing:
+                return False
+            guild_id = session.guild_id
+            self._ensure_np_state()
+            message = self.current_np_message.get(guild_id)
+            entry = self.current_np_entry.get(guild_id)
+            current_view = self.current_np_view.get(guild_id)
+            if message is None or entry is None or current_view is None:
+                return False
+            if getattr(entry, "radio_station", None) != radio.station:
+                return False
+
+            guild = getattr(radio.ctx, "guild", None) or getattr(message, "guild", None)
+            player = self._get_player(guild) if guild is not None else None
+            if player is None or (guild is not None and self._voice_is_dead(guild, player)):
+                return False
+
+            is_paused = bool(getattr(player, "paused", False))
+            browse_category = getattr(current_view, "browse_category", None)
+            prev_title = getattr(entry, "radio_now_playing", None)
+            entry.radio_now_playing = title
+            view = NowPlayingView(
+                self,
+                entry,
+                message,
+                is_paused=is_paused,
+                session=session,
+                browse_category=browse_category,
+            )
+            try:
+                edited = await message.edit(
+                    view=view,
+                    attachments=self.disc_files(is_playing=not is_paused),
+                    allowed_mentions=NO_MENTIONS,
+                )
+            except discord.NotFound:
+                view.stop()
+                entry.radio_now_playing = prev_title
+                self._forget_np(guild_id)
+                return False
+            except discord.HTTPException as exc:
+                view.stop()
+                entry.radio_now_playing = prev_title
+                log.debug("Could not update radio song title on card in guild %s: %s", guild_id, exc)
+                return False
+
+            radio.now_playing = title
+            self._release_np_view(guild_id)
+            self._remember_np(guild_id, edited, entry, view)
+            return True
+
+    async def _run_radio_title_updater(
+        self,
+        session: GuildSession,
+        radio: RadioState,
+        expected_generation: int,
+    ) -> None:
+        """Poll live station metadata every ~30s and update the radio card when changed."""
+        current_task = asyncio.current_task()
+        last_edit_at: float | None = None
+        try:
+            while not radio.stopping and not radio.stop_event.is_set():
+                if (
+                    session.radio is not radio
+                    or session.mode_generation != expected_generation
+                    or session.node_disconnected
+                ):
+                    break
+
+                try:
+                    title = await self._fetch_radio_title(radio.station)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as exc:
+                    log.debug(
+                        "Radio title fetch failed for %r in guild %s: %s",
+                        radio.station.name,
+                        session.guild_id,
+                        exc,
+                    )
+                    title = None
+
+                if (
+                    radio.stopping
+                    or radio.stop_event.is_set()
+                    or session.radio is not radio
+                    or session.mode_generation != expected_generation
+                    or session.node_disconnected
+                ):
+                    break
+
+                if title != radio.now_playing:
+                    now = self._clock()
+                    if last_edit_at is None or (now - last_edit_at) >= RADIO_TITLE_MIN_EDIT_INTERVAL_SECONDS:
+                        edited = await self._apply_radio_title_update(
+                            session,
+                            radio,
+                            expected_generation,
+                            title,
+                        )
+                        if edited:
+                            last_edit_at = self._clock()
+
+                stopped = await self._wait_radio_title_poll(radio.stop_event, RADIO_TITLE_POLL_SECONDS)
+                if stopped:
+                    break
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            log.debug("Radio title updater stopped in guild %s: %s", session.guild_id, exc)
+        finally:
+            if radio.title_task is current_task:
+                radio.title_task = None
+            if getattr(session, "radio_title_task", None) is current_task:
+                session.radio_title_task = None
 
     async def _notify_radio_idle(self, radio: RadioState) -> None:
         if radio.idle_notified:
@@ -2444,6 +2673,9 @@ class Music(Cog):
             log.warning("Could not send radio failure notice")
 
     async def _disconnect_radio_voice(self, guild: discord.Guild) -> None:
+        session = self._sessions.get(guild.id)
+        if session is not None:
+            await self._cancel_radio_title_task(session, session.radio)
         player = self._get_player(guild)
         vc = player or getattr(guild, "voice_client", None)
         channel = getattr(vc, "channel", None) if vc is not None else None
@@ -2477,6 +2709,7 @@ class Music(Cog):
             radio.stream_ended.set()
             radio.resume_event.set()
             radio.task = None
+        await self._cancel_radio_title_task(session, radio)
         if disconnect:
             guild = getattr(radio.ctx, "guild", None)
             if guild is not None:
@@ -2515,6 +2748,7 @@ class Music(Cog):
             session.radio = None
             session.mode_generation += 1
 
+        await self._cancel_radio_title_task(session, target)
         current = asyncio.current_task()
         if task is not None and task is not current and not task.done():
             task.cancel()
@@ -2652,6 +2886,73 @@ class Music(Cog):
         stopped = await self._wait_event_or_watch(radio.stop_event, delay)
         if stopped or radio.stopping or session.radio is not radio:
             return False
+        return True
+
+    async def _wait_radio_tuning(
+        self,
+        session: GuildSession,
+        radio: RadioState,
+    ) -> bool:
+        """Wait for the radio tuning static clip to finish, with a safety timeout.
+
+        Returns True when radio should stop (stopping, superseded, node lost,
+        voice dead, or idle), or False when it is time to start the station.
+        """
+        guild = radio.ctx.guild
+        remaining = RADIO_TUNING_TIMEOUT_SECONDS
+        while not radio.stopping and session.radio is radio and not session.node_disconnected:
+            player = self._get_player(guild)
+            if player is None or self._voice_is_dead(guild, player):
+                return True
+
+            channel = getattr(player, "channel", None)
+            if self._radio_idle_expired(radio, channel):
+                await self._notify_radio_idle(radio)
+                return True
+
+            if radio.stream_ended.is_set():
+                return False
+
+            if getattr(player, "paused", False):
+                if await self._wait_radio_unpaused(session, radio):
+                    return True
+                continue
+
+            if remaining <= 0:
+                log.warning(
+                    "Radio tuning clip timed out after %.1fs for %r in guild %s; starting station",
+                    RADIO_TUNING_TIMEOUT_SECONDS,
+                    radio.station.name,
+                    session.guild_id,
+                )
+                return False
+
+            before = self._clock()
+            ended = await self._wait_event_or_watch(radio.stream_ended, remaining)
+            if radio.stopping or session.radio is not radio or session.node_disconnected:
+                return True
+            if ended:
+                return False
+
+            player = self._get_player(guild)
+            if player is None or self._voice_is_dead(guild, player):
+                return True
+            if getattr(player, "paused", False):
+                continue
+
+            elapsed = max(0.0, self._clock() - before)
+            remaining -= elapsed if elapsed > 0 else remaining
+            if remaining <= 0:
+                log.warning(
+                    "Radio tuning clip timed out after %.1fs for %r in guild %s; starting station",
+                    RADIO_TUNING_TIMEOUT_SECONDS,
+                    radio.station.name,
+                    session.guild_id,
+                )
+                return False
+
+            if not getattr(player, "playing", False):
+                return False
         return True
 
     async def _wait_radio_stream(
@@ -2821,9 +3122,16 @@ class Music(Cog):
                     current_started_at = self._clock()
                     radio.started = True
                     if not radio.card_shown:
-                        entry = MusicEntry(track, radio.ctx, radio_station=radio.station)
-                        await self.present_now_playing(entry, session=session)
-                        radio.card_shown = True
+                        entry = MusicEntry(
+                            track,
+                            radio.ctx,
+                            radio_station=radio.station,
+                            radio_now_playing=radio.now_playing,
+                        )
+                        card = await self.present_now_playing(entry, session=session)
+                        radio.card_shown = card is not None
+                        if radio.card_shown and radio.title_task is None and not radio.stopping:
+                            self._start_radio_title_updater(session, radio, session.mode_generation)
                     await self.refresh_music_presence()
                     channel = getattr(player, "channel", None)
                     if (
@@ -2835,7 +3143,10 @@ class Music(Cog):
                 else:
                     first_wait = False
 
-                stop_now = await self._wait_radio_stream(session, radio, current_started_at)
+                if radio.in_tuning:
+                    stop_now = await self._wait_radio_tuning(session, radio)
+                else:
+                    stop_now = await self._wait_radio_stream(session, radio, current_started_at)
                 if stop_now or radio.stopping or session.radio is not radio:
                     break
 
@@ -3027,6 +3338,8 @@ class Music(Cog):
                     self._run_radio(session, radio, already_playing=True, started_at=started_at),
                     name=f"pooperscooper-radio-{session.guild_id}",
                 )
+                if radio.card_shown:
+                    self._start_radio_title_updater(session, radio, radio_gen)
                 return True
 
         if aborted_after_card:
@@ -3133,6 +3446,7 @@ class Music(Cog):
                 old_task = old_radio.task
                 session.radio = new_radio
 
+        await self._cancel_radio_title_task(session, old_radio)
         current_task = asyncio.current_task()
         if old_task is not None and old_task is not current_task and not old_task.done():
             old_task.cancel()
@@ -3180,6 +3494,8 @@ class Music(Cog):
                 self._run_radio(session, new_radio, already_playing=True, started_at=started_at),
                 name=f"pooperscooper-radio-{session.guild_id}",
             )
+            if new_radio.card_shown:
+                self._start_radio_title_updater(session, new_radio, retune_gen)
             return True
 
     @commands.Cog.listener()
@@ -3494,6 +3810,7 @@ class Music(Cog):
                     radio.stream_ended.set()
                     radio.stop_event.set()
                     radio.resume_event.set()
+                self._cancel_radio_title_task_nowait(session, radio)
                 session.next_song.set()
                 session.queue_ready.set()
             except Exception:
@@ -3529,6 +3846,7 @@ class Music(Cog):
             radio.resume_event.set()
             task = radio.task
             session.radio = None
+        await self._cancel_radio_title_task(session, radio)
         current = asyncio.current_task()
         if task is not None and task is not current and not task.done():
             task.cancel()
@@ -3622,6 +3940,7 @@ class Music(Cog):
                         self._run_radio(session, radio, already_playing=True),
                         name=f"pooperscooper-radio-{session.guild_id}",
                     )
+                    self._start_radio_title_updater(session, radio, session.mode_generation)
                     return True
                 return False
 
@@ -5221,6 +5540,7 @@ class Music(Cog):
                 session.task.cancel()
                 pending.append(session.task)
             radio = session.radio
+            pending.extend(self._cancel_radio_title_task_nowait(session, radio))
             if radio is not None:
                 radio.disconnect_on_exit = False
                 radio.stopping = True
