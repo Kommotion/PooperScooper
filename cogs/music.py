@@ -4470,8 +4470,8 @@ class Music(Cog):
         description="Start a nonstop radio station in your voice channel.",
     )
     @app_commands.describe(
-        category="Optional genre to filter the station list.",
-        station="Choose a radio station to play.",
+        category="Optional genre to filter stations or start its first station.",
+        station="Optional radio station to play.",
     )
     @app_commands.choices(
         category=[app_commands.Choice(name=c, value=c) for c in RADIO_CATEGORIES],
@@ -4480,26 +4480,53 @@ class Music(Cog):
     async def radio(
         self,
         interaction: discord.Interaction,
-        station: str,
         category: str | None = None,
+        station: str | None = None,
     ) -> None:
         """Start a configured radio station as a nonstop live stream with no queue."""
+        station_name = " ".join(str(station or "").split())
+        category_name = " ".join(str(category or "").split())
+        if not station_name and not category_name:
+            msg = "Pick a category or a station to start radio."
+            if interaction.response.is_done():
+                await interaction.followup.send(msg, ephemeral=True)
+            else:
+                await interaction.response.send_message(msg, ephemeral=True)
+            return
+
         ctx = await commands.Context.from_interaction(interaction)
         if not interaction.response.is_done():
             await interaction.response.defer(thinking=True)
 
         stations = radio_stations_for(_guild_config(ctx.guild.id))
-        chosen = find_radio_station(stations, station)
-        if chosen is None:
-            await ctx.send(
-                embed=discord.Embed(
-                    title="Unknown radio station",
-                    description="Pick a station from the /radio list.",
-                    colour=discord.Colour.red(),
-                ),
-                allowed_mentions=NO_MENTIONS,
+        if station_name:
+            chosen = find_radio_station(stations, station_name)
+            if chosen is None:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="Unknown radio station",
+                        description="Pick a station from the /radio list.",
+                        colour=discord.Colour.red(),
+                    ),
+                    allowed_mentions=NO_MENTIONS,
+                )
+                return
+        else:
+            chosen = (
+                next((s for s in stations if s.category == category_name), None)
+                if category_name in RADIO_CATEGORIES
+                else None
             )
-            return
+            if chosen is None:
+                await ctx.send(
+                    embed=discord.Embed(
+                        title="No stations in category",
+                        description=f"No configured radio stations found for **{_plain(category_name)}**.",
+                        colour=discord.Colour.red(),
+                    ),
+                    allowed_mentions=NO_MENTIONS,
+                )
+                return
 
         session = self._session(ctx.guild.id)
         conflict_prompted = False

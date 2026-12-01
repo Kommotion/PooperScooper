@@ -2246,7 +2246,7 @@ def test_s7_aborted_slash_play_and_radio_resolve_deferred_thinking(monkeypatch):
         monkeypatch.setattr(commands.Context, "from_interaction", from_radio)
         music._resolve_radio_track = aborting_radio_resolve
 
-        await Music.radio.callback(music, radio_inter, DEFAULT_RADIO_STATIONS[0].name)
+        await Music.radio.callback(music, radio_inter, station=DEFAULT_RADIO_STATIONS[0].name)
         assert radio_state["deferred"] is True
         assert any("Playback changed" in (m.content or "") for m in radio_ctx.sent)
         assert music._session(guild.id).radio is None
@@ -2266,7 +2266,7 @@ def test_s7_aborted_slash_play_and_radio_resolve_deferred_thinking(monkeypatch):
             return radio_ctx2
 
         monkeypatch.setattr(commands.Context, "from_interaction", from_radio2)
-        await Music.radio.callback(music, radio_inter2, DEFAULT_RADIO_STATIONS[0].name)
+        await Music.radio.callback(music, radio_inter2, station=DEFAULT_RADIO_STATIONS[0].name)
         assert radio_state2["deferred"] is True
         assert radio_state2["deleted"] == 1
 

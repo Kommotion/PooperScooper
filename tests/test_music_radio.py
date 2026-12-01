@@ -380,14 +380,18 @@ def test_radio_top_level_command_shape_and_no_subcommand_group():
     assert cmd.name == "radio"
     assert cmd.description == "Start a nonstop radio station in your voice channel."
     assert cmd.guild_only is True
-    assert [p.name for p in cmd.parameters] == ["station", "category"]
-    station_param, category_param = cmd.parameters
-    assert station_param.required is True
-    assert station_param.autocomplete is True
+    assert [p.name for p in cmd.parameters] == ["category", "station"]
+    category_param, station_param = cmd.parameters
     assert category_param.required is False
+    assert station_param.required is False
+    assert station_param.autocomplete is True
     assert [(c.name, c.value) for c in category_param.choices] == [
         (label, label) for label in RADIO_CATEGORIES
     ]
+
+    payload = cmd.to_dict(discord.app_commands.CommandTree(discord.Client(intents=discord.Intents.none())))
+    assert [opt["name"] for opt in payload["options"]] == ["category", "station"]
+    assert all(not opt.get("required", False) for opt in payload["options"])
 
     assert not hasattr(Music, "radio_group")
     assert not hasattr(Music, "radio_start")
@@ -434,7 +438,7 @@ def test_radio_starts_nonstop_posts_now_playing_card_with_stop_button(monkeypatc
         monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
         music._join_author_voice = fake_join
 
-        await Music.radio.callback(music, interaction, "SomaFM Christmas Lounge")
+        await Music.radio.callback(music, interaction, station="SomaFM Christmas Lounge")
 
         assert interaction.response.deferred is True
         assert deleted_original == [True]
@@ -477,7 +481,7 @@ def test_radio_starts_nonstop_posts_now_playing_card_with_stop_button(monkeypatc
 
         monkeypatch.setattr(commands.Context, "from_interaction", from_bad_interaction)
         bad_inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
-        await Music.radio.callback(music, bad_inter, "Not A Real Station")
+        await Music.radio.callback(music, bad_inter, station="Not A Real Station")
         assert bad_ctx.sent
         assert bad_ctx.sent[-1].embed.title == "Unknown radio station"
         assert "Pick a station from the /radio list." in bad_ctx.sent[-1].embed.description
@@ -505,7 +509,7 @@ def test_prefix_stop_stops_radio_and_leaves_voice(monkeypatch):
         monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
         monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
 
-        await Music.radio.callback(music, interaction, "SomaFM Christmas Lounge")
+        await Music.radio.callback(music, interaction, station="SomaFM Christmas Lounge")
 
         session = music._session(guild.id)
         assert session.radio is not None
@@ -551,7 +555,7 @@ def test_radio_now_playing_stop_button_stops_radio_and_marks_card_ended(monkeypa
         monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
         monkeypatch.setattr("cogs.utils.server_config.get_guild_config", lambda _gid: None)
 
-        await Music.radio.callback(music, interaction, "SomaFM Groove Salad")
+        await Music.radio.callback(music, interaction, station="SomaFM Groove Salad")
 
         session = music._session(guild.id)
         assert session.radio is not None
@@ -933,7 +937,7 @@ def test_radio_while_queue_active_prompts_cancel_timeout_and_yes(monkeypatch):
         ctx._on_send = on_send
 
         inter = _fake_interaction(guild=guild, user_id=7, voice_channel=vc_chan)
-        await Music.radio.callback(music, inter, "SomaFM Groove Salad")
+        await Music.radio.callback(music, inter, station="SomaFM Groove Salad")
 
         assert len(seen_prompts) == 1
         assert seen_prompts[0].content == "A queue is playing. Clear it and start radio?"
@@ -1525,5 +1529,168 @@ def test_radio_card_uncategorized_stations_and_frozen_or_queue_cards(monkeypatch
             assert _selects(queue_card) == []
         finally:
             await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+
+def test_radio_category_only_starts_first_station_and_posts_card(monkeypatch):
+    async def scenario():
+        cfg = _load_support_config()
+        stations = radio_stations_for(cfg)
+        first_rock = next(s for s in stations if s.category == "Rock & Metal")
+
+        music = _music()
+        guild, vc_chan, player = _setup_voice(guild_id=cfg.guild_id)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        interaction = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        stream_track = playable("rock-1", first_rock.name, first_rock.url)
+
+        async def fake_search(_query, **_kwargs):
+            return [stream_track]
+
+        joined = []
+
+        async def fake_join(c):
+            joined.append(c)
+
+        async def from_interaction(_inter):
+            return ctx
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: cfg)
+        music._join_author_voice = fake_join
+
+        await Music.radio.callback(music, interaction, category="Rock & Metal")
+
+        assert interaction.response.deferred is True
+        assert joined == [ctx]
+        assert player.played == [stream_track]
+
+        session = music._session(guild.id)
+        assert session.radio is not None
+        assert session.radio.station == first_rock
+
+        np_view = music.current_np_view[guild.id]
+        card_text = _texts(np_view)
+        assert "LIVE RADIO" in card_text
+        assert first_rock.name in card_text
+
+        button_ids = {b.custom_id for b in _buttons(np_view)}
+        assert {"np_stop", "np_pause", "np_resume"} <= button_ids
+        assert not ({"np_skip", "np_repeat", "np_loop", "np_shuffle"} & button_ids)
+
+        selects = _selects(np_view)
+        assert [s.custom_id for s in selects] == ["np_radio_category", "np_radio_station"]
+        cat_select, _ = selects
+        assert [o.value for o in cat_select.options if o.default] == ["Rock & Metal"]
+
+        await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_neither_category_nor_station_replies_ephemeral_without_joining_voice(monkeypatch):
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        interaction = _fake_interaction(guild=guild, voice_channel=vc_chan)
+
+        joined = []
+
+        async def fake_join(c):
+            joined.append(c)
+
+        connect_calls = []
+
+        async def fake_connect(*_a, **_kw):
+            connect_calls.append(True)
+            return player
+
+        vc_chan.connect = fake_connect
+        music._join_author_voice = fake_join
+
+        await Music.radio.callback(music, interaction)
+
+        assert interaction.response.deferred is False
+        assert len(interaction.response.messages) == 1
+        content, kwargs = interaction.response.messages[0]
+        assert kwargs.get("ephemeral") is True
+        assert "category" in content.lower() and "station" in content.lower()
+        assert joined == []
+        assert connect_calls == []
+        assert player.played == []
+        assert music._session(guild.id).radio is None
+
+    asyncio.run(scenario())
+
+
+def test_radio_empty_or_invalid_category_errors_without_joining_voice(monkeypatch):
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+
+        joined = []
+
+        async def fake_join(c):
+            joined.append(c)
+
+        music._join_author_voice = fake_join
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        for bad_category in ("Hip Hop & R&B", "Not A Category"):
+            ctx = _FakeCtx(guild, voice_channel=vc_chan)
+            inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+
+            async def from_interaction(_inter, c=ctx):
+                return c
+
+            monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
+
+            await Music.radio.callback(music, inter, category=bad_category)
+
+            assert inter.response.deferred is True
+            assert ctx.sent
+            assert ctx.sent[-1].embed is not None
+            assert ctx.sent[-1].embed.title == "No stations in category"
+            assert joined == []
+            assert player.played == []
+            assert music._session(guild.id).radio is None
+
+    asyncio.run(scenario())
+
+
+def test_radio_station_overrides_category_for_playback(monkeypatch):
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        interaction = _fake_interaction(guild=guild, voice_channel=vc_chan)
+        stream_track = playable("groove-salad", "Groove Salad Stream")
+
+        async def fake_search(_query, **_kwargs):
+            return [stream_track]
+
+        async def from_interaction(_inter):
+            return ctx
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(commands.Context, "from_interaction", from_interaction)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        await Music.radio.callback(
+            music,
+            interaction,
+            category="Rock & Metal",
+            station="SomaFM Groove Salad",
+        )
+
+        session = music._session(guild.id)
+        assert session.radio is not None
+        assert session.radio.station.name == "SomaFM Groove Salad"
+        assert player.played == [stream_track]
+
+        await music._stop_radio(guild, disconnect=False)
 
     asyncio.run(scenario())

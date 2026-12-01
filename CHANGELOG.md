@@ -4,6 +4,19 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.6 — 2026-11-30
+
+### New stuff
+
+- `/radio` now shows `category` first, so you can pick a genre before scrolling stations—or just hit enter on a category to jump straight into its first station.
+- Running `/radio` with neither option gives a polite nudge instead of joining voice empty-handed.
+- The new option order on `/radio` shows up in Discord once Nick runs `!sync_commands`.
+
+### Background
+
+- `Music.radio` makes both `category` and `station` optional and declares `category` before `station` in the signature, `@app_commands.describe`, and `@app_commands.choices`, so Discord renders `category` first instead of hoisting a required `station` option ahead of it.
+- Passing `station` plays that station (ignoring `category` for playback, while `radio_autocomplete` still filters by `interaction.namespace.category`); passing only `category` starts that category's first configured station; passing neither replies ephemerally before deferring or joining voice, and invalid/empty categories error without connecting.
+
 ## v2.9.5 — 2026-11-30
 
 ### New stuff
