@@ -264,3 +264,141 @@ def test_fetch_failures_return_none_silently():
     assert asyncio.run(fetch_somafm_title("groovesalad", session=session)) is None
     assert asyncio.run(fetch_radioparadise_title(0, session=session)) is None
     assert asyncio.run(fetch_icy_title("http://listen.181fm.com/181-hardrock_128k.mp3", session=session)) is None
+
+
+def test_icy_somafm_and_radioparadise_time_out_without_blocking_event_loop():
+    """C) Hung ICY readexactly / SomaFM / Radio Paradise bodies hit strict total timeout off-loop."""
+
+    class _HungStreamReader:
+        async def readexactly(self, _n: int) -> bytes:
+            await asyncio.sleep(60)
+            return b""
+
+    class _HungIcyResponse(_FakeResponse):
+        def __init__(self) -> None:
+            super().__init__(status=200, headers={"icy-metaint": "16"})
+            self.content = _HungStreamReader()
+
+    class _HungJsonResponse(_FakeResponse):
+        async def json(self, content_type=None):
+            await asyncio.sleep(60)
+            return {}
+
+    async def scenario():
+        ticks = 0
+        stop_ticker = asyncio.Event()
+
+        async def ticker():
+            nonlocal ticks
+            while not stop_ticker.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        ticker_task = asyncio.create_task(ticker())
+        try:
+            icy_session = _FakeClientSession(lambda _u, _kw: _HungIcyResponse())
+            assert await asyncio.wait_for(
+                fetch_icy_title("https://strm112.1.fm/highvoltage_mobile_mp3", session=icy_session, timeout=0.08),
+                timeout=1.0,
+            ) is None
+
+            somafm_session = _FakeClientSession(lambda _u, _kw: _HungJsonResponse())
+            assert await asyncio.wait_for(
+                fetch_somafm_title("groovesalad", session=somafm_session, timeout=0.08),
+                timeout=1.0,
+            ) is None
+
+            rp_session = _FakeClientSession(lambda _u, _kw: _HungJsonResponse())
+            assert await asyncio.wait_for(
+                fetch_radioparadise_title(0, session=rp_session, timeout=0.08),
+                timeout=1.0,
+            ) is None
+
+            assert ticks >= 5, f"Event loop appeared blocked during metadata timeouts (ticks={ticks})"
+        finally:
+            stop_ticker.set()
+            await ticker_task
+
+    asyncio.run(scenario())
+
+
+def test_raw_socket_shoutcast_v1_fallback_enforces_total_timeout_without_blocking_loop():
+    """C) Slow/trickling Shoutcast v1 raw socket hits total deadline in a thread without blocking loop."""
+    import socket
+    import threading
+    import time
+
+    stop_server = threading.Event()
+    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    srv.bind(("127.0.0.1", 0))
+    srv.listen(2)
+    srv.settimeout(0.2)
+    port = srv.getsockname()[1]
+
+    def server_loop():
+        while not stop_server.is_set():
+            try:
+                conn, _ = srv.accept()
+            except TimeoutError:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(0.5)
+                try:
+                    conn.recv(1024)
+                except OSError:
+                    pass
+                # Send ICY 200 OK headers, then trickle 1 byte every 30ms forever
+                # (would defeat a naive per-recv socket timeout!).
+                conn.sendall(b"ICY 200 OK\r\nicy-metaint: 8192\r\n\r\n")
+                while not stop_server.is_set():
+                    try:
+                        conn.sendall(b"A")
+                    except OSError:
+                        break
+                    time.sleep(0.03)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    thread = threading.Thread(target=server_loop, daemon=True)
+    thread.start()
+
+    async def scenario():
+        ticks = 0
+        stop_ticker = asyncio.Event()
+
+        async def ticker():
+            nonlocal ticks
+            while not stop_ticker.is_set():
+                ticks += 1
+                await asyncio.sleep(0.01)
+
+        def bad_status(_url, _kw):
+            raise aiohttp.http_exceptions.BadStatusLine("ICY 200 OK")
+
+        ticker_task = asyncio.create_task(ticker())
+        try:
+            session = _FakeClientSession(bad_status)
+            started = time.monotonic()
+            result = await asyncio.wait_for(
+                fetch_icy_title(f"http://127.0.0.1:{port}/stream", session=session, timeout=0.18),
+                timeout=1.5,
+            )
+            elapsed = time.monotonic() - started
+            assert result is None
+            assert elapsed < 0.8
+            assert ticks >= 5, f"Event loop blocked during raw-socket ICY fallback (ticks={ticks})"
+        finally:
+            stop_ticker.set()
+            await ticker_task
+
+    try:
+        asyncio.run(scenario())
+    finally:
+        stop_server.set()
+        srv.close()
+        thread.join(timeout=1.0)

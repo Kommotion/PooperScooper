@@ -2252,3 +2252,277 @@ def test_radio_title_updater_aborts_on_generation_change_and_cancels_on_unload(m
         assert session.radio_title_task is None
 
     asyncio.run(scenario())
+
+
+def test_radio_station_select_acks_immediately_while_mode_lock_is_held(monkeypatch):
+    """A) station_select and _retune_radio must ack BEFORE waiting on mode_lock or I/O."""
+    async def scenario():
+        cfg = _load_support_config()
+        stations = radio_stations_for(cfg)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: cfg)
+
+        music = _music()
+        guild, vc_chan, player = _setup_voice(guild_id=cfg.guild_id, members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station_a = next(s for s in stations if s.category == "Pop & Top 40")
+        station_b = next(s for s in stations if s.category == "Pop & Top 40" and s.key != station_a.key)
+        track_a = playable("pop-a", station_a.name, station_a.url)
+        track_b = playable("pop-b", station_b.name, station_b.url)
+
+        search_started = False
+        tuning_waited = False
+        orig_wait_tuning = music._wait_radio_tuning
+
+        async def spy_wait_tuning(session, radio):
+            nonlocal tuning_waited
+            tuning_waited = True
+            return await orig_wait_tuning(session, radio)
+
+        music._wait_radio_tuning = spy_wait_tuning
+
+        async def search_fn(query, **_kwargs):
+            nonlocal search_started
+            if "radio_tuning.mp3" in query:
+                return None
+            if station_b.url.split("//", 1)[-1].split("/", 1)[-1] in query:
+                search_started = True
+                return [track_b]
+            return [track_a]
+
+        monkeypatch.setattr(wavelink.Playable, "search", search_fn)
+
+        assert await music._start_radio(ctx, station_a)
+        session = music._session(guild.id)
+        try:
+            card_msg = ctx.channel.sent[0]
+            _, st_select = _selects(card_msg.view)
+            tuner = _fake_interaction(guild=guild, user_id=99, voice_channel=vc_chan)
+            tuner.user.display_name = "Alex"
+            tuner.user.name = "Alex"
+            tuner.data = {"values": [station_b.key]}
+
+            played_before = len(player.played)
+            # Hold session.mode_lock and fire station_select concurrently.
+            await session.mode_lock.acquire()
+            try:
+                select_task = asyncio.create_task(st_select.callback(tuner))
+                await asyncio.sleep(0)
+                await asyncio.sleep(0)
+
+                # Interaction MUST already be acked even while mode_lock is still held,
+                # and BEFORE any Playable.search, player.play, or _wait_radio_tuning.
+                assert tuner.response.is_done() is True
+                assert tuner.response.deferred is True
+                assert search_started is False
+                assert len(player.played) == played_before
+                assert tuning_waited is False
+                assert not select_task.done()
+            finally:
+                session.mode_lock.release()
+
+            # Once mode_lock is released, the retune completes cleanly.
+            await asyncio.wait_for(select_task, timeout=2.0)
+            assert session.radio is not None
+            assert session.radio.station == station_b
+            assert player.played[-1] is track_b
+
+            # Calling _retune_radio directly after radio stops uses followup (already deferred),
+            # never response.send_message.
+            await music._stop_radio(guild, disconnect=False)
+            inactive_inter = _fake_interaction(guild=guild, user_id=99, voice_channel=vc_chan)
+            ok = await music._retune_radio(inactive_inter, station_a)
+            assert ok is False
+            assert inactive_inter.response.deferred is True
+            assert inactive_inter.response.messages == []
+            assert inactive_inter.followup.messages[-1][1]["ephemeral"] is True
+            assert "no longer active" in inactive_inter.followup.messages[-1][0]
+        finally:
+            await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_title_edit_releases_mode_lock_no_attachments_and_retune_wins_race(monkeypatch):
+    """B & D) Title edit does not hold mode_lock, does not re-upload attachments, and never clobbers a retune."""
+    async def scenario():
+        cfg = _load_support_config()
+        stations = radio_stations_for(cfg)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: cfg)
+
+        music = _music()
+        guild, vc_chan, player = _setup_voice(guild_id=cfg.guild_id, members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station_a = next(s for s in stations if s.category == "Pop & Top 40")
+        station_b = next(s for s in stations if s.category == "Pop & Top 40" and s.key != station_a.key)
+        track_a = playable("pop-a", station_a.name, station_a.url)
+        track_b = playable("pop-b", station_b.name, station_b.url)
+
+        async def search_fn(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return None
+            if station_b.url.split("//", 1)[-1].split("/", 1)[-1] in query:
+                return [track_b]
+            return [track_a]
+
+        monkeypatch.setattr(wavelink.Playable, "search", search_fn)
+
+        assert await music._start_radio(ctx, station_a)
+        session = music._session(guild.id)
+        try:
+            # Cancel background updater so we can drive _apply_radio_title_update deterministically.
+            await music._cancel_radio_title_task(session, session.radio)
+            card_msg = ctx.channel.sent[0]
+            radio_a = session.radio
+            gen_a = session.mode_generation
+
+            disc_files_calls = 0
+            orig_disc_files = music.disc_files
+
+            def spy_disc_files(*args, **kwargs):
+                nonlocal disc_files_calls
+                disc_files_calls += 1
+                return orig_disc_files(*args, **kwargs)
+
+            music.disc_files = spy_disc_files
+
+            # 1) Normal title edit: verify NO attachments / NO disc_files re-upload.
+            ok_title = await music._apply_radio_title_update(
+                session,
+                radio_a,
+                gen_a,
+                "Daft Punk – Around the World",
+            )
+            assert ok_title is True
+            assert disc_files_calls == 0
+            assert len(card_msg.edits) == 1
+            assert "attachments" not in card_msg.edits[0]
+            assert "🎵 Daft Punk – Around the World" in _texts(card_msg.view)
+
+            # 2) Slow/hanging title edit: mode_lock MUST be free during await message.edit,
+            #    and a concurrent station_select retune must win without being clobbered.
+            edit_entered = asyncio.Event()
+            edit_release = asyncio.Event()
+            lock_held_during_edit: list[bool] = []
+            title_edit_kwargs: list[dict] = []
+            orig_edit = card_msg.edit
+
+            async def hanging_once_edit(**kwargs):
+                if not edit_entered.is_set() and "attachments" not in kwargs:
+                    lock_held_during_edit.append(session.mode_lock.locked())
+                    title_edit_kwargs.append(dict(kwargs))
+                    edit_entered.set()
+                    await edit_release.wait()
+                    # Do NOT overwrite card_msg.view if a retune already replaced it; simulate Discord returning msg.
+                    return card_msg
+                return await orig_edit(**kwargs)
+
+            card_msg.edit = hanging_once_edit
+
+            title_update_task = asyncio.create_task(
+                music._apply_radio_title_update(
+                    session,
+                    radio_a,
+                    gen_a,
+                    "Stale Artist – Stale Song",
+                )
+            )
+            await asyncio.wait_for(edit_entered.wait(), timeout=1.0)
+            assert lock_held_during_edit == [False]
+            assert "attachments" not in title_edit_kwargs[0]
+            assert disc_files_calls == 0
+            assert not session.mode_lock.locked()
+
+            # Retune via station_select while the title edit is still hanging!
+            _, st_select = _selects(card_msg.view)
+            tuner = _fake_interaction(guild=guild, user_id=99, voice_channel=vc_chan)
+            tuner.user.display_name = "Alex"
+            tuner.user.name = "Alex"
+            tuner.data = {"values": [station_b.key]}
+
+            await asyncio.wait_for(st_select.callback(tuner), timeout=2.0)
+            assert tuner.response.deferred is True
+            assert session.radio.station == station_b
+            view_after_retune = music.current_np_view[guild.id]
+            entry_after_retune = music.current_np_entry[guild.id]
+            assert station_b.name in _texts(view_after_retune)
+
+            # Release the hanging title edit: it must return False, stop its stale view,
+            # and NOT overwrite station B's card/view/entry/now_playing.
+            stale_view = title_edit_kwargs[0]["view"]
+            edit_release.set()
+            applied = await asyncio.wait_for(title_update_task, timeout=1.0)
+            assert applied is False
+            assert stale_view.is_finished() is True
+            assert music.current_np_view[guild.id] is view_after_retune
+            assert music.current_np_entry[guild.id] is entry_after_retune
+            assert session.radio.station == station_b
+            assert session.radio.now_playing is None
+            assert "Stale Artist" not in _texts(music.current_np_view[guild.id])
+        finally:
+            await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_title_updater_allows_only_one_in_flight_fetch_per_guild(monkeypatch):
+    """Ensure per-guild title fetches never overlap or pile up."""
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock=clock)
+        guild, vc_chan, _player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = DEFAULT_RADIO_STATIONS[0]
+        stream_track = playable("xmas-lounge", station.name, station.url)
+
+        async def fake_search(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return None
+            return [stream_track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        active = 0
+        max_active = 0
+        first_entered = asyncio.Event()
+        release_first = asyncio.Event()
+
+        async def slow_fetch(_url: str):
+            nonlocal active, max_active
+            active += 1
+            max_active = max(max_active, active)
+            first_entered.set()
+            try:
+                await release_first.wait()
+                return "Artist – Song"
+            finally:
+                active -= 1
+
+        monkeypatch.setattr(music_module, "fetch_radio_song_title", slow_fetch)
+
+        assert await music._start_radio(ctx, station)
+        session = music._session(guild.id)
+        try:
+            await asyncio.wait_for(first_entered.wait(), timeout=1.0)
+            # Even if a second updater coroutine runs concurrently for the same guild,
+            # the per-guild fetch lock ensures at most 1 in-flight fetch.
+            extra_task = asyncio.create_task(
+                music._run_radio_title_updater(session, session.radio, session.mode_generation)
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert active == 1
+            assert max_active == 1
+
+            release_first.set()
+            extra_task.cancel()
+            try:
+                await extra_task
+            except asyncio.CancelledError:
+                pass
+            assert max_active == 1
+        finally:
+            release_first.set()
+            await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())

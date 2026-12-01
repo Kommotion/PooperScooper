@@ -19,6 +19,8 @@ import logging
 import re
 import socket
 import ssl
+import threading
+import time
 from urllib.parse import urljoin, urlsplit
 
 import aiohttp
@@ -270,10 +272,11 @@ async def fetch_somafm_title(
         headers={"User-Agent": RADIO_METADATA_USER_AGENT},
     )
     try:
-        async with active_session.get(api_url, timeout=client_timeout) as resp:
-            if resp.status != 200:
-                return None
-            payload = await resp.json(content_type=None)
+        async with asyncio.timeout(timeout):
+            async with active_session.get(api_url, timeout=client_timeout) as resp:
+                if resp.status != 200:
+                    return None
+                payload = await resp.json(content_type=None)
         return parse_somafm_songs_payload(payload)
     except asyncio.CancelledError:
         raise
@@ -300,10 +303,11 @@ async def fetch_radioparadise_title(
         headers={"User-Agent": RADIO_METADATA_USER_AGENT},
     )
     try:
-        async with active_session.get(api_url, timeout=client_timeout) as resp:
-            if resp.status != 200:
-                return None
-            payload = await resp.json(content_type=None)
+        async with asyncio.timeout(timeout):
+            async with active_session.get(api_url, timeout=client_timeout) as resp:
+                if resp.status != 200:
+                    return None
+                payload = await resp.json(content_type=None)
         return parse_radioparadise_payload(payload)
     except asyncio.CancelledError:
         raise
@@ -325,16 +329,48 @@ def _read_exact_socket(sock: socket.socket, count: int) -> bytes | None:
     return bytes(chunks)
 
 
+def _recv_with_deadline(
+    sock: socket.socket,
+    size: int,
+    deadline: float,
+    cancel_event: threading.Event | None = None,
+) -> bytes | None:
+    """Receive up to `size` bytes while honoring an absolute wall-clock `deadline`."""
+    while True:
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise TimeoutError("ICY raw socket read timed out")
+        sock.settimeout(min(remaining, 0.25))
+        try:
+            chunk = sock.recv(size)
+        except TimeoutError:
+            if time.monotonic() >= deadline:
+                raise TimeoutError("ICY raw socket read timed out")
+            continue
+        if not chunk:
+            return None
+        return chunk
+
+
 def _fetch_icy_title_raw_socket(
     url: str,
     timeout: float = RADIO_ICY_TIMEOUT_SECONDS,
     max_blocks: int = RADIO_ICY_MAX_BLOCKS,
     *,
     max_redirects: int = 3,
+    cancel_event: threading.Event | None = None,
 ) -> str | None:
     """Blocking raw-socket ICY reader for legacy Shoutcast v1 ('ICY 200 OK') servers."""
+    deadline = time.monotonic() + max(0.01, float(timeout))
     current_url = url
     for _ in range(max_redirects + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            return None
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
         parts = urlsplit(current_url)
         scheme = parts.scheme.lower()
         if scheme not in ("http", "https") or not parts.hostname:
@@ -345,14 +381,24 @@ def _fetch_icy_title_raw_socket(
         if parts.query:
             path = f"{path}?{parts.query}"
 
-        raw_sock = socket.create_connection((host, port), timeout=timeout)
+        try:
+            raw_sock = socket.create_connection((host, port), timeout=remaining)
+        except Exception as exc:
+            log.debug("Raw ICY metadata connect failed for %s: %s", current_url, exc)
+            return None
         sock: socket.socket = raw_sock
         try:
-            sock.settimeout(timeout)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return None
+            sock.settimeout(remaining)
             if scheme == "https":
                 ctx = ssl.create_default_context()
                 sock = ctx.wrap_socket(raw_sock, server_hostname=host)
-                sock.settimeout(timeout)
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    return None
+                sock.settimeout(remaining)
             host_header = host if (port in (80, 443)) else f"{host}:{port}"
             req = (
                 f"GET {path} HTTP/1.0\r\n"
@@ -365,7 +411,7 @@ def _fetch_icy_title_raw_socket(
 
             header_buf = bytearray()
             while b"\r\n\r\n" not in header_buf and len(header_buf) < 16384:
-                chunk = sock.recv(1024)
+                chunk = _recv_with_deadline(sock, 1024, deadline, cancel_event)
                 if not chunk:
                     return None
                 header_buf.extend(chunk)
@@ -398,7 +444,12 @@ def _fetch_icy_title_raw_socket(
 
             def take(n: int) -> bytes | None:
                 while len(remainder) < n:
-                    chunk = sock.recv(min(16384, n - len(remainder)))
+                    chunk = _recv_with_deadline(
+                        sock,
+                        min(16384, n - len(remainder)),
+                        deadline,
+                        cancel_event,
+                    )
                     if not chunk:
                         return None
                     remainder.extend(chunk)
@@ -441,6 +492,7 @@ async def fetch_icy_title(
     max_blocks: int = RADIO_ICY_MAX_BLOCKS,
 ) -> str | None:
     """Fetch the current song title from an HTTP/HTTPS stream's ICY metadata."""
+    deadline = time.monotonic() + max(0.01, float(timeout))
     client_timeout = aiohttp.ClientTimeout(total=timeout)
     owns_session = session is None
     active_session = session or aiohttp.ClientSession(
@@ -448,32 +500,52 @@ async def fetch_icy_title(
         headers={"User-Agent": RADIO_METADATA_USER_AGENT},
     )
     try:
-        async with active_session.get(
-            url,
-            headers={"Icy-MetaData": "1", "User-Agent": RADIO_METADATA_USER_AGENT},
-            timeout=client_timeout,
-        ) as resp:
-            if resp.status != 200:
+        async with asyncio.timeout(timeout):
+            async with active_session.get(
+                url,
+                headers={"Icy-MetaData": "1", "User-Agent": RADIO_METADATA_USER_AGENT},
+                timeout=client_timeout,
+            ) as resp:
+                if resp.status != 200:
+                    return None
+                metaint = _parse_metaint(resp.headers.get("icy-metaint"))
+                if metaint is None:
+                    return None
+                for _ in range(max_blocks):
+                    await resp.content.readexactly(metaint)
+                    len_byte = await resp.content.readexactly(1)
+                    meta_len = len_byte[0] * 16
+                    if meta_len == 0:
+                        continue
+                    meta_bytes = await resp.content.readexactly(meta_len)
+                    parsed = parse_icy_metadata_block(meta_bytes)
+                    if parsed:
+                        return parsed
                 return None
-            metaint = _parse_metaint(resp.headers.get("icy-metaint"))
-            if metaint is None:
-                return None
-            for _ in range(max_blocks):
-                await resp.content.readexactly(metaint)
-                len_byte = await resp.content.readexactly(1)
-                meta_len = len_byte[0] * 16
-                if meta_len == 0:
-                    continue
-                meta_bytes = await resp.content.readexactly(meta_len)
-                parsed = parse_icy_metadata_block(meta_bytes)
-                if parsed:
-                    return parsed
-            return None
     except asyncio.CancelledError:
         raise
     except aiohttp.http_exceptions.BadStatusLine:
-        # Legacy Shoutcast v1 returns "ICY 200 OK"; handle off-thread.
-        return await asyncio.to_thread(_fetch_icy_title_raw_socket, url, timeout, max_blocks)
+        # Legacy Shoutcast v1 returns "ICY 200 OK"; handle off-thread with remaining budget.
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return None
+        cancel_event = threading.Event()
+        try:
+            async with asyncio.timeout(remaining):
+                return await asyncio.to_thread(
+                    _fetch_icy_title_raw_socket,
+                    url,
+                    remaining,
+                    max_blocks,
+                    cancel_event=cancel_event,
+                )
+        except asyncio.CancelledError:
+            cancel_event.set()
+            raise
+        except Exception as exc:
+            cancel_event.set()
+            log.debug("Raw ICY fallback failed for %s: %s", url, exc)
+            return None
     except Exception as exc:
         log.debug("ICY metadata fetch failed for %s: %s", url, exc)
         return None
@@ -486,21 +558,25 @@ async def fetch_radio_song_title(
     url: str | None,
     *,
     session: aiohttp.ClientSession | None = None,
+    timeout: float | None = None,
 ) -> str | None:
     """Fetch the current 'Artist – Title' for a configured radio station URL."""
     if not station_supports_live_titles(url):
         return None
     assert isinstance(url, str)
 
+    meta_timeout = RADIO_METADATA_TIMEOUT_SECONDS if timeout is None else timeout
+    icy_timeout = RADIO_ICY_TIMEOUT_SECONDS if timeout is None else timeout
+
     slug = somafm_channel_slug(url)
     if slug is not None:
-        return await fetch_somafm_title(slug, session=session)
+        return await fetch_somafm_title(slug, session=session, timeout=meta_timeout)
 
     rp_chan = radioparadise_channel(url)
     if rp_chan is not None:
-        title = await fetch_radioparadise_title(rp_chan, session=session)
+        title = await fetch_radioparadise_title(rp_chan, session=session, timeout=meta_timeout)
         if title:
             return title
-        return await fetch_icy_title(url, session=session)
+        return await fetch_icy_title(url, session=session, timeout=icy_timeout)
 
-    return await fetch_icy_title(url, session=session)
+    return await fetch_icy_title(url, session=session, timeout=icy_timeout)

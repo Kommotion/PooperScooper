@@ -4,6 +4,20 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.9 — 2026-11-30
+
+### New stuff
+
+- Unjammed the `/radio` station switcher—picking a new station from the card no longer stalls with "PooperScooper did not respond in time" because the song-title updater was hogging the door.
+
+### Background
+
+- Fixed the 2.9.8 station-dropdown timeout in `NowPlayingView.station_select` and `Music._retune_radio` (`cogs/music.py`): `station_select` did not acknowledge the component interaction and `_retune_radio` waited on `session.mode_lock` before calling `interaction.response.defer()`, blowing Discord's 3-second interaction ack window whenever `mode_lock` was busy. Both `station_select` (right after `_guard` and station lookup) and `_retune_radio` (before touching `mode_lock`) now defer immediately, and `mode_lock` is no longer held across Discord HTTP calls (`_send_ephemeral`, `invalidate_current_np`, `refresh_music_presence`).
+- Refactored `Music._apply_radio_title_update()` to take only short snapshot and commit `mode_lock` sections around `message.edit()`, never holding `mode_lock` across network I/O or Discord edits, and to stop/discard stale views if a retune, stop, pause, or category change wins while an edit is in flight.
+- Title-only card edits no longer pass `attachments=self.disc_files(...)`, avoiding unnecessary spinning-disc GIF re-uploads on every song change while preserving the existing attachment.
+- Tightened end-to-end total timeouts in `cogs/utils/radio_metadata.py` (`asyncio.timeout` across SomaFM, Radio Paradise, and ICY `readexactly` reads, plus total-deadline and cancellation checks in `_fetch_icy_title_raw_socket`), added per-guild single-in-flight fetch serialization, and promoted unexpected updater errors to `warning`/`exception` logs.
+- Added offline regression tests covering immediate interaction ack under lock/edit contention, non-blocking title edits and retune races, attachment-free title edits, strict non-blocking metadata timeouts, and single in-flight fetch behavior.
+
 ## v2.9.8 — 2026-11-30
 
 ### New stuff
