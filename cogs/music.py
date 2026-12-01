@@ -1563,6 +1563,18 @@ class NowPlayingView(discord.ui.LayoutView):
             return False
         return True
 
+    def _log_radio_interaction(self, interaction: discord.Interaction, custom_id: str) -> None:
+        if self._radio_station is None:
+            return
+        guild_id = getattr(getattr(interaction, "guild", None), "id", None)
+        user_id = getattr(getattr(interaction, "user", None), "id", None)
+        log.info(
+            "Radio card interaction received: custom_id=%s guild=%s user=%s",
+            custom_id,
+            guild_id,
+            user_id,
+        )
+
     async def _refresh_card(self, interaction: discord.Interaction) -> None:
         if interaction.guild is None or not self.message or not self._is_current_np(interaction):
             return
@@ -1576,23 +1588,26 @@ class NowPlayingView(discord.ui.LayoutView):
             session=self.session,
             browse_category=self.browse_category,
         )
-        self.cog._release_np_view(interaction.guild.id)
         try:
-            edited = await self.message.edit(
-                view=view,
+            await self.cog._edit_np_card(
+                interaction.guild.id,
+                self.message,
+                self.entry,
+                view,
                 attachments=self.cog.disc_files(is_playing=not is_paused),
-                allowed_mentions=NO_MENTIONS,
+                fallback_is_paused=is_paused,
+                fallback_session=self.session,
+                fallback_browse_category=self.browse_category,
             )
         except (discord.NotFound, discord.HTTPException):
             return
-        self.cog._remember_np(interaction.guild.id, edited, self.entry, view)
 
     async def on_timeout(self) -> None:
         message = self.message
         guild = message.guild if message is not None else None
         if guild is None or self.cog.current_np_view.get(guild.id) is not self:
             return
-        self.cog.current_np_view.pop(guild.id, None)
+        self.cog._release_np_view(guild.id)
         player = guild.voice_client
         is_paused = isinstance(player, wavelink.Player) and bool(player.paused)
         frozen = NowPlayingView(
@@ -1621,17 +1636,20 @@ class NowPlayingView(discord.ui.LayoutView):
         await self.cog._button_skip(interaction)
 
     async def stop_button(self, interaction: discord.Interaction) -> None:
+        self._log_radio_interaction(interaction, "np_stop")
         if not await self._guard(interaction):
             return
         await self.cog._button_stop(interaction)
 
     async def pause_button(self, interaction: discord.Interaction) -> None:
+        self._log_radio_interaction(interaction, "np_pause")
         if not await self._guard(interaction):
             return
         await self.cog._button_pause(interaction)
         await self._refresh_card(interaction)
 
     async def resume_button(self, interaction: discord.Interaction) -> None:
+        self._log_radio_interaction(interaction, "np_resume")
         if not await self._guard(interaction):
             return
         await self.cog._button_resume(interaction)
@@ -1656,6 +1674,7 @@ class NowPlayingView(discord.ui.LayoutView):
         await self._refresh_card(interaction)
 
     async def category_select(self, interaction: discord.Interaction) -> None:
+        self._log_radio_interaction(interaction, "np_radio_category")
         if not await self._guard(interaction):
             return
         values = self._selected_values(self._category_select_item, interaction)
@@ -1666,6 +1685,7 @@ class NowPlayingView(discord.ui.LayoutView):
         await self._refresh_card(interaction)
 
     async def station_select(self, interaction: discord.Interaction) -> None:
+        self._log_radio_interaction(interaction, "np_radio_station")
         if not await self._guard(interaction):
             return
         values = self._selected_values(self._station_select_item, interaction)
@@ -1676,6 +1696,27 @@ class NowPlayingView(discord.ui.LayoutView):
         if not interaction.response.is_done():
             await interaction.response.defer()
         await self.cog._retune_radio(interaction, station)
+
+
+def _stop_superseded_view(view: discord.ui.BaseView | None) -> None:
+    """Stop a view without letting ViewStore.remove_view wipe a newer view's keys."""
+    if view is None:
+        return
+    if hasattr(view, "_BaseView__cancel_callback"):
+        view._BaseView__cancel_callback = None
+    if hasattr(view, "_cache_key"):
+        view._cache_key = None
+    if not view.is_finished():
+        view.stop()
+
+
+def entry_display_title(entry: MusicEntry) -> str:
+    """Human-facing title for logs: station name for radio, track title otherwise."""
+    station = getattr(entry, "radio_station", None)
+    if station is not None and getattr(station, "name", None):
+        return station.name
+    track = getattr(entry, "track", None)
+    return getattr(track, "title", None) or "Unknown track"
 
 
 class Music(Cog):
@@ -2092,6 +2133,100 @@ class Music(Cog):
         self.current_np_message.pop(guild_id, None)
         self.current_np_entry.pop(guild_id, None)
 
+    def _restore_np_view_on_edit_failure(
+        self,
+        guild_id: int,
+        message: discord.Message,
+        entry: MusicEntry,
+        *,
+        is_paused: bool = False,
+        session: GuildSession | None = None,
+        browse_category: str | None = None,
+    ) -> None:
+        """Re-register a live view if an edit failed after releasing the previous view."""
+        self._ensure_np_state()
+        if self.current_np_message.get(guild_id) is not message:
+            return
+        if self.current_np_view.get(guild_id) is not None:
+            return
+        fallback = NowPlayingView(
+            self,
+            entry,
+            message,
+            is_paused=is_paused,
+            session=session if session is not None else self._sessions.get(guild_id),
+            browse_category=browse_category,
+        )
+        conn = getattr(getattr(self, "bot", None), "_connection", None)
+        store_view = getattr(conn, "store_view", None)
+        if callable(store_view):
+            try:
+                store_view(fallback, message.id)
+            except Exception:
+                pass
+        self._remember_np(guild_id, message, entry, fallback)
+
+    async def _edit_np_card(
+        self,
+        guild_id: int,
+        message: discord.Message,
+        entry: MusicEntry,
+        view: NowPlayingView,
+        *,
+        attachments: list[discord.File] | None = None,
+        remember: bool = True,
+        restore_on_http_error: bool = True,
+        stop_view_on_error: bool = True,
+        fallback_entry: MusicEntry | None = None,
+        fallback_is_paused: bool = False,
+        fallback_session: GuildSession | None = None,
+        fallback_browse_category: str | None = None,
+    ) -> discord.Message:
+        """Release the superseded view, edit the card, and remember the new view on success."""
+        self._release_np_view(guild_id)
+        kwargs: dict[str, Any] = {
+            "view": view,
+            "allowed_mentions": NO_MENTIONS,
+        }
+        if attachments is not None:
+            kwargs["attachments"] = attachments
+        try:
+            edited = await message.edit(**kwargs)
+        except asyncio.CancelledError:
+            if stop_view_on_error:
+                _stop_superseded_view(view)
+            if restore_on_http_error:
+                self._restore_np_view_on_edit_failure(
+                    guild_id,
+                    message,
+                    fallback_entry or entry,
+                    is_paused=fallback_is_paused,
+                    session=fallback_session,
+                    browse_category=fallback_browse_category,
+                )
+            raise
+        except discord.NotFound:
+            if stop_view_on_error:
+                _stop_superseded_view(view)
+            self._forget_np(guild_id)
+            raise
+        except discord.HTTPException:
+            if stop_view_on_error:
+                _stop_superseded_view(view)
+            if restore_on_http_error:
+                self._restore_np_view_on_edit_failure(
+                    guild_id,
+                    message,
+                    fallback_entry or entry,
+                    is_paused=fallback_is_paused,
+                    session=fallback_session,
+                    browse_category=fallback_browse_category,
+                )
+            raise
+        if remember:
+            self._remember_np(guild_id, edited, entry, view)
+        return edited
+
     async def _newest_message_id(self, channel) -> int | None:
         try:
             async for recent in channel.history(limit=1):
@@ -2156,21 +2291,24 @@ class Music(Cog):
             is_latest = await self._message_is_latest(previous)
         reuse = should_reuse_now_playing(same_channel=same_channel, is_latest=is_latest)
 
+        display_title = entry_display_title(entry)
         if reuse and previous is not None:
-            self._release_np_view(guild_id)
             try:
-                edited = await previous.edit(
-                    view=view,
+                edited = await self._edit_np_card(
+                    guild_id,
+                    previous,
+                    entry,
+                    view,
                     attachments=self.disc_files(is_playing=not is_paused),
-                    allowed_mentions=NO_MENTIONS,
+                    restore_on_http_error=False,
+                    stop_view_on_error=False,
                 )
             except discord.NotFound:
-                self._forget_np(guild_id)
+                pass
             except discord.HTTPException:
-                log.warning("Could not edit the now playing card for %r", entry.track.title)
+                log.warning("Could not edit the now playing card for %r", display_title)
             else:
-                self._remember_np(guild_id, edited, entry, view)
-                log.info("Edited now playing card for %r", entry.track.title)
+                log.info("Edited now playing card for %r", display_title)
                 return edited
 
         await self.invalidate_current_np(guild_id)
@@ -2181,10 +2319,11 @@ class Music(Cog):
                 allowed_mentions=NO_MENTIONS,
             )
         except discord.HTTPException:
-            log.exception("Could not post a now playing card for %r", entry.track.title)
+            _stop_superseded_view(view)
+            log.exception("Could not post a now playing card for %r", display_title)
             return None
         self._remember_np(guild_id, message, entry, view)
-        log.info("Posted a new now playing card for %r", entry.track.title)
+        log.info("Posted a new now playing card for %r", display_title)
         return message
 
     async def _get_entry(self, session: GuildSession) -> MusicEntry:
@@ -2565,31 +2704,38 @@ class Music(Cog):
                 session=session,
                 browse_category=browse_category,
             )
+            self._release_np_view(guild_id)
 
         try:
-            edited = await message.edit(
-                view=view,
-                allowed_mentions=NO_MENTIONS,
+            edited = await self._edit_np_card(
+                guild_id,
+                message,
+                entry,
+                view,
+                remember=False,
+                restore_on_http_error=True,
+                fallback_entry=entry,
+                fallback_is_paused=is_paused,
+                fallback_session=session,
+                fallback_browse_category=browse_category,
             )
         except asyncio.CancelledError:
-            view.stop()
             raise
         except discord.NotFound:
-            view.stop()
-            async with session.mode_lock:
-                if (
-                    session.radio is radio
-                    and session.mode_generation == expected_generation
-                    and self.current_np_message.get(guild_id) is message
-                ):
-                    self._forget_np(guild_id)
             return False
         except discord.HTTPException as exc:
-            view.stop()
             log.warning("Could not update radio song title on card in guild %s: %s", guild_id, exc)
             return False
         except Exception:
-            view.stop()
+            _stop_superseded_view(view)
+            self._restore_np_view_on_edit_failure(
+                guild_id,
+                message,
+                entry,
+                is_paused=is_paused,
+                session=session,
+                browse_category=browse_category,
+            )
             log.exception("Unexpected error updating radio song title on card in guild %s", guild_id)
             return False
 
@@ -2601,16 +2747,21 @@ class Music(Cog):
                 and not session.node_disconnected
                 and self.current_np_message.get(guild_id) is message
                 and self.current_np_entry.get(guild_id) is entry
-                and self.current_np_view.get(guild_id) is current_view
+                and self.current_np_view.get(guild_id) is None
             )
             if not still_valid:
-                view.stop()
+                _stop_superseded_view(view)
                 return False
             entry.radio_now_playing = title
             view.entry = entry
             radio.now_playing = title
-            self._release_np_view(guild_id)
             self._remember_np(guild_id, edited, entry, view)
+            log.info(
+                "Updated radio card title in guild %s for %r: %r",
+                guild_id,
+                radio.station.name,
+                title,
+            )
             return True
 
     async def _run_radio_title_updater(
@@ -4652,23 +4803,26 @@ class Music(Cog):
             return
         player = self._get_player(guild)
         is_paused = bool(player.paused) if player else False
+        session = self._sessions.get(guild.id)
         view = NowPlayingView(
             self,
             entry,
             message,
             is_paused=is_paused,
-            session=self._sessions.get(guild.id),
+            session=session,
         )
-        self._release_np_view(guild.id)
         try:
-            edited = await message.edit(
-                view=view,
+            await self._edit_np_card(
+                guild.id,
+                message,
+                entry,
+                view,
                 attachments=self.disc_files(is_playing=not is_paused),
-                allowed_mentions=NO_MENTIONS,
+                fallback_is_paused=is_paused,
+                fallback_session=session,
             )
         except (discord.NotFound, discord.HTTPException):
             return
-        self._remember_np(guild.id, edited, entry, view)
 
     async def _set_repeat(self, guild_id: int, enabled: bool | None = None) -> bool:
         session = self._session(guild_id)

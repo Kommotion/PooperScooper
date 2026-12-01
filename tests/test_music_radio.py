@@ -2526,3 +2526,327 @@ def test_radio_title_updater_allows_only_one_in_flight_fetch_per_guild(monkeypat
             await music._stop_radio(guild, disconnect=False)
 
     asyncio.run(scenario())
+
+
+def _make_view_store():
+    from discord.ui.view import ViewStore
+
+    state = SimpleNamespace()
+    return ViewStore(state)
+
+
+class _ViewStoreMessage(_FakeMessage):
+    def __init__(self, message_id: int, channel, guild, view_store, content=None, view=None, embed=None):
+        super().__init__(message_id, channel, guild, content=content, view=view, embed=embed)
+        self._view_store = view_store
+
+    async def edit(self, **kwargs):
+        res = await super().edit(**kwargs)
+        if "view" in kwargs and kwargs["view"] is not None:
+            self._view_store.add_view(kwargs["view"], self.id)
+        return res
+
+
+class _ViewStoreChannel(_FakeChannel):
+    def __init__(self, channel_id: int, guild, view_store):
+        super().__init__(channel_id=channel_id, guild=guild)
+        self._view_store = view_store
+
+    async def send(self, *args, **kwargs):
+        msg_id = self._next_id
+        self._next_id += 1
+        content = args[0] if args else kwargs.get("content")
+        view = kwargs.get("view")
+        msg = _ViewStoreMessage(
+            msg_id,
+            self,
+            self.guild,
+            self._view_store,
+            content=content,
+            view=view,
+            embed=kwargs.get("embed"),
+        )
+        self.sent.append(msg)
+        if view is not None:
+            self._view_store.add_view(view, msg.id)
+        return msg
+
+
+async def _yield_loop(turns: int = 5) -> None:
+    for _ in range(turns):
+        await asyncio.sleep(0)
+
+
+def _component_interaction(guild, user, message, *, values: list[str] | None = None):
+    data = {"values": list(values)} if values is not None else {}
+    return SimpleNamespace(
+        guild=guild,
+        user=user,
+        channel=message.channel,
+        message=message,
+        data=data,
+        response=_FakeResponse(),
+        followup=_FakeFollowup(),
+    )
+
+
+def test_viewstore_dispatch_survives_title_refresh_retune_pause_resume_and_category(monkeypatch):
+    async def scenario():
+        store = _make_view_store()
+        guild, voice_channel, player = _setup_voice(guild_id=42, members=2)
+        channel = _ViewStoreChannel(500, guild, store)
+        user = SimpleNamespace(
+            id=77,
+            name="Tester",
+            display_name="Tester",
+            voice=SimpleNamespace(channel=voice_channel),
+            roles=[],
+        )
+
+        music = _music()
+        music.bot = SimpleNamespace(
+            user=SimpleNamespace(id=999),
+            voice_clients=[],
+            change_presence=_noop_async,
+            get_channel=lambda cid: channel if cid == channel.id else None,
+            _connection=SimpleNamespace(_views=store, store_view=store.add_view),
+        )
+
+        stations = [
+            RadioStation(
+                name="SomaFM Christmas Rocks!",
+                url="https://somafm.com/christmasrocks130.pls",
+                category="Eclectic",
+            ),
+            RadioStation(
+                name="SomaFM Groove Salad",
+                url="https://somafm.com/groovesalad130.pls",
+                category="Chill & Lo-fi",
+            ),
+        ]
+        monkeypatch.setattr(music_module, "radio_stations_for", lambda _cfg: stations)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: SimpleNamespace(music_radio_stations=stations))
+
+        async def _no_tuning(*_a, **_kw):
+            return None
+
+        async def _fake_search(query, **_kw):
+            return [playable(query, title="http://somafm.com", uri=query)]
+
+        async def _fake_title(_url):
+            return "Initial Artist - Track"
+
+        monkeypatch.setattr(music, "_resolve_tuning_track", _no_tuning)
+        monkeypatch.setattr(wavelink.Playable, "search", _fake_search)
+        monkeypatch.setattr(music_module, "fetch_radio_song_title", _fake_title)
+        # Prevent background title updater from racing; we drive _apply_radio_title_update explicitly.
+        monkeypatch.setattr(music, "_start_radio_title_updater", lambda *_a, **_kw: None)
+
+        # Spy on callbacks BEFORE creating any NowPlayingView so bound callbacks route through the spy.
+        called: list[tuple[str, int]] = []
+        errors: list[BaseException] = []
+        done_event = asyncio.Event()
+
+        orig_cat = NowPlayingView.category_select
+        orig_sta = NowPlayingView.station_select
+        orig_stop = NowPlayingView.stop_button
+        orig_pause = NowPlayingView.pause_button
+        orig_resume = NowPlayingView.resume_button
+
+        async def _run_spy(name: str, orig, self, interaction):
+            called.append((name, id(self)))
+            try:
+                return await orig(self, interaction)
+            except BaseException as exc:
+                errors.append(exc)
+                raise
+            finally:
+                done_event.set()
+
+        async def spy_cat(self, interaction):
+            return await _run_spy("np_radio_category", orig_cat, self, interaction)
+
+        async def spy_sta(self, interaction):
+            return await _run_spy("np_radio_station", orig_sta, self, interaction)
+
+        async def spy_stop(self, interaction):
+            return await _run_spy("np_stop", orig_stop, self, interaction)
+
+        async def spy_pause(self, interaction):
+            return await _run_spy("np_pause", orig_pause, self, interaction)
+
+        async def spy_resume(self, interaction):
+            return await _run_spy("np_resume", orig_resume, self, interaction)
+
+        monkeypatch.setattr(NowPlayingView, "category_select", spy_cat)
+        monkeypatch.setattr(NowPlayingView, "station_select", spy_sta)
+        monkeypatch.setattr(NowPlayingView, "stop_button", spy_stop)
+        monkeypatch.setattr(NowPlayingView, "pause_button", spy_pause)
+        monkeypatch.setattr(NowPlayingView, "resume_button", spy_resume)
+
+        async def dispatch_and_wait(component_type: int, custom_id: str, interaction) -> None:
+            done_event.clear()
+            store.dispatch_view(component_type, custom_id, interaction)
+            await asyncio.wait_for(done_event.wait(), timeout=2.0)
+            await asyncio.sleep(0)
+            assert not errors, f"View callback raised unexpected error: {errors!r}"
+
+        def assert_store_bound_to(message_id: int, expected_view: NowPlayingView) -> None:
+            assert message_id in store._views
+            dispatch_map = store._views[message_id]
+            for key in (
+                (3, "np_radio_category"),
+                (3, "np_radio_station"),
+                (2, "np_stop"),
+                (2, "np_pause"),
+                (2, "np_resume"),
+            ):
+                assert key in dispatch_map, f"Missing {key!r} in ViewStore for message {message_id}"
+                assert dispatch_map[key].view is expected_view
+
+        ctx = _FakeCtx(guild, user_id=77, voice_channel=voice_channel, channel=channel)
+        try:
+            assert await music._start_radio(ctx, stations[0])
+            msg = music.current_np_message[guild.id]
+            initial_view = music.current_np_view[guild.id]
+            assert_store_bound_to(msg.id, initial_view)
+
+            # (A) Initial card dispatches category and station through real ViewStore.
+            await dispatch_and_wait(3, "np_radio_category", _component_interaction(guild, user, msg, values=["Chill & Lo-fi"]))
+            assert called[-1] == ("np_radio_category", id(initial_view))
+            view_after_cat = music.current_np_view[guild.id]
+            assert view_after_cat is not initial_view
+            assert initial_view.is_finished()
+            assert_store_bound_to(msg.id, view_after_cat)
+
+            await dispatch_and_wait(3, "np_radio_station", _component_interaction(guild, user, msg, values=[stations[1].key]))
+            assert called[-1] == ("np_radio_station", id(view_after_cat))
+            view_after_initial_retune = music.current_np_view[guild.id]
+            assert view_after_initial_retune is not view_after_cat
+            assert view_after_cat.is_finished()
+            assert music._session(guild.id).radio.station == stations[1]
+            assert_store_bound_to(msg.id, view_after_initial_retune)
+
+            # (B) Title refresh via _apply_radio_title_update keeps dispatch alive on the NEW view.
+            session = music._session(guild.id)
+            updated = await music._apply_radio_title_update(session, session.radio, session.mode_generation, "New Artist - New Song")
+            assert updated is True
+            view_after_title = music.current_np_view[guild.id]
+            assert view_after_title is not view_after_initial_retune
+            assert view_after_initial_retune.is_finished()
+            assert_store_bound_to(msg.id, view_after_title)
+
+            # Dispatch category, pause, resume, station on the post-title-refresh chain!
+            await dispatch_and_wait(3, "np_radio_category", _component_interaction(guild, user, msg, values=["Eclectic"]))
+            assert called[-1] == ("np_radio_category", id(view_after_title))
+            view_after_cat2 = music.current_np_view[guild.id]
+            assert view_after_cat2 is not view_after_title
+            assert view_after_title.is_finished()
+            assert_store_bound_to(msg.id, view_after_cat2)
+
+            # (C) Pause and Resume refreshes keep dispatch working.
+            await dispatch_and_wait(2, "np_pause", _component_interaction(guild, user, msg))
+            assert called[-1] == ("np_pause", id(view_after_cat2))
+            assert player.paused is True
+            view_after_pause = music.current_np_view[guild.id]
+            assert view_after_pause is not view_after_cat2
+            assert view_after_cat2.is_finished()
+            assert_store_bound_to(msg.id, view_after_pause)
+
+            await dispatch_and_wait(2, "np_resume", _component_interaction(guild, user, msg))
+            assert called[-1] == ("np_resume", id(view_after_pause))
+            assert player.paused is False
+            view_after_resume = music.current_np_view[guild.id]
+            assert view_after_resume is not view_after_pause
+            assert view_after_pause.is_finished()
+            assert_store_bound_to(msg.id, view_after_resume)
+
+            # (C) Station select retune keeps dispatch working on the retuned view.
+            await dispatch_and_wait(3, "np_radio_station", _component_interaction(guild, user, msg, values=[stations[0].key]))
+            assert called[-1] == ("np_radio_station", id(view_after_resume))
+            assert session.radio.station == stations[0]
+            view_after_retune = music.current_np_view[guild.id]
+            assert view_after_retune is not view_after_resume
+            assert view_after_resume.is_finished()
+            assert_store_bound_to(msg.id, view_after_retune)
+
+            # (B/C) Title refresh after retune still dispatches np_stop on the NEW view.
+            updated2 = await music._apply_radio_title_update(session, session.radio, session.mode_generation, "Second Artist - Second Song")
+            assert updated2 is True
+            view_after_title2 = music.current_np_view[guild.id]
+            assert view_after_title2 is not view_after_retune
+            assert view_after_retune.is_finished()
+            assert_store_bound_to(msg.id, view_after_title2)
+
+            await dispatch_and_wait(2, "np_stop", _component_interaction(guild, user, msg))
+            assert called[-1] == ("np_stop", id(view_after_title2))
+            assert view_after_title2.is_finished()
+            assert session.radio is None
+
+            # (D) Superseded / stopped view does not fire.
+            before_count = len(called)
+            assert view_after_title.is_finished()
+            item = next(c for c in view_after_title.walk_children() if getattr(c, "custom_id", None) == "np_stop")
+            task = view_after_title._dispatch_item(item, _component_interaction(guild, user, msg))
+            assert task is None
+            done_event.clear()
+            store.dispatch_view(2, "np_stop", _component_interaction(guild, user, msg))
+            await _yield_loop()
+            assert not done_event.is_set()
+            assert len(called) == before_count
+
+            # (A) Also prove np_stop fires directly on a freshly posted initial card.
+            player2 = _FakePlayer(guild, voice_channel)
+            guild.voice_client = player2
+            guild.me.voice = SimpleNamespace(channel=voice_channel)
+            assert await music._start_radio(ctx, stations[0])
+            fresh_msg = music.current_np_message[guild.id]
+            fresh_view = music.current_np_view[guild.id]
+            assert_store_bound_to(fresh_msg.id, fresh_view)
+            await dispatch_and_wait(2, "np_stop", _component_interaction(guild, user, fresh_msg))
+            assert called[-1] == ("np_stop", id(fresh_view))
+            assert fresh_view.is_finished()
+            assert session.radio is None
+        finally:
+            await music._stop_radio(guild, disconnect=False)
+            music._release_np_view(guild.id)
+
+    asyncio.run(scenario())
+
+
+def test_radio_card_and_logs_use_station_name_never_stream_title_or_url(caplog):
+    async def scenario():
+        guild = _FakeGuild()
+        channel = _FakeChannel(500, guild=guild)
+        ctx = _FakeCtx(guild, user_id=77, channel=channel)
+        music = _music()
+
+        station = RadioStation(
+            name="SomaFM Christmas Rocks!",
+            url="https://somafm.com/christmasrocks130.pls",
+            category="Eclectic",
+        )
+        track = SimpleNamespace(title="http://somafm.com", uri="http://ice1.somafm.com/christmasrocks-128-mp3", author="", length=0)
+        entry = MusicEntry(track, ctx, radio_station=station)
+
+        try:
+            with caplog.at_level("INFO", logger="cogs.music"):
+                msg = await music.present_now_playing(entry)
+                assert msg is not None
+                # Reuse/edit path too:
+                entry2 = MusicEntry(track, ctx, radio_station=station, radio_tuned=True)
+                await music.present_now_playing(entry2)
+
+            rendered = _texts(msg.view)
+            assert "SomaFM Christmas Rocks!" in rendered
+            assert "http://somafm.com" not in rendered
+
+            info_messages = [r.getMessage() for r in caplog.records]
+            assert any("Posted a new now playing card for 'SomaFM Christmas Rocks!'" in m for m in info_messages)
+            assert any("Edited now playing card for 'SomaFM Christmas Rocks!'" in m for m in info_messages)
+            assert not any("http://somafm.com" in m for m in info_messages)
+        finally:
+            music._release_np_view(guild.id)
+
+    asyncio.run(scenario())
+

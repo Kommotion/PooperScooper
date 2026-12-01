@@ -4,6 +4,20 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.10 — 2026-11-30
+
+### New stuff
+
+- Fixed the `/radio` tuner ghosting you—the dropdowns looked alive after a song-title refresh, but the bot had already hung up on the card—and SomaFM cards/logs now show the station name instead of `"http://somafm.com"`.
+
+### Background
+
+- Fixed the `discord.py` `ViewStore` unregister bug (`cogs/music.py`): `Music._apply_radio_title_update()` previously called `message.edit(view=new)` (storing `new` under `(message_id, (component_type, custom_id))`) and then `_release_np_view()`, which called `old.stop()` -> `ViewStore.remove_view(old)` and popped the shared `(component_type, custom_id)` keys belonging to `new`, leaving every button and dropdown on the card deaf with zero callback logs.
+- Extracted a shared `Music._edit_np_card()` helper (used by `_refresh_card`, `_refresh_live_card`, `present_now_playing`, and `_apply_radio_title_update`) that releases the superseded view *before* `message.edit(view=new)`, restores a live fallback view on `discord.HTTPException` so a failed edit never leaves the card unregistered, and uses `_stop_superseded_view()` (neutralizing `__cancel_callback` and `_cache_key` before `stop()`) whenever a stale view is stopped after a replacement may already be stored.
+- Added `entry_display_title()` so `present_now_playing()` logs (`"Posted a new now playing card for ..."` / `"Edited now playing card for ..."`) use the configured station name when `entry.radio_station` is set instead of the stream track's raw title or URL.
+- Added `INFO` logs at the start of radio card component callbacks (`np_stop`, `np_pause`, `np_resume`, `np_radio_category`, `np_radio_station`) and when `_apply_radio_title_update()` applies a title edit.
+- Added real `discord.py` `ViewStore` (`store_view` / `dispatch_view`) regression tests covering initial dispatch, post-title-refresh dispatch, post-retune/pause/resume/category-select dispatch, stopped-view non-dispatch, and station-name card/log display.
+
 ## v2.9.9 — 2026-11-30
 
 ### New stuff
