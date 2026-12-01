@@ -4,6 +4,19 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.7 — 2026-11-30
+
+### New stuff
+
+- `/radio` and the card's station switcher now open with a quick burst of radio-tuning static before the stream kicks in—because channel-surfing isn't real without the dial crackle.
+
+### Background
+
+- Added `RADIO_TUNING_SOUND_REL_PATH` (`assets/sounds/radio_tuning.mp3`) and `Music._resolve_tuning_track()` in `cogs/music.py` to load the local static clip via Lavalink's `local` source (`Playable.search` on the resolved absolute path).
+- Enabled `lavalink.server.sources.local: true` in `lavalink/application.yml.template` (and verified it in `tests/test_lavalink_template.py`).
+- Updated `Music._start_radio`, `Music._retune_radio`, `Music._run_radio`, and `RadioState` (`in_tuning`, `pending_station_track`, `_play_radio_with_tuning`) so the static clip plays first while the now-playing card and voice status display only the target station, and the clip's track-end transitions straight to the already-resolved station stream without triggering stream-disconnect retries.
+- Falls back directly to playing the station if the static clip fails to load or play, and respects `mode_lock`, `mode_generation`, pause/resume, and stop/retune cancellation during the clip.
+
 ## v2.9.6 — 2026-11-30
 
 ### New stuff

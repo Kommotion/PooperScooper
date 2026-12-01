@@ -23,6 +23,7 @@ from discord import app_commands
 from discord.ext import commands, tasks
 from discord.ext.commands import Cog
 
+from cogs.utils.constants import PROJECT_ROOT
 from cogs.utils.lavalink_server import (
     DEFAULT_LAVALINK_DIR,
     WRAPPER_NAME,
@@ -75,7 +76,13 @@ RADIO_BACKOFF_MAX_SECONDS = 30.0
 RADIO_HEALTHY_SECONDS = 30.0
 # How often a quiet stream is checked for a dead link or silent player.
 RADIO_WATCH_SECONDS = 10.0
+RADIO_TUNING_SOUND_REL_PATH = Path("assets") / "sounds" / "radio_tuning.mp3"
 CONFIRM_TIMEOUT_SECONDS = 30.0
+
+
+def _radio_tuning_sound_path() -> Path:
+    """Resolve the absolute path to the local radio-tuning static clip."""
+    return (PROJECT_ROOT / RADIO_TUNING_SOUND_REL_PATH).resolve()
 
 
 RADIO_CATEGORIES: tuple[str, ...] = (
@@ -217,6 +224,8 @@ class RadioState:
         self.idle_seconds = idle_seconds
         self.task: asyncio.Task | None = None
         self.track = None
+        self.in_tuning = False
+        self.pending_station_track = None
         self.retries = 0
         self.stopping = False
         self.alone_since: float | None = None
@@ -2384,6 +2393,22 @@ class Music(Cog):
             return result
         return first_loaded_track(result)
 
+    async def _resolve_tuning_track(self) -> wavelink.Playable | None:
+        """Resolve the local radio-tuning static clip via Lavalink's local source."""
+        path = _radio_tuning_sound_path()
+        if not path.is_file():
+            log.warning("Radio tuning sound file missing: %s", path)
+            return None
+        try:
+            result = await self._search(str(path))
+        except Exception as exc:
+            log.warning("Could not load radio tuning sound %s: %s", path, exc)
+            return None
+        track = result if isinstance(result, wavelink.Playable) else first_loaded_track(result)
+        if track is None:
+            log.warning("Radio tuning sound %s returned no playable tracks", path)
+        return track
+
     async def _notify_radio_idle(self, radio: RadioState) -> None:
         if radio.idle_notified:
             return
@@ -2758,7 +2783,11 @@ class Music(Cog):
                         await self._notify_radio_idle(radio)
                         break
 
-                    track = await self._resolve_radio_track(radio.station.url)
+                    if radio.pending_station_track is not None:
+                        track = radio.pending_station_track
+                        radio.pending_station_track = None
+                    else:
+                        track = await self._resolve_radio_track(radio.station.url)
                     if radio.stopping or session.radio is not radio:
                         break
                     if track is None:
@@ -2810,6 +2839,10 @@ class Music(Cog):
                 if stop_now or radio.stopping or session.radio is not radio:
                     break
 
+                if radio.in_tuning:
+                    radio.in_tuning = False
+                    continue
+
                 uptime = self._clock() - current_started_at
                 if uptime >= RADIO_HEALTHY_SECONDS:
                     radio.retries = 0
@@ -2824,6 +2857,40 @@ class Music(Cog):
             log.exception("Radio loop for guild %s stopped on an unexpected error", session.guild_id)
         finally:
             await self._cleanup_radio(session, radio)
+
+    async def _play_radio_with_tuning(
+        self,
+        player,
+        session: GuildSession,
+        radio: RadioState,
+        station_track: wavelink.Playable,
+        tuning_track: wavelink.Playable | None,
+    ) -> None:
+        """Play the tuning static clip before `station_track`, falling back on error."""
+        await self._apply_volume(player, session)
+        if getattr(player, "paused", False):
+            await player.pause(False)
+        if tuning_track is not None:
+            try:
+                await player.play(tuning_track)
+            except Exception as exc:
+                log.warning(
+                    "Could not play radio tuning sound for %r in guild %s; falling back to station: %s",
+                    radio.station.name,
+                    session.guild_id,
+                    exc,
+                )
+            else:
+                radio.track = tuning_track
+                radio.pending_station_track = station_track
+                radio.in_tuning = True
+                radio.stream_ended.clear()
+                return
+        await player.play(station_track)
+        radio.track = station_track
+        radio.pending_station_track = None
+        radio.in_tuning = False
+        radio.stream_ended.clear()
 
     async def _start_radio(
         self,
@@ -2848,7 +2915,10 @@ class Music(Cog):
             await ctx.send(embed=embed, allowed_mentions=NO_MENTIONS)
             return False
 
-        track = await self._resolve_radio_track(station.url)
+        track, tuning_track = await asyncio.gather(
+            self._resolve_radio_track(station.url),
+            self._resolve_tuning_track(),
+        )
 
         aborted_before_play = False
         async with session.mode_lock:
@@ -2889,12 +2959,9 @@ class Music(Cog):
                     idle_seconds = radio_idle_seconds_for(_guild_config(guild.id))
                     owner = entry_ctx if entry_ctx is not None else ChannelContext(ctx)
                     radio = RadioState(station, owner, idle_seconds=idle_seconds)
-                    radio.track = track
-                    radio.stream_ended.clear()
 
                     try:
-                        await self._apply_volume(player, session)
-                        await player.play(track)
+                        await self._play_radio_with_tuning(player, session, radio, track, tuning_track)
                     except Exception as exc:
                         log.warning("Could not start radio %r in guild %s: %s", station.name, guild.id, exc)
                         embed = discord.Embed(
@@ -3003,7 +3070,10 @@ class Music(Cog):
         if not interaction.response.is_done():
             await interaction.response.defer()
 
-        track = await self._resolve_radio_track(station.url)
+        track, tuning_track = await asyncio.gather(
+            self._resolve_radio_track(station.url),
+            self._resolve_tuning_track(),
+        )
         if track is None:
             await self._send_ephemeral(
                 interaction,
@@ -3038,15 +3108,10 @@ class Music(Cog):
             )
             idle_seconds = radio_idle_seconds_for(_guild_config(guild.id))
             new_radio = RadioState(station, tuner_ctx, idle_seconds=idle_seconds)
-            new_radio.track = track
             new_radio.card_shown = True
-            new_radio.stream_ended.clear()
 
             try:
-                await self._apply_volume(player, session)
-                if getattr(player, "paused", False):
-                    await player.pause(False)
-                await player.play(track)
+                await self._play_radio_with_tuning(player, session, new_radio, track, tuning_track)
             except Exception as exc:
                 log.warning("Could not retune radio to %r in guild %s: %s", station.name, guild.id, exc)
                 await self._send_ephemeral(

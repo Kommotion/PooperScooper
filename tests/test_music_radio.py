@@ -419,10 +419,13 @@ def test_radio_starts_nonstop_posts_now_playing_card_with_stop_button(monkeypatc
         interaction.delete_original_response = delete_original
 
         search_calls = []
+        tuning_track = playable("radio_tuning", "radio_tuning", uri="file:///assets/sounds/radio_tuning.mp3", stream=False)
         stream_track = playable("xmas-lounge", "Christmas Lounge Stream")
 
         async def fake_search(query, **kwargs):
             search_calls.append((query, kwargs))
+            if "radio_tuning.mp3" in query:
+                return [tuning_track]
             return [stream_track]
 
         joined = []
@@ -443,8 +446,20 @@ def test_radio_starts_nonstop_posts_now_playing_card_with_stop_button(monkeypatc
         assert interaction.response.deferred is True
         assert deleted_original == [True]
         assert joined == [ctx]
-        assert search_calls == [("http://127.0.0.1:2335/ice5/christmas-128-mp3", {})]
-        assert player.played == [stream_track]
+        assert len(search_calls) == 2
+        assert ("http://127.0.0.1:2335/ice5/christmas-128-mp3", {}) in search_calls
+        assert any("radio_tuning.mp3" in q and kw == {} for q, kw in search_calls)
+        assert player.played == [tuning_track]
+
+        # When the tuning clip ends, the station stream starts automatically.
+        await music.on_wavelink_track_end(
+            SimpleNamespace(player=player, track=tuning_track, reason="finished", original=tuning_track)
+        )
+        for _ in range(10):
+            if len(player.played) >= 2:
+                break
+            await asyncio.sleep(0)
+        assert player.played == [tuning_track, stream_track]
 
         session = music._session(guild.id)
         assert session.radio is not None
@@ -1318,10 +1333,13 @@ def test_radio_card_station_select_retunes_in_place_and_keeps_controls(monkeypat
         ctx = _FakeCtx(guild, voice_channel=vc_chan)
         station_a = next(s for s in stations if s.category == "Pop & Top 40")
         station_b = next(s for s in stations if s.category == "Pop & Top 40" and s.key != station_a.key)
+        tuning_track = playable("radio_tuning", "radio_tuning", uri="file:///assets/sounds/radio_tuning.mp3", stream=False)
         track_a = playable("pop-a", station_a.name, station_a.url)
         track_b = playable("pop-b", station_b.name, station_b.url)
 
         async def search_fn(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return [tuning_track]
             if "xmasrocks" in query or station_b.url.split("//", 1)[-1].split("/", 1)[-1] in query:
                 return [track_b]
             return [track_a]
@@ -1329,6 +1347,13 @@ def test_radio_card_station_select_retunes_in_place_and_keeps_controls(monkeypat
         monkeypatch.setattr(wavelink.Playable, "search", search_fn)
 
         assert await music._start_radio(ctx, station_a)
+        await music.on_wavelink_track_end(
+            SimpleNamespace(player=player, track=tuning_track, reason="finished", original=tuning_track)
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert player.played == [tuning_track, track_a]
+
         session = music._session(guild.id)
         try:
             gen_before = session.mode_generation
@@ -1343,7 +1368,15 @@ def test_radio_card_station_select_retunes_in_place_and_keeps_controls(monkeypat
 
             assert tuner.response.deferred is True
             assert player.disconnected == 0
-            assert player.played[-1] is track_b
+            assert player.played[-1] is tuning_track
+            assert "radio_tuning" not in _texts(card_msg.view)
+
+            await music.on_wavelink_track_end(
+                SimpleNamespace(player=player, track=tuning_track, reason="finished", original=tuning_track)
+            )
+            await asyncio.sleep(0)
+            await asyncio.sleep(0)
+            assert player.played == [tuning_track, track_a, tuning_track, track_b]
             assert session.radio.station == station_b
             assert session.mode_generation == gen_before + 1
             # Reuses the existing card rather than posting a second message.
@@ -1690,6 +1723,191 @@ def test_radio_station_overrides_category_for_playback(monkeypatch):
         assert session.radio is not None
         assert session.radio.station.name == "SomaFM Groove Salad"
         assert player.played == [stream_track]
+
+        await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_tuning_fallback_when_clip_fails_to_load_or_play(monkeypatch):
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = DEFAULT_RADIO_STATIONS[0]
+        stream_track = playable("xmas-lounge", "Christmas Lounge Stream")
+
+        async def search_missing_tuning(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return None
+            return [stream_track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", search_missing_tuning)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        assert await music._start_radio(ctx, station)
+        assert player.played == [stream_track]
+        assert music._session(guild.id).radio.in_tuning is False
+        assert station.name in _texts(music.current_np_view[guild.id])
+        await music._stop_radio(guild, disconnect=False)
+
+        # Also test fallback when player.play(tuning_track) raises.
+        guild2, vc_chan2, player2 = _setup_voice(guild_id=43)
+        ctx2 = _FakeCtx(guild2, voice_channel=vc_chan2)
+        tuning_track = playable("radio_tuning", "radio_tuning", uri="file:///assets/sounds/radio_tuning.mp3", stream=False)
+
+        async def search_with_tuning(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return [tuning_track]
+            return [stream_track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", search_with_tuning)
+
+        orig_play = player2.play
+
+        async def fail_tuning_play(track, **kwargs):
+            if track is tuning_track:
+                raise RuntimeError("local source disabled")
+            return await orig_play(track, **kwargs)
+
+        player2.play = fail_tuning_play
+
+        assert await music._start_radio(ctx2, station)
+        assert player2.played == [stream_track]
+        assert music._session(guild2.id).radio.in_tuning is False
+        await music._stop_radio(guild2, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_stop_during_tuning_cancels_and_does_not_start_station(monkeypatch):
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = DEFAULT_RADIO_STATIONS[0]
+        tuning_track = playable("radio_tuning", "radio_tuning", uri="file:///assets/sounds/radio_tuning.mp3", stream=False)
+        stream_track = playable("xmas-lounge", "Christmas Lounge Stream")
+
+        async def fake_search(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return [tuning_track]
+            return [stream_track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        assert await music._start_radio(ctx, station)
+        assert player.played == [tuning_track]
+
+        # Stop while static is still playing.
+        await music._stop_session(guild)
+        session = music._session(guild.id)
+        assert session.radio is None
+        assert player.disconnected == 1
+
+        # Even if a late track-end arrives for the tuning clip, station must not start.
+        await music.on_wavelink_track_end(
+            SimpleNamespace(player=player, track=tuning_track, reason="finished", original=tuning_track)
+        )
+        await asyncio.sleep(0)
+        assert player.played == [tuning_track]
+
+    asyncio.run(scenario())
+
+
+def test_radio_newer_tune_during_tuning_cancels_previous_sequence(monkeypatch):
+    async def scenario():
+        music = _music()
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station_a = DEFAULT_RADIO_STATIONS[0]
+        station_b = DEFAULT_RADIO_STATIONS[1]
+        tuning_track = playable("radio_tuning", "radio_tuning", uri="file:///assets/sounds/radio_tuning.mp3", stream=False)
+        track_a = playable("station-a", station_a.name, station_a.url)
+        track_b = playable("station-b", station_b.name, station_b.url)
+
+        async def fake_search(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return [tuning_track]
+            if "xmasrocks" in query:
+                return [track_b]
+            return [track_a]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        assert await music._start_radio(ctx, station_a)
+        session = music._session(guild.id)
+        gen_after_a = session.mode_generation
+        assert player.played == [tuning_track]
+
+        # Retune to station B while station A's static clip is still playing.
+        tuner = _fake_interaction(guild=guild, user_id=99, voice_channel=vc_chan)
+        tuner.user.display_name = "Alex"
+        tuner.user.name = "Alex"
+        assert await music._retune_radio(tuner, station_b)
+        assert session.mode_generation == gen_after_a + 1
+        assert session.radio.station == station_b
+        assert player.played == [tuning_track, tuning_track]
+
+        card_text = _texts(music.current_np_view[guild.id])
+        assert station_b.name in card_text
+        assert "LIVE RADIO" in card_text
+        assert "radio_tuning" not in card_text
+
+        # When the tuning clip ends, only station B starts (never station A).
+        await music.on_wavelink_track_end(
+            SimpleNamespace(player=player, track=tuning_track, reason="finished", original=tuning_track)
+        )
+        await asyncio.sleep(0)
+        await asyncio.sleep(0)
+        assert player.played == [tuning_track, tuning_track, track_b]
+
+        await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_pause_and_resume_during_tuning_clip(monkeypatch):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock=clock)
+        guild, vc_chan, player = _setup_voice()
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station = DEFAULT_RADIO_STATIONS[0]
+        tuning_track = playable("radio_tuning", "radio_tuning", uri="file:///assets/sounds/radio_tuning.mp3", stream=False)
+        stream_track = playable("xmas-lounge", "Christmas Lounge Stream")
+
+        async def fake_search(query, **_kwargs):
+            if "radio_tuning.mp3" in query:
+                return [tuning_track]
+            return [stream_track]
+
+        monkeypatch.setattr(wavelink.Playable, "search", fake_search)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: None)
+
+        assert await music._start_radio(ctx, station)
+        assert player.played == [tuning_track]
+
+        # Pause during the tuning clip.
+        await music._button_pause(_fake_interaction(guild=guild, voice_channel=vc_chan))
+        assert player.paused is True
+        await asyncio.sleep(0)
+        assert player.played == [tuning_track]
+        assert music._session(guild.id).radio is not None
+
+        # Resume and let the tuning clip finish -> station starts.
+        await music._button_resume(_fake_interaction(guild=guild, voice_channel=vc_chan))
+        assert player.paused is False
+        await music.on_wavelink_track_end(
+            SimpleNamespace(player=player, track=tuning_track, reason="finished", original=tuning_track)
+        )
+        for _ in range(10):
+            if len(player.played) >= 2:
+                break
+            await asyncio.sleep(0)
+        assert player.played == [tuning_track, stream_track]
 
         await music._stop_radio(guild, disconnect=False)
 

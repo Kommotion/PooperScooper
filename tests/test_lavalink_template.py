@@ -52,6 +52,7 @@ def test_lavalink_template_has_no_lavalyrics_and_preserves_all_placeholders():
     assert "lavalyrics" not in parsed["plugins"]
     assert "lyrics-sources" not in parsed["plugins"]["lavasrc"]
     assert parsed["plugins"]["lavasrc"]["sources"]["deezer"] is False
+    assert parsed["lavalink"]["server"]["sources"]["local"] is True
 
 
 def test_write_lavalink_config_sets_deezer_source_and_cleans_lavalyrics_jar(tmp_path):
@@ -93,6 +94,7 @@ def test_write_lavalink_config_sets_deezer_source_and_cleans_lavalyrics_jar(tmp_
     assert parsed["plugins"]["lavasrc"]["sources"]["deezer"] is True
     assert "lyrics-sources" not in parsed["plugins"]["lavasrc"]
     assert "lavalyrics" not in parsed["plugins"]
+    assert parsed["lavalink"]["server"]["sources"]["local"] is True
 
     assert not leftover_lavalyrics.exists()
     assert keep_lavasrc.exists()
