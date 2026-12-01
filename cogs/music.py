@@ -871,6 +871,21 @@ class ChannelContext:
         return await self._ctx.channel.send(*args, **kwargs)
 
 
+class _RadioInteractionContext:
+    """Lightweight context for a radio retune interaction."""
+
+    def __init__(self, interaction: discord.Interaction, *, channel) -> None:
+        self.guild = interaction.guild
+        self.channel = channel
+        self.author = interaction.user
+        self.message = type("_Msg", (), {"author": interaction.user})()
+
+    async def send(self, *args, **kwargs):
+        if self.channel is None:
+            return None
+        return await self.channel.send(*args, **kwargs)
+
+
 def linked_track_title(title: str | None, uri: str | None) -> str:
     label = _plain(title or "Unknown track").replace("[", "\\[").replace("]", "\\]")
     if not uri or not uri.startswith(("http://", "https://")):
@@ -1120,11 +1135,13 @@ class MusicEntry:
         ctx: commands.Context,
         *,
         radio_station: RadioStation | None = None,
+        radio_tuned: bool = False,
     ):
         self.track = track
         self.ctx = ctx
         self.started_at: datetime | None = None
         self.radio_station = radio_station
+        self.radio_tuned = radio_tuned
 
 
 @dataclass
@@ -1231,6 +1248,7 @@ class NowPlayingView(discord.ui.LayoutView):
         controls: bool = True,
         timeout: float = 3600,
         session: GuildSession | None = None,
+        browse_category: str | None = None,
     ):
         interactive = controls and not ended
         super().__init__(timeout=timeout if interactive else None)
@@ -1238,6 +1256,15 @@ class NowPlayingView(discord.ui.LayoutView):
         self.entry = entry
         self.message = message
         self.session = session
+        station = getattr(entry, "radio_station", None)
+        if browse_category in RADIO_CATEGORIES:
+            self.browse_category: str | None = browse_category
+        elif browse_category is None and station is not None and getattr(station, "category", None) in RADIO_CATEGORIES:
+            self.browse_category = station.category
+        else:
+            self.browse_category = None
+        self._category_select_item: discord.ui.Select | None = None
+        self._station_select_item: discord.ui.Select | None = None
         self.add_item(self._build_container(is_paused=is_paused, ended=ended, controls=interactive))
 
     def _playback(self):
@@ -1298,6 +1325,8 @@ class NowPlayingView(discord.ui.LayoutView):
             container.add_item(discord.ui.Separator())
             if station is not None:
                 container.add_item(self._button_row(self._radio_buttons()))
+                container.add_item(self._select_row(self._radio_category_select()))
+                container.add_item(self._select_row(self._radio_station_select()))
             else:
                 container.add_item(self._button_row(self._transport_buttons()))
                 container.add_item(self._button_row(self._mode_buttons()))
@@ -1307,11 +1336,12 @@ class NowPlayingView(discord.ui.LayoutView):
         name = requester_label(self.entry)
         station = self._radio_station
         if station is not None:
+            by_label = "Tuned by" if getattr(self.entry, "radio_tuned", False) else "Started by"
             if ended:
-                text = f"Started by **{name}**\n-# Use `/radio` to tune back in"
+                text = f"{by_label} **{name}**\n-# Use `/radio` to tune back in"
             else:
                 status = "⏸️ **Paused**" if is_paused else "📻 **Live radio**"
-                lines = [status, f"Started by **{name}**"]
+                lines = [status, f"{by_label} **{name}**"]
                 started = getattr(self.entry, "started_at", None)
                 if started is not None:
                     lines.append(f"-# <t:{int(started.timestamp())}:R>")
@@ -1350,6 +1380,85 @@ class NowPlayingView(discord.ui.LayoutView):
         for button in buttons:
             row.add_item(button)
         return row
+
+    def _select_row(self, select: discord.ui.Select) -> discord.ui.ActionRow:
+        row = discord.ui.ActionRow()
+        row.add_item(select)
+        return row
+
+    def _stations_for_view(self) -> list[RadioStation]:
+        guild_id = None
+        if self.session is not None:
+            guild_id = self.session.guild_id
+        else:
+            ctx = getattr(self.entry, "ctx", None)
+            guild = getattr(ctx, "guild", None)
+            if guild is not None:
+                guild_id = guild.id
+            elif self.message is not None and getattr(self.message, "guild", None) is not None:
+                guild_id = self.message.guild.id
+        cfg = _guild_config(guild_id) if guild_id is not None else None
+        return radio_stations_for(cfg)
+
+    def _radio_category_select(self) -> discord.ui.Select:
+        options = [
+            discord.SelectOption(label=cat, value=cat, default=(cat == self.browse_category))
+            for cat in RADIO_CATEGORIES
+        ]
+        select = discord.ui.Select(
+            custom_id="np_radio_category",
+            placeholder="Browse category…",
+            options=options,
+        )
+        select.callback = self.category_select
+        self._category_select_item = select
+        return select
+
+    def _radio_station_select(self) -> discord.ui.Select:
+        stations = self._stations_for_view()
+        current_station = self._radio_station
+        if self.browse_category is not None:
+            pool = [s for s in stations if s.category == self.browse_category]
+        else:
+            pool = [s for s in stations if s.category is None or s.category not in RADIO_CATEGORIES]
+        current_key = current_station.key if current_station is not None else None
+        filtered = [s for s in pool if s.key != current_key]
+        if filtered:
+            options = [
+                discord.SelectOption(label=s.name[:CHOICE_LIMIT], value=s.key)
+                for s in filtered[:25]
+            ]
+            disabled = False
+        elif current_station is not None and any(s.key == current_key for s in pool):
+            options = [
+                discord.SelectOption(
+                    label=f"{current_station.name[:89]} (Playing)",
+                    value=current_station.key,
+                    default=True,
+                )
+            ]
+            disabled = True
+        else:
+            options = [discord.SelectOption(label="No stations in this category", value="__none__")]
+            disabled = True
+        select = discord.ui.Select(
+            custom_id="np_radio_station",
+            placeholder="📻 Tune to another station…",
+            options=options,
+            disabled=disabled,
+        )
+        select.callback = self.station_select
+        self._station_select_item = select
+        return select
+
+    @staticmethod
+    def _selected_values(select: discord.ui.Select | None, interaction: discord.Interaction) -> list[str]:
+        values = list(getattr(select, "values", []) or []) if select is not None else []
+        if not values:
+            data = getattr(interaction, "data", None)
+            if isinstance(data, dict):
+                values = list(data.get("values") or [])
+        return values
 
     def _control(
         self,
@@ -1443,6 +1552,7 @@ class NowPlayingView(discord.ui.LayoutView):
             self.message,
             is_paused=is_paused,
             session=self.session,
+            browse_category=self.browse_category,
         )
         self.cog._release_np_view(interaction.guild.id)
         try:
@@ -1522,6 +1632,26 @@ class NowPlayingView(discord.ui.LayoutView):
             return
         await self.cog._button_shuffle(interaction)
         await self._refresh_card(interaction)
+
+    async def category_select(self, interaction: discord.Interaction) -> None:
+        if not await self._guard(interaction):
+            return
+        values = self._selected_values(self._category_select_item, interaction)
+        if values and values[0] in RADIO_CATEGORIES:
+            self.browse_category = values[0]
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+        await self._refresh_card(interaction)
+
+    async def station_select(self, interaction: discord.Interaction) -> None:
+        if not await self._guard(interaction):
+            return
+        values = self._selected_values(self._station_select_item, interaction)
+        station = find_radio_station(self._stations_for_view(), values[0]) if values else None
+        if station is None:
+            await self._reject(interaction, "That station is no longer available.")
+            return
+        await self.cog._retune_radio(interaction, station)
 
 
 class Music(Cog):
@@ -2835,6 +2965,157 @@ class Music(Cog):
         if aborted_after_card:
             await self._finish_aborted_interaction(ctx, interaction=interaction)
         return False
+
+    async def _send_ephemeral(self, interaction: discord.Interaction, message: str) -> None:
+        try:
+            if interaction.response.is_done():
+                await interaction.followup.send(message, ephemeral=True)
+            else:
+                await interaction.response.send_message(message, ephemeral=True)
+        except discord.HTTPException:
+            log.warning("Could not send ephemeral radio notice")
+
+    async def _retune_radio(
+        self,
+        interaction: discord.Interaction,
+        station: RadioStation,
+    ) -> bool:
+        """Switch an active radio stream to `station` in place without leaving voice."""
+        guild = interaction.guild
+        if guild is None:
+            return False
+        session = self._sessions.get(guild.id)
+        if session is None:
+            await self._send_ephemeral(interaction, "Radio is no longer active.")
+            return False
+
+        async with session.mode_lock:
+            if session.radio is None or session.radio.stopping or not self._radio_active(guild.id):
+                await self._send_ephemeral(interaction, "Radio is no longer active.")
+                return False
+            player = self._get_player(guild)
+            if player is None or self._voice_is_dead(guild, player):
+                await self._send_ephemeral(interaction, "Voice connection is no longer active.")
+                return False
+            gen = session.mode_generation
+            old_radio = session.radio
+
+        if not interaction.response.is_done():
+            await interaction.response.defer()
+
+        track = await self._resolve_radio_track(station.url)
+        if track is None:
+            await self._send_ephemeral(
+                interaction,
+                f"Couldn't load **{_plain(station.name)}**. Keeping the current station playing.",
+            )
+            return False
+
+        old_task: asyncio.Task | None = None
+        async with session.mode_lock:
+            if (
+                session.mode_generation != gen
+                or session.radio is not old_radio
+                or old_radio.stopping
+                or not self._radio_active(guild.id)
+            ):
+                log.info(
+                    "Aborting radio retune to %r in guild %s; mode changed or stopped during resolve",
+                    station.name,
+                    guild.id,
+                )
+                await self._send_ephemeral(interaction, "Playback changed before the station could switch.")
+                return False
+
+            player = self._get_player(guild)
+            if player is None or self._voice_is_dead(guild, player):
+                await self._send_ephemeral(interaction, "Voice connection is no longer active.")
+                return False
+
+            tuner_ctx = _RadioInteractionContext(
+                interaction,
+                channel=getattr(interaction, "channel", None) or getattr(old_radio.ctx, "channel", None),
+            )
+            idle_seconds = radio_idle_seconds_for(_guild_config(guild.id))
+            new_radio = RadioState(station, tuner_ctx, idle_seconds=idle_seconds)
+            new_radio.track = track
+            new_radio.card_shown = True
+            new_radio.stream_ended.clear()
+
+            try:
+                await self._apply_volume(player, session)
+                if getattr(player, "paused", False):
+                    await player.pause(False)
+                await player.play(track)
+            except Exception as exc:
+                log.warning("Could not retune radio to %r in guild %s: %s", station.name, guild.id, exc)
+                await self._send_ephemeral(
+                    interaction,
+                    f"Couldn't play **{_plain(station.name)}** right now. Keeping the current station playing.",
+                )
+                return False
+
+            started_at = self._clock()
+            new_radio.started = True
+            async with session.lock:
+                session.mode_generation += 1
+                retune_gen = session.mode_generation
+                old_radio.disconnect_on_exit = False
+                old_radio.stopping = True
+                old_radio.stop_event.set()
+                old_radio.stream_ended.set()
+                old_radio.resume_event.set()
+                old_task = old_radio.task
+                session.radio = new_radio
+
+        current_task = asyncio.current_task()
+        if old_task is not None and old_task is not current_task and not old_task.done():
+            old_task.cancel()
+            try:
+                await old_task
+            except asyncio.CancelledError:
+                pass
+            except Exception:
+                log.exception("Old radio task failed while retuning in guild %s", guild.id)
+
+        entry = MusicEntry(track, tuner_ctx, radio_station=station, radio_tuned=True)
+        card = await self.present_now_playing(entry, session=session)
+
+        async with session.mode_lock:
+            current_player = self._get_player(guild)
+            if (
+                session.mode_generation != retune_gen
+                or session.radio is not new_radio
+                or new_radio.stopping
+                or current_player is None
+                or self._voice_is_dead(guild, current_player)
+            ):
+                log.info(
+                    "Aborting radio retune to %r in guild %s; stopped during now-playing card",
+                    station.name,
+                    guild.id,
+                )
+                async with session.lock:
+                    if session.radio is new_radio:
+                        session.radio = None
+                    new_radio.stopping = True
+                    new_radio.stop_event.set()
+                    new_radio.stream_ended.set()
+                    new_radio.resume_event.set()
+                if card is not None and self.current_np_message.get(guild.id) is card:
+                    await self.invalidate_current_np(guild.id, entry)
+                return False
+
+            new_radio.card_shown = card is not None
+            await self.refresh_music_presence()
+            channel = getattr(current_player, "channel", None)
+            if channel is not None and getattr(self, "voice_status", None) is not None and not new_radio.stopping:
+                self._schedule_voice_status(channel, _RadioStatusTrack(station.name))
+            new_radio.task = asyncio.create_task(
+                self._run_radio(session, new_radio, already_playing=True, started_at=started_at),
+                name=f"pooperscooper-radio-{session.guild_id}",
+            )
+            return True
 
     @commands.Cog.listener()
     async def on_voice_state_update(

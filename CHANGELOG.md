@@ -4,6 +4,19 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.5 — 2026-11-30
+
+### New stuff
+
+- The live radio card now has a category picker and a "📻 Tune to another station…" dropdown right under the buttons, so you can channel-surf without typing `/radio` again.
+- Picking a category only swaps the station list—the current stream keeps rolling until you actually pick a new station, which tunes in place without leaving the voice channel.
+- Same rules as Stop: you have to be in the voice channel (or hold the DJ role) to flip the dial.
+
+### Background
+
+- `NowPlayingView` adds two `discord.ui.Select` rows (`np_radio_category` and `np_radio_station`, capped at 25 options) on interactive radio cards only, preserving `browse_category` across pause/resume refreshes, handling uncategorized stations without inventing a category, and removing both selects on ended or timed-out cards (queue/track cards are unchanged).
+- Station retunes run through `Music._retune_radio` under the per-guild `mode_lock` and `mode_generation`, resolving the new stream before committing, bumping `mode_generation` on switch, reusing the existing card with `"Tuned by **Name**"`, and leaving the current station playing with an ephemeral notice if the new stream fails to load.
+
 ## v2.9.4 — 2026-11-30
 
 ### New stuff

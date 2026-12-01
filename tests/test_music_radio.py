@@ -356,6 +356,12 @@ def _buttons(view) -> list[discord.ui.Button]:
     return [item for item in view.children if isinstance(item, discord.ui.Button)]
 
 
+def _selects(view) -> list[discord.ui.Select]:
+    if hasattr(view, "walk_children"):
+        return [item for item in view.walk_children() if isinstance(item, discord.ui.Select)]
+    return [item for item in view.children if isinstance(item, discord.ui.Select)]
+
+
 def _setup_voice(guild_id: int = 42, members: int = 2):
     vc_chan = _FakeVoiceChannel(channel_id=900, members=members)
     guild = _FakeGuild(guild_id=guild_id, voice_channel=vc_chan)
@@ -1218,5 +1224,306 @@ def test_radio_retry_cap_posts_notice_and_stops(monkeypatch):
             and str(RADIO_MAX_RETRIES) in e.description
             for e in notices
         )
+
+    asyncio.run(scenario())
+
+
+def _load_support_config() -> ServerConfig:
+    raw = json.loads(Path("server_configs/1045144253627637830.json").read_text(encoding="utf-8"))
+    return ServerConfig(1045144253627637830, raw)
+
+
+def test_radio_card_category_select_rerenders_without_changing_playback(monkeypatch):
+    async def scenario():
+        cfg = _load_support_config()
+        stations = radio_stations_for(cfg)
+        assert len(stations) == 37
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: cfg)
+
+        music = _music()
+        guild, vc_chan, player = _setup_voice(guild_id=cfg.guild_id, members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        initial_station = next(s for s in stations if s.category == "Hip Hop & R&B")
+        track = playable("initial-hh", initial_station.name, initial_station.url)
+        monkeypatch.setattr(wavelink.Playable, "search", lambda *_a, **_kw: _async_val([track]))
+
+        assert await music._start_radio(ctx, initial_station)
+        session = music._session(guild.id)
+        try:
+            card_msg = ctx.channel.sent[0]
+            view = card_msg.view
+            assert "LIVE RADIO" in _texts(view)
+            assert "Started by **Nick**" in _texts(view)
+            btn_ids = {b.custom_id for b in _buttons(view)}
+            assert btn_ids == {"np_stop", "np_pause", "np_resume"}
+
+            selects = _selects(view)
+            assert [s.custom_id for s in selects] == ["np_radio_category", "np_radio_station"]
+            cat_select, st_select = selects
+            assert [o.label for o in cat_select.options] == list(RADIO_CATEGORIES)
+            assert [o.value for o in cat_select.options if o.default] == ["Hip Hop & R&B"]
+            hh_keys = {s.key for s in stations if s.category == "Hip Hop & R&B"}
+            assert initial_station.key not in {o.value for o in st_select.options}
+            assert set(o.value for o in st_select.options) == hh_keys - {initial_station.key}
+            assert len(st_select.options) <= 25
+
+            # Pick "Rock & Metal" in category select — playback must not change.
+            play_count_before = len(player.played)
+            inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+            inter.data = {"values": ["Rock & Metal"]}
+            await cat_select.callback(inter)
+
+            assert inter.response.deferred is True
+            assert len(player.played) == play_count_before
+            assert session.radio.station == initial_station
+            updated_view = card_msg.view
+            assert "Started by **Nick**" in _texts(updated_view)
+            new_cat, new_st = _selects(updated_view)
+            assert [o.value for o in new_cat.options if o.default] == ["Rock & Metal"]
+            rock_keys = {s.key for s in stations if s.category == "Rock & Metal"}
+            assert {o.value for o in new_st.options} == rock_keys
+
+            # Pause and Resume preserve browse_category ("Rock & Metal").
+            pause_btn = next(b for b in _buttons(updated_view) if b.custom_id == "np_pause")
+            await pause_btn.callback(_fake_interaction(guild=guild, voice_channel=vc_chan))
+            paused_cat, _ = _selects(card_msg.view)
+            assert [o.value for o in paused_cat.options if o.default] == ["Rock & Metal"]
+
+            resume_btn = next(b for b in _buttons(card_msg.view) if b.custom_id == "np_resume")
+            await resume_btn.callback(_fake_interaction(guild=guild, voice_channel=vc_chan))
+            resumed_cat, _ = _selects(card_msg.view)
+            assert [o.value for o in resumed_cat.options if o.default] == ["Rock & Metal"]
+        finally:
+            await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+async def _async_val(val):
+    return val
+
+
+def test_radio_card_station_select_retunes_in_place_and_keeps_controls(monkeypatch):
+    async def scenario():
+        cfg = _load_support_config()
+        stations = radio_stations_for(cfg)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: cfg)
+
+        music = _music()
+        guild, vc_chan, player = _setup_voice(guild_id=cfg.guild_id, members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station_a = next(s for s in stations if s.category == "Pop & Top 40")
+        station_b = next(s for s in stations if s.category == "Pop & Top 40" and s.key != station_a.key)
+        track_a = playable("pop-a", station_a.name, station_a.url)
+        track_b = playable("pop-b", station_b.name, station_b.url)
+
+        async def search_fn(query, **_kwargs):
+            if "xmasrocks" in query or station_b.url.split("//", 1)[-1].split("/", 1)[-1] in query:
+                return [track_b]
+            return [track_a]
+
+        monkeypatch.setattr(wavelink.Playable, "search", search_fn)
+
+        assert await music._start_radio(ctx, station_a)
+        session = music._session(guild.id)
+        try:
+            gen_before = session.mode_generation
+            card_msg = ctx.channel.sent[0]
+            _, st_select = _selects(card_msg.view)
+
+            tuner = _fake_interaction(guild=guild, user_id=99, voice_channel=vc_chan)
+            tuner.user.display_name = "Alex"
+            tuner.user.name = "Alex"
+            tuner.data = {"values": [station_b.key]}
+            await st_select.callback(tuner)
+
+            assert tuner.response.deferred is True
+            assert player.disconnected == 0
+            assert player.played[-1] is track_b
+            assert session.radio.station == station_b
+            assert session.mode_generation == gen_before + 1
+            # Reuses the existing card rather than posting a second message.
+            assert len(ctx.channel.sent) == 1
+
+            card_text = _texts(card_msg.view)
+            assert station_b.name in card_text
+            assert "Tuned by **Alex**" in card_text
+            assert {b.custom_id for b in _buttons(card_msg.view)} == {"np_stop", "np_pause", "np_resume"}
+
+            # Pause, Resume, and Stop still work after a tune.
+            pause_btn = next(b for b in _buttons(card_msg.view) if b.custom_id == "np_pause")
+            await pause_btn.callback(_fake_interaction(guild=guild, voice_channel=vc_chan))
+            assert player.paused is True
+            assert "Tuned by **Alex**" in _texts(card_msg.view)
+
+            resume_btn = next(b for b in _buttons(card_msg.view) if b.custom_id == "np_resume")
+            await resume_btn.callback(_fake_interaction(guild=guild, voice_channel=vc_chan))
+            assert player.paused is False
+
+            stop_btn = next(b for b in _buttons(card_msg.view) if b.custom_id == "np_stop")
+            await stop_btn.callback(_fake_interaction(guild=guild, voice_channel=vc_chan))
+            assert session.radio is None
+            assert player.disconnected == 1
+        finally:
+            await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_card_selects_reject_outsider_and_stale_card(monkeypatch):
+    async def scenario():
+        cfg = _load_support_config()
+        stations = radio_stations_for(cfg)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: cfg)
+
+        music = _music()
+        guild, vc_chan, player = _setup_voice(guild_id=cfg.guild_id, members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station_a = stations[0]
+        track_a = playable("st-a", station_a.name, station_a.url)
+        monkeypatch.setattr(wavelink.Playable, "search", lambda *_a, **_kw: _async_val([track_a]))
+
+        assert await music._start_radio(ctx, station_a)
+        session = music._session(guild.id)
+        try:
+            card_msg = ctx.channel.sent[0]
+            cat_select, st_select = _selects(card_msg.view)
+
+            # User not in voice channel (no DJ role) is rejected on both selects.
+            outsider_cat = _fake_interaction(guild=guild, user_id=55, voice_channel=None)
+            outsider_cat.data = {"values": ["Rock & Metal"]}
+            await cat_select.callback(outsider_cat)
+            assert outsider_cat.response.messages[-1][1]["ephemeral"] is True
+            assert "same voice channel" in outsider_cat.response.messages[-1][0]
+
+            outsider_st = _fake_interaction(guild=guild, user_id=55, voice_channel=None)
+            outsider_st.data = {"values": [stations[1].key]}
+            await st_select.callback(outsider_st)
+            assert outsider_st.response.messages[-1][1]["ephemeral"] is True
+            assert "same voice channel" in outsider_st.response.messages[-1][0]
+            assert session.radio.station == station_a
+            assert len(player.played) == 1
+
+            # Stale card is rejected with "This player is no longer active."
+            music.current_np_message[guild.id] = _FakeMessage(9999, ctx.channel, guild)
+            stale_inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+            stale_inter.data = {"values": [stations[1].key]}
+            await st_select.callback(stale_inter)
+            assert stale_inter.response.messages[-1][0] == "This player is no longer active."
+            assert stale_inter.response.messages[-1][1]["ephemeral"] is True
+            assert session.radio.station == station_a
+        finally:
+            await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_retune_aborts_when_mode_generation_changes_and_on_load_failure(monkeypatch):
+    async def scenario():
+        cfg = _load_support_config()
+        stations = radio_stations_for(cfg)
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: cfg)
+
+        music = _music()
+        guild, vc_chan, player = _setup_voice(guild_id=cfg.guild_id, members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        station_a = stations[0]
+        station_b = stations[1]
+        track_a = playable("st-a", station_a.name, station_a.url)
+        track_b = playable("st-b", station_b.name, station_b.url)
+
+        monkeypatch.setattr(wavelink.Playable, "search", lambda *_a, **_kw: _async_val([track_a]))
+        assert await music._start_radio(ctx, station_a)
+        session = music._session(guild.id)
+        try:
+            # 1) mode_generation changes mid-resolve -> retune aborts, station A stays active.
+            async def bump_gen_search(*_args, **_kwargs):
+                session.mode_generation += 1
+                return [track_b]
+
+            monkeypatch.setattr(wavelink.Playable, "search", bump_gen_search)
+            inter_race = _fake_interaction(guild=guild, voice_channel=vc_chan)
+            ok = await music._retune_radio(inter_race, station_b)
+            assert ok is False
+            assert session.radio.station == station_a
+            assert player.played == [track_a]
+            assert inter_race.followup.messages[-1][1]["ephemeral"] is True
+
+            # 2) Track load failure -> ephemeral error, station A stays active.
+            monkeypatch.setattr(wavelink.Playable, "search", lambda *_a, **_kw: _async_val(None))
+            inter_fail = _fake_interaction(guild=guild, voice_channel=vc_chan)
+            ok_fail = await music._retune_radio(inter_fail, station_b)
+            assert ok_fail is False
+            assert session.radio.station == station_a
+            assert player.played == [track_a]
+            assert inter_fail.followup.messages[-1][1]["ephemeral"] is True
+        finally:
+            await music._stop_radio(guild, disconnect=False)
+
+    asyncio.run(scenario())
+
+
+def test_radio_card_uncategorized_stations_and_frozen_or_queue_cards(monkeypatch):
+    async def scenario():
+        uncat_a = RadioStation("Uncat A", "https://example.com/a", None)
+        uncat_b = RadioStation("Uncat B", "https://example.com/b", None)
+        rock_c = RadioStation("Rock C", "https://example.com/c", "Rock & Metal")
+        mixed_cfg = SimpleNamespace(
+            music_radio_stations=[
+                (uncat_a.name, uncat_a.url, None),
+                (uncat_b.name, uncat_b.url, None),
+                (rock_c.name, rock_c.url, "Rock & Metal"),
+            ],
+            music_radio_idle_minutes=5,
+        )
+        monkeypatch.setattr(music_module, "_guild_config", lambda _gid: mixed_cfg)
+
+        music = _music()
+        guild, vc_chan, _player = _setup_voice(guild_id=777, members=2)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        track_a = playable("ua", uncat_a.name, uncat_a.url)
+        monkeypatch.setattr(wavelink.Playable, "search", lambda *_a, **_kw: _async_val([track_a]))
+
+        assert await music._start_radio(ctx, uncat_a)
+        try:
+            card_msg = ctx.channel.sent[0]
+            view = card_msg.view
+            cat_select, st_select = _selects(view)
+            # No false category pre-selected.
+            assert not any(o.default for o in cat_select.options)
+            # Station select lists only other uncategorized stations.
+            assert [o.value for o in st_select.options] == [uncat_b.key]
+
+            # Choosing a named category lists only that category's stations (no uncategorized).
+            inter = _fake_interaction(guild=guild, voice_channel=vc_chan)
+            inter.data = {"values": ["Rock & Metal"]}
+            await cat_select.callback(inter)
+            _, new_st = _selects(card_msg.view)
+            assert [o.value for o in new_st.options] == [rock_c.key]
+
+            # Timeout freezes card and removes selects & buttons.
+            await card_msg.view.on_timeout()
+            assert _selects(card_msg.view) == []
+            assert _buttons(card_msg.view) == []
+
+            # Ended radio card has no selects.
+            ended = NowPlayingView(
+                music,
+                MusicEntry(track_a, ctx, radio_station=uncat_a),
+                card_msg,
+                ended=True,
+                session=music._session(guild.id),
+            )
+            assert _selects(ended) == []
+
+            # Queue / track card (no radio_station) has no selects.
+            queue_card = NowPlayingView(
+                music,
+                MusicEntry(playable("q1", "Normal Song", "https://example.com/q", stream=False), ctx),
+                session=music._session(guild.id),
+            )
+            assert _selects(queue_card) == []
+        finally:
+            await music._stop_radio(guild, disconnect=False)
 
     asyncio.run(scenario())
