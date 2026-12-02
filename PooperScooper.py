@@ -4,11 +4,20 @@ import logging
 import argparse
 import pathlib
 import os
+import sys
 from logging.handlers import RotatingFileHandler
 from discord.ext import commands
 from cogs.music import IDLE_STATUS_NAME
 from cogs.utils.config import load_config
 from cogs.utils.constants import LEGACY_DATA_FILES, PROJECT_ROOT
+from cogs.utils.error_alerts import (
+    ErrorAlertReporter,
+    classify_app_command_error,
+    classify_command_error,
+    get_reporter,
+    install_excepthook,
+    install_loop_exception_handler,
+)
 from cogs.utils.json_store import migrate_legacy_data_files
 
 log = logging.getLogger(__name__)
@@ -95,7 +104,7 @@ def configure_logging(*, debug: bool = False) -> logging.Logger:
 
 
 class PooperScooper(commands.AutoShardedBot):
-    def __init__(self, *, client_id: str):
+    def __init__(self, *, client_id: str, error_alerts: ErrorAlertReporter | None = None):
         allowed_mentions = discord.AllowedMentions(roles=False, everyone=False, users=True)
         intents = discord.Intents(
             guilds=True,
@@ -120,6 +129,64 @@ class PooperScooper(commands.AutoShardedBot):
 
         self.client_id: str = client_id
         self.commands_executed = None
+        self.error_alerts: ErrorAlertReporter = error_alerts or get_reporter()
+        # AutoShardedBot dispatches both on_disconnect and on_shard_disconnect for the
+        # same gateway disconnect; listen only to on_disconnect to avoid double counting.
+        self.add_listener(self._on_disconnect_alert, 'on_disconnect')
+
+    async def _on_disconnect_alert(self) -> None:
+        if self.is_closed():
+            return
+        self.error_alerts.record_disconnect(bot=self)
+
+    async def on_error(self, event_method: str, /, *args, **kwargs) -> None:
+        self.error_alerts.report(
+            kind='event_error',
+            exc_info=sys.exc_info(),
+            event=event_method,
+            bot=self,
+        )
+        await super().on_error(event_method, *args, **kwargs)
+
+    async def on_command_error(self, ctx: commands.Context, error: commands.CommandError) -> None:
+        exc = classify_command_error(error)
+        if exc is not None:
+            command = getattr(ctx, 'command', None)
+            command_name = getattr(command, 'qualified_name', None) or getattr(command, 'name', None)
+            cog = getattr(ctx, 'cog', None)
+            cog_name = getattr(cog, 'qualified_name', None)
+            self.error_alerts.report(
+                kind='command_error',
+                exc=exc,
+                command=command_name,
+                cog=cog_name,
+                bot=self,
+            )
+        await super().on_command_error(ctx, error)
+
+    def _install_tree_error_handler(self) -> None:
+        if getattr(self.tree.on_error, '_error_alerts_wrapped', False):
+            return
+        original_on_error = self.tree.on_error
+
+        async def _tree_on_error(
+            interaction: discord.Interaction,
+            error: discord.app_commands.AppCommandError,
+        ) -> None:
+            exc = classify_app_command_error(error)
+            if exc is not None:
+                cmd = getattr(interaction, 'command', None)
+                cmd_name = getattr(cmd, 'qualified_name', None) or getattr(cmd, 'name', None)
+                self.error_alerts.report(
+                    kind='app_command_error',
+                    exc=exc,
+                    command=cmd_name,
+                    bot=self,
+                )
+            await original_on_error(interaction, error)
+
+        _tree_on_error._error_alerts_wrapped = True
+        self.tree.on_error = _tree_on_error
 
     async def on_ready(self) -> None:
         """Event that occurs when PooperScooper is ready"""
@@ -144,6 +211,10 @@ class PooperScooper(commands.AutoShardedBot):
 
     async def setup_hook(self) -> None:
         """Sets up the bot one time."""
+        install_excepthook(self.error_alerts, bot=self)
+        install_loop_exception_handler(asyncio.get_running_loop(), self.error_alerts, bot=self)
+        self._install_tree_error_handler()
+
         self.bot_app_info = await self.application_info()
         if self.bot_app_info.team:
             self.owner_ids = {m.id for m in self.bot_app_info.team.members}
@@ -158,6 +229,12 @@ class PooperScooper(commands.AutoShardedBot):
                 await self.load_extension(extension)
             except Exception as e:
                 log.exception('Failed to load extension {}\n{}'.format(extension, e))
+                self.error_alerts.report(
+                    kind='cog_load_failed',
+                    exc=e,
+                    cog=extension,
+                    bot=self,
+                )
 
 
 async def run_bot(token: str, *, client_id: str):

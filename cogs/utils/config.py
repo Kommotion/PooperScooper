@@ -122,6 +122,9 @@ class BotConfig(BaseModel):
     grok_webhook_url: str = ""
     grok_webhook_key: SecretStr = SecretStr("")
     grok_webhook_key_header: str = ""
+    error_webhook_url: str = ""
+    error_webhook_key: SecretStr = SecretStr("")
+    error_webhook_key_header: str = ""
     # Missing key stays off: candy hunt, costume, and /halloweenify do not load.
     halloween_enabled: bool = False
     # Missing key stays off: the turkey cog still loads, but the live hunt does nothing.
@@ -135,7 +138,15 @@ class BotConfig(BaseModel):
         """Legacy dict shape used by Lavalink helpers and Wavelink bootstrap."""
         data = self.model_dump(
             mode="json",
-            exclude={"grok_webhook_url", "grok_webhook_key", "grok_webhook_key_header", "weekly_stats"},
+            exclude={
+                "grok_webhook_url",
+                "grok_webhook_key",
+                "grok_webhook_key_header",
+                "error_webhook_url",
+                "error_webhook_key",
+                "error_webhook_key_header",
+                "weekly_stats",
+            },
         )
         data["token"] = self.token.get_secret_value()
         data["spotify_secret"] = self.spotify_secret.get_secret_value()

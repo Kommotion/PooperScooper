@@ -29,6 +29,9 @@
     "grok_webhook_url": "https://example.com/grok-webhook",
     "grok_webhook_key": "YOUR_GROK_WEBHOOK_KEY",
     "grok_webhook_key_header": "Authorization",
+    "error_webhook_url": "",
+    "error_webhook_key": "",
+    "error_webhook_key_header": "",
     "mts_image_jobs": {
         "enabled": false,
         "channel_id": 1045149015756521493,
