@@ -4,6 +4,30 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.12 — 2026-12-02
+
+**PooperScooper v2.9.12 🐶💩**
+*Everything since v2.8.7, aka the turkey stampede, radio, and the bot's been watching you update*
+
+**New features**
+- 📻 `/radio`: 71 stations in 17 categories, which you flip from the card's dropdowns.
+- 🎵 `/play`: suggests songs as you type. `!play` still works.
+- 📊 Weekly and all-time stat tracking and cards (admins only for now).
+
+**Fixes**
+- 🛠️ Music recovers from hiccups, skips broken songs, and stops fighting itself.
+- 🖼️ Image gen recovers instead of stalling.
+- 🎂 Birthday announcements keep going if one send fails.
+- 🎱 Bingo cards no longer trip over each other.
+- 🦃 Turkey recaps stay under Discord's length limit.
+- 📻 Radio buttons keep working after the song title refreshes.
+
+**Background**
+- Weekly stats now track messages, reacts, voice time, and typed custom emojis.
+- `!status` is a public health card, and `!about` is back.
+- Retired `/radio start`, `/radio stop`, and `/lyrics`. Use Stop or `!stop` to turn the radio off.
+- Optional diagnose-only error-alert webhook for the owner (empty config means it stays off).
+
 ## v2.9.11 — 2026-12-01
 
 ### New stuff
