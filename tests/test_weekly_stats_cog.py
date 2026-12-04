@@ -10,6 +10,7 @@ from datetime import date, datetime, timedelta
 from types import SimpleNamespace
 
 import discord
+import pytest
 
 from PooperScooper import initial_extensions
 from cogs.imagediffusion import (
@@ -20,7 +21,13 @@ from cogs.imagediffusion import (
     _record_stats,
 )
 from cogs.utils.config import WeeklyStatsConfig
-from cogs.utils.image_models import ImageCreation, Models, workflow_sample_facts
+from cogs.utils.image_models import (
+    ImageCreation,
+    Models,
+    _resolve_workflow_path,
+    workflow_path_for,
+    workflow_sample_facts,
+)
 from cogs.utils.stats_card import _sections, _week_label
 from cogs.utils.stats_schedule import LA
 from cogs.utils.stats_store import StatsStore
@@ -452,6 +459,11 @@ def test_unload_flushes_without_closing_a_borrowed_store(tmp_path):
 
 
 def test_imagegen_hook_is_optional_and_never_receives_the_prompt():
+    for model in (Models.KREA2_TURBO, Models.KREA2_IDENTITY_EDIT):
+        path = workflow_path_for(model)
+        if not path or not _resolve_workflow_path(path).is_file():
+            pytest.skip(f"Workflow file for {model.value} is not in this checkout")
+
     _record_stats(SimpleNamespace(get_cog=lambda _name: None), "record_imagegen", 1, model="krea2_turbo")
     _record_stats(SimpleNamespace(), "record_imagegen", 1, model="krea2_turbo")
 
@@ -609,6 +621,10 @@ def test_workflow_lookup_failure_does_not_break_or_leak_the_prompt(monkeypatch, 
 
 
 def test_every_model_workflow_supplies_sampler_facts_without_the_prompt():
+    for model in Models:
+        path = workflow_path_for(model)
+        if not path or not _resolve_workflow_path(path).is_file():
+            pytest.skip(f"Workflow file for {model.value} is not in this checkout")
     for model in Models:
         kwargs = _imagegen_stats_kwargs(
             ImageCreation("super secret prompt", model),

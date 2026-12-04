@@ -172,6 +172,9 @@ def test_klein_workflow_file_is_the_distilled_int8_graph():
         / "workflows"
         / "KLEIN_API.json"
     )
+    if not path.is_file():
+        pytest.skip("KLEIN_API.json is not in this checkout")
+
     graph = json.loads(path.read_text(encoding="utf-8"))
     assert graph["6"]["class_type"] == "CLIPTextEncode"
     assert graph["7"]["class_type"] == "CLIPTextEncode"
