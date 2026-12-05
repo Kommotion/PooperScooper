@@ -46,6 +46,7 @@ initial_extensions = [
     'cogs.malfoyd',
     'cogs.turkeyhunt',
     'cogs.weekly_stats',
+    'cogs.naughtylist',
     'cogs.updates',
 ]
 

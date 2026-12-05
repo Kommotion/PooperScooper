@@ -35,7 +35,7 @@ NOTIFY_CUSTOM_ID = "updates:notify"
 CONTENT_LIMIT = 2000
 EMBED_LIMIT = 4096
 
-_OWNER_COMMANDS = {"announce_setup", "announce", "announce preview"}
+_OWNER_COMMANDS = {"announce_setup", "announce", "announce preview", "announce naughtylist"}
 _missing_logged: set[str] = set()
 
 
@@ -497,6 +497,18 @@ class Updates(commands.Cog):
         if not await self._user_is_owner(ctx.author):
             return
         await self._post(ctx, text, preview=True)
+
+    @announce.command(name="naughtylist", hidden=True)
+    @commands.is_owner()
+    async def announce_naughtylist(self, ctx: commands.Context) -> None:
+        """Owner-only. Launch the Pooper Claus naughty list in MTS #general."""
+        if not await self._user_is_owner(ctx.author):
+            return
+        cog = self.bot.get_cog("NaughtyList")
+        if cog is None:
+            await ctx.reply("NaughtyList cog is not loaded.", mention_author=False)
+            return
+        await cog.launch(ctx)
 
 
 async def setup(bot: commands.Bot) -> None:

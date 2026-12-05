@@ -4,6 +4,16 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.13 — 2026-12-04
+
+**PooperScooper v2.9.13 🐶💩**
+
+### New stuff
+- 🎅 Something festive is coming to MTS. Pooper Claus is in town.
+
+### Background
+- Seasonal holiday prep.
+
 ## v2.9.12 — 2026-12-02
 
 **PooperScooper v2.9.12 🐶💩**
