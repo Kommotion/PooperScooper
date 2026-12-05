@@ -4,6 +4,13 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.14 — 2026-12-04
+
+**PooperScooper v2.9.14 🐶💩**
+
+### New stuff
+- 🎵 `/play` now takes Google Flow Music song links and shows the real song title.
+
 ## v2.9.13 — 2026-12-04
 
 **PooperScooper v2.9.13 🐶💩**
