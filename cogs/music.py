@@ -25,6 +25,12 @@ from discord.ext import commands, tasks
 from discord.ext.commands import Cog
 
 from cogs.utils.constants import PROJECT_ROOT
+from cogs.utils.flow_music import (
+    FlowResolveResult,
+    FlowSongMetadata,
+    apply_flow_metadata,
+    resolve_flow_url,
+)
 from cogs.utils.lavalink_server import (
     DEFAULT_LAVALINK_DIR,
     WRAPPER_NAME,
@@ -5444,8 +5450,23 @@ class Music(Cog):
         query: str,
         *,
         expand_collection: bool = False,
+        flow_song: FlowSongMetadata | None = None,
     ) -> TrackResolve:
         query = canonical_youtube_url(query.strip())
+        if flow_song is None:
+            flow_result = await resolve_flow_url(query)
+            if flow_result is not None:
+                if flow_result.status != "success" or flow_result.song is None:
+                    return TrackResolve([])
+                flow_song = flow_result.song
+
+        if flow_song is not None:
+            result = await self._search(flow_song.audio_url)
+            outcome = self._tracks_from_result(flow_song.audio_url, result, single_track=False)
+            for track in outcome.tracks:
+                apply_flow_metadata(track, flow_song)
+            return outcome
+
         result = None
         is_url = self._is_url(query)
         single_track = not is_url and not expand_collection
@@ -5488,6 +5509,35 @@ class Music(Cog):
             await ctx.send(embed=embed)
             return
 
+        flow_song: FlowSongMetadata | None = None
+        if picked is None:
+            try:
+                flow_result = await resolve_flow_url(url)
+            except Exception as e:
+                log.warning("Failed to resolve Flow Music URL %s: %s", url, e)
+                flow_result = FlowResolveResult(status="error", kind="song", error=str(e))
+            if flow_result is not None:
+                if flow_result.status == "unsupported_collection":
+                    embed = discord.Embed(
+                        title="Single song link needed",
+                        description=(
+                            "Flow session and project links can't be played directly. "
+                            "Please share a single song link (`flowmusic.app/song/...`) instead."
+                        ),
+                        colour=discord.Colour.red(),
+                    )
+                    await ctx.send(embed=embed)
+                    return
+                if flow_result.status != "success" or flow_result.song is None:
+                    embed = discord.Embed(
+                        title="Error",
+                        description="Could not resolve that Flow Music song link.",
+                        colour=discord.Colour.red(),
+                    )
+                    await ctx.send(embed=embed)
+                    return
+                flow_song = flow_result.song
+
         session = self._session(ctx.guild.id)
         gen = session.mode_generation
         if self._radio_active(ctx.guild.id):
@@ -5515,7 +5565,11 @@ class Music(Cog):
                 outcome = TrackResolve([picked])
             else:
                 try:
-                    outcome = await self._resolve_tracks(url, expand_collection=expand_collection)
+                    outcome = await self._resolve_tracks(
+                        url,
+                        expand_collection=expand_collection,
+                        flow_song=flow_song,
+                    )
                 except Exception as e:
                     log.warning("Failed to resolve tracks for %s: %s", url, e)
                     outcome = TrackResolve([])
