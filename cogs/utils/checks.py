@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Callable, TypeVar
+from typing import Callable, TypeVar
 
 from discord import app_commands
 from discord.ext import commands
@@ -8,13 +8,10 @@ from discord.ext import commands
 from cogs.utils.constants import MTS_ILLUMINAUGHTY_ROLE_ID
 from cogs.utils.server_config import get_guild_config
 
-if TYPE_CHECKING:
-    from .context import GuildContext
-
 T = TypeVar('T')
 
 
-async def check_permissions(ctx: GuildContext, perms: dict[str, bool], *, check=all):
+async def check_permissions(ctx: commands.Context, perms: dict[str, bool], *, check=all):
     is_owner = await ctx.bot.is_owner(ctx.author)
     if is_owner:
         return True
@@ -24,13 +21,13 @@ async def check_permissions(ctx: GuildContext, perms: dict[str, bool], *, check=
 
 
 def has_permissions(*, check=all, **perms: bool):
-    async def pred(ctx: GuildContext):
+    async def pred(ctx: commands.Context):
         return await check_permissions(ctx, perms, check=check)
 
     return commands.check(pred)
 
 
-async def check_guild_permissions(ctx: GuildContext, perms: dict[str, bool], *, check=all):
+async def check_guild_permissions(ctx: commands.Context, perms: dict[str, bool], *, check=all):
     is_owner = await ctx.bot.is_owner(ctx.author)
     if is_owner:
         return True
@@ -43,14 +40,14 @@ async def check_guild_permissions(ctx: GuildContext, perms: dict[str, bool], *, 
 
 
 def has_guild_permissions(*, check=all, **perms: bool):
-    async def pred(ctx: GuildContext):
+    async def pred(ctx: commands.Context):
         return await check_guild_permissions(ctx, perms, check=check)
 
     return commands.check(pred)
 
 
 def hybrid_permissions_check(**perms: bool) -> Callable[[T], T]:
-    async def pred(ctx: GuildContext):
+    async def pred(ctx: commands.Context):
         return await check_guild_permissions(ctx, perms)
 
     def decorator(func: T) -> T:
@@ -123,7 +120,7 @@ def is_admin_or_illuminaughty():
 
 
 def is_in_guilds(*guild_ids: int):
-    def predicate(ctx: GuildContext) -> bool:
+    def predicate(ctx: commands.Context) -> bool:
         guild = ctx.guild
         if guild is None:
             return False
