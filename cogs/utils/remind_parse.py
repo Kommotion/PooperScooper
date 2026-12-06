@@ -498,7 +498,9 @@ def _require_clock(hour: int | None, minute: int | None) -> None:
 def _optional_int(value: object) -> int | None:
     if value is None or value == "":
         return None
-    return int(value)  # type: ignore[arg-type]
+    if isinstance(value, (int, float, str, bytes, bytearray)):
+        return int(value)
+    raise TypeError(f"Expected int-compatible value, got {type(value).__name__}")
 
 
 def _unit_seconds(unit: str) -> int:

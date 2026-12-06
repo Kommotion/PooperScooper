@@ -15,21 +15,26 @@ def _isolate_error_alerts(monkeypatch: pytest.MonkeyPatch):
     """Prevent tests from reading real config.json or posting to real error webhooks."""
     from cogs.utils import error_alerts
 
-    async_calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
-    sync_calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
+    class _FakeAsyncWebhook:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
 
-    async def _fake_post_webhook(
-        url: str, headers: dict[str, str], payload: dict[str, Any]
-    ) -> None:
-        async_calls.append((url, headers, payload))
+        async def __call__(
+            self, url: str, headers: dict[str, str], payload: dict[str, Any]
+        ) -> None:
+            self.calls.append((url, headers, payload))
 
-    def _fake_post_webhook_sync(
-        url: str, headers: dict[str, str], payload: dict[str, Any]
-    ) -> None:
-        sync_calls.append((url, headers, payload))
+    class _FakeSyncWebhook:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, str], dict[str, Any]]] = []
 
-    _fake_post_webhook.calls = async_calls  # type: ignore[attr-defined]
-    _fake_post_webhook_sync.calls = sync_calls  # type: ignore[attr-defined]
+        def __call__(
+            self, url: str, headers: dict[str, str], payload: dict[str, Any]
+        ) -> None:
+            self.calls.append((url, headers, payload))
+
+    _fake_post_webhook = _FakeAsyncWebhook()
+    _fake_post_webhook_sync = _FakeSyncWebhook()
 
     def _unconfigured_load_config(*args: Any, **kwargs: Any) -> SimpleNamespace:
         return SimpleNamespace(
