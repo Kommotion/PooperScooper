@@ -163,7 +163,12 @@ def test_gametime_cog_unload_cancels_update_loop():
     loop_mock.cancel.assert_called_once()
 
 
-def test_palworld_cog_unload_cancels_watcher_loop():
+def test_palworld_cog_unload_cancels_watcher_loop(monkeypatch):
+    import sys
+
+    if "psutil" not in sys.modules:
+        monkeypatch.setitem(sys.modules, "psutil", MagicMock())
+
     from cogs.palworld import PalWorld
 
     cog = PalWorld.__new__(PalWorld)
