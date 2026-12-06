@@ -130,6 +130,7 @@ _PLURAL_ONLY_ROOTS: tuple[str, ...] = (
     "dammit",
     "damnit",
     "goddamnit",
+    "gay",
     # Common slurs
     "nigger",
     "nigga",

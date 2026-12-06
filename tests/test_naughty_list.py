@@ -285,6 +285,11 @@ def test_word_matcher_hits_obfuscation_and_false_positives():
         "https://example.com/fuck <@455> 455 7175"
     )
     assert count_profanity(clean_words) == 0
+    assert count_profanity("is smitty gay") == 1
+    assert count_profanity("GAYS") == 1
+    assert count_profanity("gaze") == 0
+    assert count_profanity("gayer") == 0
+    assert count_profanity("gaying") == 0
     assert count_profanity("") == 0
     assert count_profanity(None) == 0
 
