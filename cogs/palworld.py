@@ -195,7 +195,7 @@ class PalWorld(Cog):
             hours_since_last_restart = calculate_hours_elapsed(self.server_times.last_restart)
             if hours_since_last_restart >= settings.automatic_restart_every_x_hours:
                 await self.pal.log_and_broadcast(f"Restarting server after {hours_since_last_restart} hours...")
-                if not check_for_process(self.pal.palworld_server_proc_name):
+                if not await check_for_process(self.pal.palworld_server_proc_name):
                     logger.info("Server process not found, restarting...")
                     await self.pal.launch_server()
                     await self.server_times.update_last_restart()
@@ -262,7 +262,7 @@ class PalWorld(Cog):
 
         try:
             await self.start_server()
-        except:
+        except Exception:
             await ctx.send('An error occurred while starting the Palworld server... sorry!')
             return
 
@@ -281,7 +281,7 @@ class PalWorld(Cog):
 
         try:
             await self.stop_server()
-        except:
+        except Exception:
             await ctx.send('An error occurred while stopping the Palworld server... sorry!')
             return
 
