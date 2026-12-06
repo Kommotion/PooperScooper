@@ -167,6 +167,9 @@ class PalWorld(Cog):
         self.palworld_server_watcher_loop.start()
         log.info("Started palworld server watcher")
 
+    def cog_unload(self) -> None:
+        self.palworld_server_watcher_loop.cancel()
+
     @tasks.loop(seconds=THIRTY_SECONDS)
     async def palworld_server_watcher_loop(self) -> None:
         # Get the current server state
