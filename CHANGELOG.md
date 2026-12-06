@@ -4,6 +4,13 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.15 — 2026-12-06
+
+**PooperScooper v2.9.15 🐶💩**
+
+### New stuff
+- Word filter tweak
+
 ## v2.9.14 — 2026-12-04
 
 **PooperScooper v2.9.14 🐶💩**
