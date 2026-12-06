@@ -1,3 +1,4 @@
+import asyncio
 import typing
 from typing import Literal
 import logging
@@ -423,7 +424,7 @@ class General(Cog):
             if details:
                 facts["startup_error"] = getattr(image_cog, "comfy_startup_error", None)
         if loaded or details:
-            comfy = self._read_comfy_status()
+            comfy = await asyncio.to_thread(self._read_comfy_status)
             facts["running"] = bool(comfy.get("running"))
             if details:
                 facts["comfy"] = comfy
