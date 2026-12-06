@@ -19,19 +19,28 @@ from cogs.naughtylist import (
     AVATAR_REVERT_AT,
     CHRISTMAS_AVATAR_BACKUP_PATH,
     CHRISTMAS_AVATAR_PATH,
+    DAILY_QUESTIONS,
     MTS_GENERAL_CHANNEL_ID,
     MTS_GUILD_ID,
     NAUGHTY_START_AT,
+    QUESTION_END_HOUR,
+    QUESTION_FIRST_DAY,
+    QUESTION_HOUR,
+    QUESTION_LAST_DAY,
     REVEAL_DAY,
     REVEAL_HOUR,
     REVEAL_MONTH,
+    SPARE_QUESTIONS,
     TEASER_LINES,
     NaughtyList,
+    question_number_for_day,
     rank_reveal,
     render_launch,
+    render_question,
     render_reveal,
     render_teaser,
     reveal_moment_for,
+    should_post_question,
     should_post_teaser,
 )
 from cogs.updates import TEST_CHANNEL_ID, Updates
@@ -694,40 +703,47 @@ def test_teaser_idempotence_and_weekday_hour_gating(tmp_path):
         assert should_post_teaser(datetime(2026, 12, 24, 19, 0, tzinfo=LA), launch) is False  # reveal day
 
         async def run():
-            # Launch day, early/late Tue, Wed, Fri -> none post
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 7, 19, 0, tzinfo=LA)) is None
+            # Early/late hours outside 19:00-22:59 -> none post
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 7, 18, 59, tzinfo=LA)) is None
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 7, 23, 0, tzinfo=LA)) is None
             assert await cog1.run_scheduler_tick(datetime(2026, 12, 8, 18, 59, tzinfo=LA)) is None
             assert await cog1.run_scheduler_tick(datetime(2026, 12, 8, 23, 0, tzinfo=LA)) is None
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 9, 19, 0, tzinfo=LA)) is None
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 11, 19, 0, tzinfo=LA)) is None
             assert general.sent == []
 
-            # Tue Dec 8 19:00 -> posts once
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 8, 19, 0, tzinfo=LA)) == "teaser"
+            # Mon Dec 7 19:00 -> posts question 1 once
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 7, 19, 0, tzinfo=LA)) == "question"
+            assert len(general.sent) == 1
+
+            # Tue Dec 8 19:00 -> posts question 2 once
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 8, 19, 0, tzinfo=LA)) == "question"
             assert await cog1.run_scheduler_tick(datetime(2026, 12, 8, 19, 5, tzinfo=LA)) is None
             nonlocal store2
             store2 = NaughtyStore(db_path)
             cog2 = NaughtyList(bot, store=store2)
             assert await cog2.run_scheduler_tick(datetime(2026, 12, 8, 20, 0, tzinfo=LA)) is None
-            assert len(general.sent) == 1
+            assert len(general.sent) == 2
 
-            # Sat Dec 12 22:59 -> posts a different teaser line
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 12, 22, 59, tzinfo=LA)) == "teaser"
-            # Tue Dec 15 19:30 -> posts another different line
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 15, 19, 30, tzinfo=LA)) == "teaser"
-            assert len(general.sent) == 3
+            # Sat Dec 12 22:59 -> posts question 6
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 12, 22, 59, tzinfo=LA)) == "question"
+            # Tue Dec 15 19:30 -> posts question 9
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 15, 19, 30, tzinfo=LA)) == "question"
+            assert len(general.sent) == 4
 
         asyncio.run(run())
 
         lines = [item[0] for item in general.sent]
-        assert lines[0] != lines[1]
-        assert lines[1] != lines[2]
+        assert lines == [
+            render_question(1),
+            render_question(2),
+            render_question(6),
+            render_question(9),
+        ]
         assert len(TEASER_LINES) == 11
         assert len(set(TEASER_LINES)) == 11
         assert "🎅 Pooper Claus knows exactly what you did last Tuesday." in TEASER_LINES
         assert "📜 The list is getting longer. Pooper Claus is getting crankier." in TEASER_LINES
         assert all(len(t) <= 110 for t in TEASER_LINES)
-        assert render_teaser(date(2026, 12, 8), launch) == lines[0]
+        assert render_teaser(date(2026, 12, 8), launch) == TEASER_LINES[0]
         # With launch Dec 5 2026, all 5 season teaser days get unique lines starting at TEASER_LINES[0]
         dec5_launch = date(2026, 12, 5)
         season_teasers = [
@@ -748,7 +764,9 @@ def test_teaser_idempotence_and_weekday_hour_gating(tmp_path):
         assert len(set(rendered_season)) == len(rendered_season)
         for content, kwargs in general.sent:
             assert _mentions_none(kwargs["allowed_mentions"])
+            assert "embed" not in kwargs
             assert "<@" not in content
+            assert content not in TEASER_LINES
     finally:
         store1.close()
         if store2 is not None:
@@ -1046,7 +1064,7 @@ def test_pause_resume_and_launch_after_pause(tmp_path):
             await cog.on_message(_make_message(member, "fuck", when=datetime(2026, 12, 8, 14, 0, tzinfo=LA)))
             assert store.scores(MTS_GUILD_ID)[member.id].profanity == 1
 
-            # Pause keeps counts & enabled_at, blocks scoring, teasers, and reveal
+            # Pause keeps counts & enabled_at, blocks scoring, questions, and reveal
             pause_ctx = _make_ctx(bot, cog, owner=True, command=pause_cmd)
             await pause_cmd.callback(cog, pause_ctx)
             state = store.state(MTS_GUILD_ID)
@@ -1062,7 +1080,7 @@ def test_pause_resume_and_launch_after_pause(tmp_path):
             assert store.scores(MTS_GUILD_ID)[member.id].profanity == 1
             assert store.scores(MTS_GUILD_ID)[member.id].emoji == 0
 
-            # Scheduler does not post teaser or reveal while paused
+            # Scheduler does not post question or reveal while paused
             assert await cog.run_scheduler_tick(datetime(2026, 12, 8, 19, 0, tzinfo=LA)) is None
             assert await cog.run_scheduler_tick(datetime(2026, 12, 24, 17, 0, tzinfo=LA)) is None
             assert len(general.sent) == 1
@@ -1087,9 +1105,10 @@ def test_pause_resume_and_launch_after_pause(tmp_path):
             await cog.on_message(_make_message(member, "damn", when=datetime(2026, 12, 8, 16, 0, tzinfo=LA)))
             assert store.scores(MTS_GUILD_ID)[member.id].profanity == 2
 
-            # Tue Dec 8 teaser now posts because the earlier paused tick did not claim it
-            assert await cog.run_scheduler_tick(datetime(2026, 12, 8, 19, 5, tzinfo=LA)) == "teaser"
+            # Tue Dec 8 question now posts because the earlier paused tick did not claim it
+            assert await cog.run_scheduler_tick(datetime(2026, 12, 8, 19, 5, tzinfo=LA)) == "question"
             assert len(general.sent) == 2
+            assert general.sent[1][0] == render_question(2)
 
         asyncio.run(run())
     finally:
@@ -1148,14 +1167,15 @@ def test_teaser_missing_channel_does_not_claim_day(tmp_path):
             # Tue Dec 8 19:00 with missing #general -> skipped, day not claimed
             assert await cog.run_scheduler_tick(datetime(2026, 12, 8, 19, 0, tzinfo=LA)) is None
 
-            # Channel becomes available later in the same teaser window -> posts once
+            # Channel becomes available later in the same question window -> posts once
             general = FakeTextChannel(MTS_GENERAL_CHANNEL_ID, "general")
             guild.text_channels.append(general)
             guild._channels[general.id] = general
             bot.channels[general.id] = general
 
-            assert await cog.run_scheduler_tick(datetime(2026, 12, 8, 19, 5, tzinfo=LA)) == "teaser"
+            assert await cog.run_scheduler_tick(datetime(2026, 12, 8, 19, 5, tzinfo=LA)) == "question"
             assert len(general.sent) == 1
+            assert general.sent[0][0] == render_question(2)
 
             # Subsequent tick on the same day does not repost
             assert await cog.run_scheduler_tick(datetime(2026, 12, 8, 19, 10, tzinfo=LA)) is None
@@ -1221,13 +1241,16 @@ def test_scheduled_auto_launch_idempotence_and_first_teaser(tmp_path):
             assert len(general.sent) == 1
             assert "already launched" in ctx_manual.reply.await_args.args[0].lower()
 
-            # Teasers keep day-after-launch rule: Sat Dec 5 evening skipped, first teaser is Tue Dec 8
+            # Daily questions start Dec 7: Sat Dec 5 and Sun Dec 6 are skipped, first question is Mon Dec 7
             assert await cog1.run_scheduler_tick(datetime(2026, 12, 5, 19, 0, tzinfo=LA)) is None
             assert await cog1.run_scheduler_tick(datetime(2026, 12, 6, 19, 0, tzinfo=LA)) is None
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 7, 19, 0, tzinfo=LA)) is None
             assert len(general.sent) == 1
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 8, 19, 0, tzinfo=LA)) == "teaser"
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 7, 19, 0, tzinfo=LA)) == "question"
             assert len(general.sent) == 2
+            assert general.sent[1][0] == render_question(1)
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 8, 19, 0, tzinfo=LA)) == "question"
+            assert len(general.sent) == 3
+            assert general.sent[2][0] == render_question(2)
 
         asyncio.run(run())
     finally:
@@ -1565,3 +1588,319 @@ def test_avatar_apply_edit_failure_does_not_retry(tmp_path):
         store1.close()
         if store2 is not None:
             store2.close()
+
+
+def test_daily_question_mapping_and_catalog():
+    assert QUESTION_FIRST_DAY == date(2026, 12, 7)
+    assert QUESTION_LAST_DAY == date(2026, 12, 24)
+    assert QUESTION_HOUR == 19
+    assert QUESTION_END_HOUR == 23
+
+    assert isinstance(DAILY_QUESTIONS, tuple)
+    assert len(DAILY_QUESTIONS) == 18
+    assert len(set(DAILY_QUESTIONS)) == 18
+
+    assert isinstance(SPARE_QUESTIONS, tuple)
+    assert len(SPARE_QUESTIONS) == 3
+    assert len(set(SPARE_QUESTIONS)) == 3
+    assert set(SPARE_QUESTIONS).isdisjoint(DAILY_QUESTIONS)
+
+    assert question_number_for_day(date(2026, 12, 6)) is None
+    assert question_number_for_day(date(2026, 12, 7)) == 1
+    assert question_number_for_day(date(2026, 12, 8)) == 2
+    assert question_number_for_day(date(2026, 12, 24)) == 18
+    assert question_number_for_day(date(2026, 12, 25)) is None
+
+    for offset in range(18):
+        assert question_number_for_day(date(2026, 12, 7 + offset)) == offset + 1
+
+    # Datetime (LA and UTC) and ISO string normalisation
+    assert question_number_for_day("2026-12-07") == 1
+    assert question_number_for_day("2026-12-24") == 18
+    assert question_number_for_day("2026-12-06") is None
+    assert question_number_for_day(datetime(2026, 12, 8, 2, 0, tzinfo=timezone.utc)) == 1
+    assert question_number_for_day(datetime(2026, 12, 7, 7, 59, tzinfo=timezone.utc)) is None
+
+
+def test_should_post_question_window():
+    # First day (Dec 7) boundaries
+    assert should_post_question(datetime(2026, 12, 7, 18, 59, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 7, 19, 0, tzinfo=LA)) is True
+    assert should_post_question(datetime(2026, 12, 7, 22, 59, tzinfo=LA)) is True
+    assert should_post_question(datetime(2026, 12, 7, 23, 0, tzinfo=LA)) is False
+
+    # Last day (Dec 24) boundaries
+    assert should_post_question(datetime(2026, 12, 24, 18, 59, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 24, 19, 0, tzinfo=LA)) is True
+    assert should_post_question(datetime(2026, 12, 24, 22, 59, tzinfo=LA)) is True
+    assert should_post_question(datetime(2026, 12, 24, 23, 0, tzinfo=LA)) is False
+
+    # Outside Dec 7..Dec 24
+    assert should_post_question(datetime(2026, 12, 6, 19, 0, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 6, 22, 59, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 25, 19, 0, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 25, 22, 59, tzinfo=LA)) is False
+
+    # UTC equivalents during PST (UTC-8)
+    assert should_post_question(datetime(2026, 12, 8, 2, 59, tzinfo=timezone.utc)) is False
+    assert should_post_question(datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)) is True
+    assert should_post_question(datetime(2026, 12, 25, 6, 59, tzinfo=timezone.utc)) is True
+    assert should_post_question(datetime(2026, 12, 25, 7, 0, tzinfo=timezone.utc)) is False
+
+
+def test_render_question_exact_text_shape_and_bounds():
+    expected_q1 = (
+        "\U0001F385 **Pooper Claus is taking tips for his naughty or nice list.**\n"
+        "Who in MTS is actually the monkey, and why?\n"
+        "*Snitching counts as nice. Probably.*"
+    )
+    expected_q18 = (
+        "\U0001F385 **Pooper Claus is taking tips for his naughty or nice list.**\n"
+        "Christmas Eve, last tip: who's been on their best behavior just to stay off this list, "
+        "and who have you been waiting all month to snitch on? Name names.\n"
+        "*Snitching counts as nice. Probably.*"
+    )
+    assert render_question(1) == expected_q1
+    assert render_question(18) == expected_q18
+
+    for number in range(1, 19):
+        rendered = render_question(number)
+        assert not rendered.endswith("\n")
+        parts = rendered.split("\n")
+        assert len(parts) == 3
+        assert parts[0] == "\U0001F385 **Pooper Claus is taking tips for his naughty or nice list.**"
+        assert parts[1] == DAILY_QUESTIONS[number - 1]
+        assert parts[2] == "*Snitching counts as nice. Probably.*"
+
+    for bad in (0, -1, 19, 100, True, False):
+        with pytest.raises(ValueError):
+            render_question(bad)
+
+
+def test_daily_question_scheduler_idempotence_mentions_and_no_teasers(tmp_path):
+    db_path = tmp_path / "daily_questions.sqlite3"
+    store1 = NaughtyStore(db_path)
+    store2 = None
+    try:
+        store1.enable(MTS_GUILD_ID, NAUGHTY_START_AT)
+        general = FakeTextChannel(MTS_GENERAL_CHANNEL_ID, "general")
+        guild = FakeGuild(text_channels=[general])
+        bot = FakeBot(guild=guild, channels={MTS_GENERAL_CHANNEL_ID: general})
+        cog1 = NaughtyList(
+            bot,
+            store=store1,
+            avatar_path=tmp_path / "missing_santa.png",
+            avatar_backup_path=tmp_path / "backup.png",
+        )
+
+        actions: list[str | None] = []
+
+        async def run():
+            # Outside window -> nothing posts
+            for outside in (
+                datetime(2026, 12, 6, 19, 0, tzinfo=LA),
+                datetime(2026, 12, 8, 18, 59, tzinfo=LA),
+                datetime(2026, 12, 8, 23, 0, tzinfo=LA),
+                datetime(2026, 12, 9, 12, 0, tzinfo=LA),
+                # Dec 25 is covered by should_post_question tests and the late reveal catch-up
+                datetime(2026, 12, 26, 19, 0, tzinfo=LA),
+            ):
+                act = await cog1.run_scheduler_tick(outside)
+                actions.append(act)
+                assert act is None
+            assert general.sent == []
+
+            # Tue Dec 8 posts question 2 once; repeat tick and fresh cog after restart do not repost
+            act_tue = await cog1.run_scheduler_tick(datetime(2026, 12, 8, 19, 0, tzinfo=LA))
+            actions.append(act_tue)
+            assert act_tue == "question"
+            assert len(general.sent) == 1
+            assert general.sent[0][0] == render_question(2)
+
+            act_tue_dup = await cog1.run_scheduler_tick(datetime(2026, 12, 8, 20, 0, tzinfo=LA))
+            actions.append(act_tue_dup)
+            assert act_tue_dup is None
+
+            nonlocal store2
+            store2 = NaughtyStore(db_path)
+            cog2 = NaughtyList(
+                bot,
+                store=store2,
+                avatar_path=tmp_path / "missing_santa.png",
+                avatar_backup_path=tmp_path / "backup.png",
+            )
+            act_tue_restart = await cog2.run_scheduler_tick(datetime(2026, 12, 8, 21, 30, tzinfo=LA))
+            actions.append(act_tue_restart)
+            assert act_tue_restart is None
+            assert len(general.sent) == 1
+
+            # Wed Dec 9 posts question 3 once
+            act_wed = await cog2.run_scheduler_tick(datetime(2026, 12, 9, 19, 15, tzinfo=LA))
+            actions.append(act_wed)
+            assert act_wed == "question"
+            assert await cog2.run_scheduler_tick(datetime(2026, 12, 9, 22, 0, tzinfo=LA)) is None
+            assert len(general.sent) == 2
+            assert general.sent[1][0] == render_question(3)
+
+            # Sat Dec 12 posts question 6 once
+            act_sat = await cog2.run_scheduler_tick(datetime(2026, 12, 12, 22, 59, tzinfo=LA))
+            actions.append(act_sat)
+            assert act_sat == "question"
+            assert await cog2.run_scheduler_tick(datetime(2026, 12, 12, 22, 59, tzinfo=LA)) is None
+            assert len(general.sent) == 3
+            assert general.sent[2][0] == render_question(6)
+
+        asyncio.run(run())
+
+        assert "teaser" not in actions
+        for content, kwargs in general.sent:
+            assert _mentions_none(kwargs["allowed_mentions"])
+            assert "embed" not in kwargs
+            assert "embeds" not in kwargs
+            assert "view" not in kwargs
+            assert content not in TEASER_LINES
+            for teaser_line in TEASER_LINES:
+                assert teaser_line not in content
+    finally:
+        store1.close()
+        if store2 is not None:
+            store2.close()
+
+
+def test_dec_24_question_posts_after_reveal_without_duplicate_reveal(tmp_path):
+    db_path = tmp_path / "dec24_reveal_and_question.sqlite3"
+    store1 = NaughtyStore(db_path)
+    store2 = None
+    try:
+        store1.enable(MTS_GUILD_ID, datetime(2026, 12, 5, 12, 0, tzinfo=LA))
+        members = [FakeMember(1), FakeMember(2), FakeMember(3), FakeMember(4)]
+        for idx, member in enumerate(members):
+            store1.touch_active(MTS_GUILD_ID, member.id, date(2026, 12, 23))
+            if idx < 3:
+                store1.add_signal(MTS_GUILD_ID, member.id, date(2026, 12, 23), "profanity", 4 - idx)
+
+        general = FakeTextChannel(MTS_GENERAL_CHANNEL_ID, "general")
+        guild = FakeGuild(members=members, text_channels=[general])
+        bot = FakeBot(guild=guild, channels={MTS_GENERAL_CHANNEL_ID: general})
+        cog1 = NaughtyList(
+            bot,
+            store=store1,
+            avatar_path=tmp_path / "missing_santa.png",
+            avatar_backup_path=tmp_path / "backup.png",
+        )
+
+        async def run():
+            # 17:00 on Dec 24 posts the reveal
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 17, 0, tzinfo=LA)) == "reveal"
+            assert len(general.sent) == 1
+            assert store1.revealed_at(MTS_GUILD_ID) is not None
+
+            # 18:59 -> reveal is not repeated and question window has not started
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 18, 59, tzinfo=LA)) is None
+            assert len(general.sent) == 1
+
+            # 19:00 -> question 18 still posts after reveal
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 19, 0, tzinfo=LA)) == "question"
+            assert len(general.sent) == 2
+            q_content, q_kwargs = general.sent[1]
+            assert q_content == render_question(18)
+            assert _mentions_none(q_kwargs["allowed_mentions"])
+            assert "embed" not in q_kwargs
+
+            # Subsequent ticks (same cog and after restart) post neither reveal nor question again
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 19, 5, tzinfo=LA)) is None
+            nonlocal store2
+            store2 = NaughtyStore(db_path)
+            cog2 = NaughtyList(
+                bot,
+                store=store2,
+                avatar_path=tmp_path / "missing_santa.png",
+                avatar_backup_path=tmp_path / "backup.png",
+            )
+            assert await cog2.run_scheduler_tick(datetime(2026, 12, 24, 20, 0, tzinfo=LA)) is None
+            assert len(general.sent) == 2
+
+        asyncio.run(run())
+    finally:
+        store1.close()
+        if store2 is not None:
+            store2.close()
+
+
+def test_preview_question_default_explicit_and_invalid(tmp_path):
+    store = NaughtyStore(tmp_path / "preview_question.sqlite3")
+    try:
+        current_now = [datetime(2026, 12, 10, 14, 0, tzinfo=LA)]
+        general = FakeTextChannel(MTS_GENERAL_CHANNEL_ID, "general")
+        test_ch = FakeTextChannel(TEST_CHANNEL_ID, "bot-test")
+        guild = FakeGuild(text_channels=[general])
+        bot = FakeBot(
+            guild=guild,
+            channels={MTS_GENERAL_CHANNEL_ID: general, TEST_CHANNEL_ID: test_ch},
+        )
+        cog = NaughtyList(bot, store=store, now_fn=lambda: current_now[0])
+        _bind_cog_commands(cog)
+
+        preview_cmd = cog.naughty.get_command("preview")
+        assert preview_cmd is not None
+
+        async def run():
+            # !naughty usage includes question [n]
+            help_ctx = _make_ctx(bot, cog, owner=True, command=cog.naughty)
+            await cog.naughty.callback(cog, help_ctx)
+            help_ctx.reply.assert_awaited_once_with(
+                "Subcommands: `status`, `preview launch|teaser|reveal|question [n]`, `pause`, `resume`, `avatar`.",
+                mention_author=False,
+            )
+
+            # Invalid preview mode mentions question [n] and posts nothing
+            bad_mode_ctx = _make_ctx(bot, cog, owner=True, command=preview_cmd)
+            await preview_cmd.callback(cog, bad_mode_ctx, kind="unknown")
+            assert test_ch.sent == []
+            assert "question [n]" in bad_mode_ctx.reply.await_args.args[0]
+
+            # Default on Dec 10 -> question 4
+            ctx_today = _make_ctx(bot, cog, owner=True, command=preview_cmd)
+            await preview_cmd.callback(cog, ctx_today, kind="question")
+            assert len(test_ch.sent) == 1
+            content, kwargs = test_ch.sent[-1]
+            assert content == render_question(4)
+            assert _mentions_none(kwargs["allowed_mentions"])
+            assert "embed" not in kwargs
+            assert ctx_today.reply.await_args.args[0] == "Posted naughty question preview (5001)."
+
+            # Default outside Dec 7..24 (Dec 5) -> falls back to question 1
+            current_now[0] = datetime(2026, 12, 5, 14, 0, tzinfo=LA)
+            ctx_fallback = _make_ctx(bot, cog, owner=True, command=preview_cmd)
+            await preview_cmd.callback(cog, ctx_fallback, kind="question")
+            assert len(test_ch.sent) == 2
+            content, kwargs = test_ch.sent[-1]
+            assert content == render_question(1)
+            assert _mentions_none(kwargs["allowed_mentions"])
+            assert "embed" not in kwargs
+            assert ctx_fallback.reply.await_args.args[0] == "Posted naughty question preview (5002)."
+
+            # Explicit valid numbers
+            for explicit, expected_id in (("1", 5003), ("18", 5004)):
+                ctx_exp = _make_ctx(bot, cog, owner=True, command=preview_cmd)
+                await preview_cmd.callback(cog, ctx_exp, kind="question", n=explicit)
+                content, kwargs = test_ch.sent[-1]
+                assert content == render_question(int(explicit))
+                assert _mentions_none(kwargs["allowed_mentions"])
+                assert "embed" not in kwargs
+                assert ctx_exp.reply.await_args.args[0] == f"Posted naughty question preview ({expected_id})."
+            assert len(test_ch.sent) == 4
+
+            # Invalid n values post nothing and reply with usage
+            for bad_n in ("0", "19", "abc", "-2"):
+                ctx_bad = _make_ctx(bot, cog, owner=True, command=preview_cmd)
+                await preview_cmd.callback(cog, ctx_bad, kind="question", n=bad_n)
+                ctx_bad.reply.assert_awaited_once()
+                reply_text = ctx_bad.reply.await_args.args[0]
+                assert "preview question" in reply_text.lower()
+            assert len(test_ch.sent) == 4
+            assert general.sent == []
+
+        asyncio.run(run())
+    finally:
+        store.close()

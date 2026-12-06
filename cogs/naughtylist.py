@@ -1,10 +1,10 @@
 """Pooper Claus naughty list for Menaces to Sobriety.
 
 Tracks count-only behavioral signals for Menace-roled members in MTS between
-launch and Christmas Eve, posts vague festive teasers on Tue/Sat evenings,
-and reveals the top naughty Menaces (plus the suspiciously nice lump-of-coal
-winner) on Christmas Eve at 5 PM America/Los_Angeles. Message text is never
-logged or stored.
+launch and Christmas Eve, posts a daily question each evening Dec 7 through
+Christmas Eve, and reveals the top naughty Menaces (plus the suspiciously nice
+lump-of-coal winner) on Christmas Eve at 5 PM America/Los_Angeles. Message text
+is never logged or stored.
 """
 
 from __future__ import annotations
@@ -60,6 +60,11 @@ TEASER_WEEKDAYS = frozenset({1, 5})
 TEASER_HOUR = 19  # 7 PM America/Los_Angeles
 TEASER_END_HOUR = 23  # 19:00 through 22:59 (no late catch-up)
 
+QUESTION_FIRST_DAY = date(2026, 12, 7)
+QUESTION_LAST_DAY = date(2026, 12, 24)
+QUESTION_HOUR = 19  # 7 PM America/Los_Angeles
+QUESTION_END_HOUR = 23  # 19:00 through 22:59 (no late catch-up)
+
 FESTIVE_RED = discord.Colour(0xC41E3A)
 FESTIVE_GREEN = discord.Colour(0x1E7B34)
 
@@ -101,6 +106,35 @@ TEASER_LINES: tuple[str, ...] = (
     "🎅 Pooper Claus knows exactly what you did last Tuesday.",
 )
 
+# Daily evening questions posted Dec 7 (item 1) through Dec 24 (item 18), 2026.
+DAILY_QUESTIONS: tuple[str, ...] = (
+    "Who in MTS is actually the monkey, and why?",
+    "Who would you actually trust to help you build a PC, and who would lose the SSD screw in the carpet, buy a 355-piece kit, then say it was easy?",
+    "Who in MTS is most likely to ping you 40 times for COD, then show up late because they were \"clippin my toe nails,\" and what's your evidence?",
+    "Who is most likely to hit the chat with \"Wow no invite\" right after they said \"im down,\" and why?",
+    "Who in MTS won't hop on unless their duo is there, who's the other half, and how bad does it get when they're apart?",
+    "Who in MTS should never be handed a mic after a few drinks, and what's the evidence?",
+    "Who in MTS is so conditioned to say HOOTY HOO when they drink that they'd almost say it on vacation, and who else is that cooked?",
+    "Who in MTS is the most dramatic? Don't just say \"the boys.\" Name someone, and tell us why.",
+    "There can only be one panda. So who is it, and why should the rest of us accept that?",
+    "Who's got the longest gooning streak?",
+    "Who in MTS is the worst at \"playing in secret,\" and how do they always get caught?",
+    "Who's most likely to still be in chat between 2 and 5 AM, when Pooper Claus is definitely watching, and what's your proof?",
+    "What's worse in MTS: getting pinged 40 times, a \"Wow no invite,\" getting caught playing in secret, or waiting an hour after \"give me like 10 mins\"? Make your case, or tell us something worse.",
+    "Who do we thank, or blame, for Pooper Claus watching this server? Make your case.",
+    "Who in this server talks the most game, and who actually has it? Be honest.",
+    "Who in MTS would talk the most trash at a Christmas party, and why?",
+    "Be honest: who's already locked in for Pooper Claus's Favorite Menace, and why?",
+    "Christmas Eve, last tip: who's been on their best behavior just to stay off this list, and who have you been waiting all month to snitch on? Name names.",
+)
+
+# Spare questions kept on hand (not posted automatically by the scheduler).
+SPARE_QUESTIONS: tuple[str, ...] = (
+    "Has Queen actually been to Buc-ee's? Make your case.",
+    "Who's most likely to have an \"angel moment\" and sip 36% like it's 20%, and what's the story?",
+    "When is it legal to start Christmas in this server, and why?",
+)
+
 
 def reveal_moment_for(enabled_at: datetime) -> datetime:
     """Christmas Eve 5 PM LA of the year the naughty list was enabled."""
@@ -125,6 +159,22 @@ def should_post_teaser(now: datetime, enabled_at: datetime) -> bool:
     if local_now.weekday() not in TEASER_WEEKDAYS:
         return False
     return TEASER_HOUR <= local_now.hour < TEASER_END_HOUR
+
+
+def question_number_for_day(day: date | datetime | str) -> int | None:
+    """Return 1..18 for Dec 7 through Dec 24, 2026 (LA date), else None."""
+    target = date.fromisoformat(la_day_iso(day))
+    if QUESTION_FIRST_DAY <= target <= QUESTION_LAST_DAY:
+        return (target - QUESTION_FIRST_DAY).days + 1
+    return None
+
+
+def should_post_question(now: datetime) -> bool:
+    """True when ``now`` is in a valid Dec 7-24 19:00-22:59 LA question window."""
+    local_now = as_la(now)
+    if question_number_for_day(local_now.date()) is None:
+        return False
+    return QUESTION_HOUR <= local_now.hour < QUESTION_END_HOUR
 
 
 def rank_reveal(
@@ -201,6 +251,19 @@ def render_teaser(day: date | datetime | str, launch_day: date | datetime | str)
             1 for offset in range(1, rem + 1) if (launch.weekday() + offset) % 7 in TEASER_WEEKDAYS
         )
     return TEASER_LINES[(count - 1) % len(TEASER_LINES)]
+
+
+def render_question(number: int) -> str:
+    """Render daily question ``number`` (1..18) as a three-line plain message."""
+    if isinstance(number, bool) or not isinstance(number, int) or not (1 <= number <= len(DAILY_QUESTIONS)):
+        raise ValueError(f"Question number must be between 1 and {len(DAILY_QUESTIONS)}, got {number!r}")
+    return "\n".join(
+        (
+            "\U0001F385 **Pooper Claus is taking tips for his naughty or nice list.**",
+            DAILY_QUESTIONS[number - 1],
+            "*Snitching counts as nice. Probably.*",
+        )
+    )
 
 
 def render_reveal(
@@ -310,7 +373,7 @@ class LaunchResult:
 
 
 class NaughtyList(commands.Cog):
-    """Pooper Claus naughty list tracking, teasers, reveal, and owner controls."""
+    """Pooper Claus naughty list tracking, daily questions, reveal, and owner controls."""
 
     def __init__(
         self,
@@ -642,7 +705,7 @@ class NaughtyList(commands.Cog):
         return LaunchResult("launched", message_id=message_id)
 
     async def run_scheduler_tick(self, now: datetime | None = None) -> str | None:
-        """Run one scheduler check for auto-launch, avatar swap/revert, reveal, and teasers."""
+        """Run one scheduler check for auto-launch, avatar swap/revert, reveal, and daily questions."""
         moment = as_la(now if now is not None else self._now())
         state = self.store.state(MTS_GUILD_ID)
 
@@ -662,53 +725,64 @@ class NaughtyList(commands.Cog):
             if await self.apply_avatar():
                 avatar_action = "avatar_apply"
 
-        if state.paused or state.revealed_at is not None:
+        if state.paused:
             return avatar_action
 
-        reveal_at = reveal_moment_for(state.enabled_at)
-        cutoff = reveal_cutoff_for(state.enabled_at)
+        # Only skip the reveal branch once revealed_at is set: the reveal posts
+        # at 17:00 on Dec 24, and question 18 must still post at 19:00 that evening.
+        if state.revealed_at is None:
+            reveal_at = reveal_moment_for(state.enabled_at)
+            cutoff = reveal_cutoff_for(state.enabled_at)
 
-        if reveal_at <= moment < cutoff:
-            if not self.store.claim_reveal(MTS_GUILD_ID, moment):
-                return avatar_action
-            try:
-                channel = await self._resolve_general_channel()
-                if channel is None:
-                    raise RuntimeError("MTS #general channel not found for naughty list reveal")
-                ranked, nicest, names = self._standings_for_day(reveal_at.date())
-                content, embed = render_reveal(ranked, nicest, names)
-                sent = await channel.send(
-                    content=content,
-                    embed=embed,
-                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
-                )
-                self.store.set_reveal_message(MTS_GUILD_ID, int(sent.id))
-                log.info("Posted naughty list reveal message_id=%s", sent.id)
-                return "reveal"
-            except Exception:
-                log.exception("Naughty list reveal failed; releasing claim for retry")
-                self.store.release_reveal(MTS_GUILD_ID)
-                return avatar_action
+            if reveal_at <= moment < cutoff:
+                if not self.store.claim_reveal(MTS_GUILD_ID, moment):
+                    return avatar_action
+                try:
+                    channel = await self._resolve_general_channel()
+                    if channel is None:
+                        raise RuntimeError("MTS #general channel not found for naughty list reveal")
+                    ranked, nicest, names = self._standings_for_day(reveal_at.date())
+                    content, embed = render_reveal(ranked, nicest, names)
+                    sent = await channel.send(
+                        content=content,
+                        embed=embed,
+                        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                    )
+                    self.store.set_reveal_message(MTS_GUILD_ID, int(sent.id))
+                    log.info("Posted naughty list reveal message_id=%s", sent.id)
+                    return "reveal"
+                except Exception:
+                    log.exception("Naughty list reveal failed; releasing claim for retry")
+                    self.store.release_reveal(MTS_GUILD_ID)
+                    return avatar_action
 
-        if should_post_teaser(moment, state.enabled_at):
+        if should_post_question(moment):
             today = moment.date()
+            number = question_number_for_day(today)
+            if number is None:
+                return avatar_action
             channel = await self._resolve_general_channel()
             if channel is None:
-                log.warning("Naughty list teaser skipped on %s: #general not found", today.isoformat())
+                log.warning("Naughty list question skipped on %s: #general not found", today.isoformat())
                 return avatar_action
             if not self.store.claim_teaser(MTS_GUILD_ID, today):
                 return avatar_action
-            line = render_teaser(today, state.enabled_at)
+            body = render_question(number)
             try:
                 sent = await channel.send(
-                    content=line,
+                    content=body,
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
                 self.store.set_teaser_message(MTS_GUILD_ID, today, int(sent.id))
-                log.info("Posted naughty list teaser day=%s message_id=%s", today.isoformat(), sent.id)
-                return "teaser"
+                log.info(
+                    "Posted naughty list question number=%s day=%s message_id=%s",
+                    number,
+                    today.isoformat(),
+                    sent.id,
+                )
+                return "question"
             except Exception:
-                log.exception("Naughty list teaser post failed on %s", today.isoformat())
+                log.exception("Naughty list question post failed on %s", today.isoformat())
                 return avatar_action
 
         return avatar_action
@@ -832,7 +906,7 @@ class NaughtyList(commands.Cog):
         if not await self._user_is_owner(ctx.author):
             return
         await ctx.reply(
-            "Subcommands: `status`, `preview launch|teaser|reveal`, `pause`, `resume`, `avatar`.",
+            "Subcommands: `status`, `preview launch|teaser|reveal|question [n]`, `pause`, `resume`, `avatar`.",
             mention_author=False,
         )
 
@@ -851,14 +925,38 @@ class NaughtyList(commands.Cog):
 
     @naughty.command(name="preview", hidden=True)
     @commands.is_owner()
-    async def naughty_preview(self, ctx: commands.Context, kind: str = "") -> None:
-        """Owner-only. Post a launch, teaser, or reveal preview to the test channel."""
+    async def naughty_preview(self, ctx: commands.Context, kind: str = "", n: str = "") -> None:
+        """Owner-only. Post a launch, teaser, reveal, or question preview to the test channel."""
         if not await self._user_is_owner(ctx.author):
             return
         mode = (kind or "").strip().lower()
-        if mode not in {"launch", "teaser", "reveal"}:
-            await ctx.reply("Use `!naughty preview launch|teaser|reveal`.", mention_author=False)
+        if mode not in {"launch", "teaser", "reveal", "question"}:
+            await ctx.reply(
+                "Use `!naughty preview launch|teaser|reveal|question [n]`.",
+                mention_author=False,
+            )
             return
+        question_num: int | None = None
+        if mode == "question":
+            raw_n = ("" if n is None else str(n)).strip()
+            if raw_n:
+                try:
+                    parsed = int(raw_n)
+                except ValueError:
+                    await ctx.reply(
+                        f"Use `!naughty preview question [1-{len(DAILY_QUESTIONS)}]`.",
+                        mention_author=False,
+                    )
+                    return
+                if not (1 <= parsed <= len(DAILY_QUESTIONS)):
+                    await ctx.reply(
+                        f"Use `!naughty preview question [1-{len(DAILY_QUESTIONS)}]`.",
+                        mention_author=False,
+                    )
+                    return
+                question_num = parsed
+            else:
+                question_num = question_number_for_day(as_la(self._now()).date()) or 1
         channel = await self._resolve_channel(TEST_CHANNEL_ID)
         if channel is None:
             await ctx.reply("Couldn't find the test channel.", mention_author=False)
@@ -874,6 +972,10 @@ class NaughtyList(commands.Cog):
                 launch_day = state.enabled_at if state is not None and state.enabled_at is not None else today
                 line = render_teaser(today, launch_day)
                 sent = await channel.send(content=line, allowed_mentions=silent)
+            elif mode == "question":
+                assert question_num is not None
+                body = render_question(question_num)
+                sent = await channel.send(content=body, allowed_mentions=silent)
             else:
                 ranked, nicest, names = self._standings_for_day(self._now().date())
                 if not ranked and nicest is None:
