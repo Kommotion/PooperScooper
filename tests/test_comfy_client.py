@@ -381,3 +381,58 @@ def test_timeout_message_depends_on_llm_prompt_enhance(monkeypatch):
     )
     assert "too large" not in enhanced
     assert enhanced_timeout == GENERATION_TIMEOUT_LLM_ENHANCE_SEC + GENERATION_CANCEL_GRACE_SEC
+
+
+def test_free_memory_uses_configured_host_and_port(monkeypatch):
+    posts = []
+
+    def post(url, json=None, timeout=None, **kwargs):
+        posts.append((url, json, timeout))
+        return _Response()
+
+    monkeypatch.setattr(comfy_client.requests, "post", post)
+    monkeypatch.setattr(comfy_client, "DEFAULT_COMFY_HOST", comfy_client.DEFAULT_COMFY_HOST)
+    monkeypatch.setattr(comfy_client, "DEFAULT_COMFY_PORT", comfy_client.DEFAULT_COMFY_PORT)
+    monkeypatch.setattr(comfy_client.manager, "_host", comfy_client.manager._host)
+    monkeypatch.setattr(comfy_client.manager, "_port", comfy_client.manager._port)
+    monkeypatch.setattr(
+        comfy_client,
+        "_settings_from_config",
+        lambda: ("10.0.0.42", 9199, "C:/ComfyUI", True),
+    )
+
+    comfy_client.apply_config_defaults()
+    comfy_client.free_memory()
+
+    assert posts == [
+        (
+            "http://10.0.0.42:9199/free",
+            {"unload_models": True, "free_memory": True},
+            10,
+        )
+    ]
+
+
+def test_free_memory_explicit_host_and_port_override_config(monkeypatch):
+    posts = []
+
+    def post(url, json=None, timeout=None, **kwargs):
+        posts.append((url, json))
+        return _Response()
+
+    monkeypatch.setattr(comfy_client.requests, "post", post)
+    monkeypatch.setattr(
+        comfy_client,
+        "_settings_from_config",
+        lambda: ("10.0.0.42", 9199, "C:/ComfyUI", True),
+    )
+
+    comfy_client.free_memory(host="192.168.1.10", port=7777, unload_models=False, free_memory=True)
+    comfy_client.free_memory(port=7778)
+    comfy_client.free_memory(host="192.168.1.11")
+
+    assert posts == [
+        ("http://192.168.1.10:7777/free", {"unload_models": False, "free_memory": True}),
+        ("http://10.0.0.42:7778/free", {"unload_models": True, "free_memory": True}),
+        ("http://192.168.1.11:9199/free", {"unload_models": True, "free_memory": True}),
+    ]
