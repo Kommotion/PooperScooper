@@ -31,10 +31,9 @@ that Refresh is no longer available and does not change the queue.
 from __future__ import annotations
 
 import asyncio
-import inspect
-import json
+import functools
 import logging
-import os
+import os  # Kept at module scope for callers/tests patching cogs.malfoyd.os.replace.
 import tempfile
 import time
 from collections.abc import Awaitable, Callable
@@ -47,6 +46,16 @@ import discord
 from discord.ext import commands, tasks
 
 from cogs.malfoyd_media import MAX_CANDIDATE_ATTEMPTS, MAX_REQUESTS, OPERATION_SECONDS, Budget, MediaClient, PreviewStatus
+from cogs.utils.cog_helpers import (
+    JsonRead,
+    _member_has_role,
+    _role_id,
+    _settings_role_id,
+    find_role as _shared_find_role,
+    read_json as _shared_read_json,
+    user_is_owner as _shared_user_is_owner,
+    write_json,
+)
 from cogs.utils.constants import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -94,52 +103,13 @@ def default_settings() -> dict:
     return {}
 
 
-@dataclass(frozen=True)
-class JsonRead:
-    data: dict
-    status: str
-
-
-def read_json(path: str | Path, default_factory: Callable[[], dict]) -> JsonRead:
-    """Load a JSON object. BOM is accepted. Missing and corrupt files do not raise."""
-    target = Path(path)
-    if not target.is_file():
-        key = str(target)
-        if key not in _missing_logged:
-            _missing_logged.add(key)
-            log.warning("Malfoyd file %s is missing; using defaults.", target)
-        return JsonRead(default_factory(), "missing")
-    try:
-        parsed = json.loads(target.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-        log.error("Malfoyd file %s is corrupt: %s", target, exc)
-        return JsonRead(default_factory(), "corrupt")
-    if not isinstance(parsed, dict):
-        log.error("Malfoyd file %s is corrupt: expected an object.", target)
-        return JsonRead(default_factory(), "corrupt")
-    return JsonRead(parsed, "ok")
-
-
-def write_json(path: str | Path, data: dict) -> None:
-    """Atomic UTF-8 write with no BOM. A temp file is replaced into place."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    if not payload.endswith("\n"):
-        payload += "\n"
-    tmp = target.with_name(f".{target.name}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
+read_json = functools.partial(
+    _shared_read_json,
+    logger=log,
+    label="Malfoyd",
+    missing_logged=_missing_logged,
+)
+find_role = functools.partial(_shared_find_role, role_name=ROLE_NAME)
 
 
 def is_valid_candidate(candidate: object) -> bool:
@@ -172,39 +142,6 @@ def current_candidate(queue: dict) -> dict | None:
     if not isinstance(queue, dict):
         return None
     return _candidate_at(queue, _non_negative_int(queue.get("index")))
-
-
-def _settings_role_id(settings: object) -> int | None:
-    if not isinstance(settings, dict) or "role_id" not in settings:
-        return None
-    value = settings.get("role_id")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
-
-
-def find_role(guild: object, settings: object) -> object | None:
-    """Role from settings.role_id, otherwise the first role named Malfoyd Ping."""
-    if guild is None:
-        return None
-    role_id = _settings_role_id(settings)
-    if role_id is not None:
-        getter = getattr(guild, "get_role", None)
-        role = getter(role_id) if callable(getter) else None
-        if role is not None:
-            return role
-    roles = getattr(guild, "roles", None) or []
-    for role in roles:
-        if getattr(role, "name", None) == ROLE_NAME:
-            return role
-    return None
-
-
-def _role_id(role: object) -> int | None:
-    value = getattr(role, "id", None)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
 
 
 def build_content(candidate: dict, role_id: int | None, mention: bool, *, embed: bool = True) -> str:
@@ -296,14 +233,6 @@ def _thread_error(problem: str | None) -> str:
     if problem == "unarchive":
         return "Couldn't unarchive the Malfoyd thread."
     return "Couldn't find the Malfoyd thread."
-
-
-def _member_has_role(member: object, role: object) -> bool:
-    role_id = _role_id(role)
-    for item in getattr(member, "roles", None) or []:
-        if item is role or _role_id(item) == role_id:
-            return True
-    return False
 
 
 def _malfoyd_cog(interaction: discord.Interaction) -> Malfoyd | None:
@@ -410,19 +339,7 @@ class Malfoyd(commands.Cog):
         return loaded.data
 
     async def _user_is_owner(self, user: object) -> bool:
-        if user is None:
-            return False
-        checker = getattr(self.bot, "is_owner", None)
-        if not callable(checker):
-            return False
-        try:
-            result = checker(user)
-            if inspect.isawaitable(result):
-                result = await result
-            return bool(result)
-        except Exception:
-            log.exception("Malfoyd owner check failed")
-            return False
+        return await _shared_user_is_owner(self.bot, user, logger=log, label="Malfoyd")
 
     async def _ephemeral(self, interaction: discord.Interaction, content: str) -> None:
         try:

@@ -11,17 +11,24 @@ configured target guild. There are no slash commands.
 
 from __future__ import annotations
 
-import inspect
-import json
+import functools
 import logging
-import os
-from collections.abc import Callable
-from dataclasses import dataclass
+import os  # Kept at module scope for callers/tests patching cogs.updates.os.replace.
 from pathlib import Path
 
 import discord
 from discord.ext import commands
 
+from cogs.utils.cog_helpers import (
+    JsonRead,
+    _member_has_role,
+    _role_id,
+    _settings_role_id,
+    find_role as _shared_find_role,
+    read_json as _shared_read_json,
+    user_is_owner as _shared_user_is_owner,
+    write_json,
+)
 from cogs.utils.constants import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -43,61 +50,13 @@ def default_settings() -> dict:
     return {"guild_id": GUILD_ID, "channel_id": ANNOUNCEMENTS_CHANNEL_ID}
 
 
-@dataclass(frozen=True)
-class JsonRead:
-    data: dict
-    status: str
-
-
-def read_json(path: str | Path, default_factory: Callable[[], dict]) -> JsonRead:
-    """Load a JSON object. BOM is accepted. Missing and corrupt files do not raise."""
-    target = Path(path)
-    if not target.is_file():
-        key = str(target)
-        if key not in _missing_logged:
-            _missing_logged.add(key)
-            log.warning("Updates file %s is missing; using defaults.", target)
-        return JsonRead(default_factory(), "missing")
-    try:
-        parsed = json.loads(target.read_text(encoding="utf-8-sig"))
-    except (OSError, UnicodeError, json.JSONDecodeError, ValueError) as exc:
-        log.error("Updates file %s is corrupt: %s", target, exc)
-        return JsonRead(default_factory(), "corrupt")
-    if not isinstance(parsed, dict):
-        log.error("Updates file %s is corrupt: expected an object.", target)
-        return JsonRead(default_factory(), "corrupt")
-    return JsonRead(parsed, "ok")
-
-
-def write_json(path: str | Path, data: dict) -> None:
-    """Atomic UTF-8 write with no BOM. A temp file is replaced into place."""
-    target = Path(path)
-    target.parent.mkdir(parents=True, exist_ok=True)
-    payload = json.dumps(data, ensure_ascii=False, indent=2)
-    if not payload.endswith("\n"):
-        payload += "\n"
-    tmp = target.with_name(f".{target.name}.tmp")
-    try:
-        with open(tmp, "w", encoding="utf-8", newline="\n") as handle:
-            handle.write(payload)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(tmp, target)
-    except Exception:
-        try:
-            tmp.unlink(missing_ok=True)
-        except OSError:
-            pass
-        raise
-
-
-def _settings_role_id(settings: object) -> int | None:
-    if not isinstance(settings, dict) or "role_id" not in settings:
-        return None
-    value = settings.get("role_id")
-    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
-        return None
-    return value
+read_json = functools.partial(
+    _shared_read_json,
+    logger=log,
+    label="Updates",
+    missing_logged=_missing_logged,
+)
+find_role = functools.partial(_shared_find_role, role_name=ROLE_NAME)
 
 
 def _valid_snowflake(value: object) -> int | None:
@@ -126,38 +85,6 @@ def _settings_channel_id(settings: object) -> int:
         if found is not None:
             return found
     return ANNOUNCEMENTS_CHANNEL_ID
-
-
-def find_role(guild: object, settings: object) -> object | None:
-    """Role from settings.role_id, otherwise the first role named Pooperscooper Updates."""
-    if guild is None:
-        return None
-    role_id = _settings_role_id(settings)
-    if role_id is not None:
-        getter = getattr(guild, "get_role", None)
-        role = getter(role_id) if callable(getter) else None
-        if role is not None:
-            return role
-    roles = getattr(guild, "roles", None) or []
-    for role in roles:
-        if getattr(role, "name", None) == ROLE_NAME:
-            return role
-    return None
-
-
-def _role_id(role: object) -> int | None:
-    value = getattr(role, "id", None)
-    if isinstance(value, bool) or not isinstance(value, int):
-        return None
-    return value
-
-
-def _member_has_role(member: object, role: object) -> bool:
-    role_id = _role_id(role)
-    for item in getattr(member, "roles", None) or []:
-        if item is role or _role_id(item) == role_id:
-            return True
-    return False
 
 
 def _command_is_updates(command: object) -> bool:
@@ -213,19 +140,7 @@ class Updates(commands.Cog):
         return default_settings()
 
     async def _user_is_owner(self, user: object) -> bool:
-        if user is None:
-            return False
-        checker = getattr(self.bot, "is_owner", None)
-        if not callable(checker):
-            return False
-        try:
-            result = checker(user)
-            if inspect.isawaitable(result):
-                result = await result
-            return bool(result)
-        except Exception:
-            log.exception("Updates owner check failed")
-            return False
+        return await _shared_user_is_owner(self.bot, user, logger=log, label="Updates")
 
     async def _ephemeral(self, interaction: discord.Interaction, content: str) -> None:
         try:
