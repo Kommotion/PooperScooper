@@ -13,7 +13,6 @@ from enum import Enum, StrEnum
 from discord.ext import commands, tasks
 from discord.ext.commands import Cog
 from discord import app_commands, ui
-from cogs.utils.constants import *
 from cogs.utils.identity_edit import (
     AVATAR_EDIT_SIZE,
     HALLOWEEN_FRAMES,

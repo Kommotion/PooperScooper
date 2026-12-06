@@ -8,7 +8,13 @@ from discord.ext import commands
 from discord.ext.commands import Cog
 from cogs.utils import utils
 from cogs.utils.checks import is_admin_or_illuminaughty
-from cogs.utils.constants import *
+from cogs.utils.constants import (
+    BOT_AUTHOR,
+    COOKS_AND_MOCHA,
+    GOOD_BOYS_AND_GIRLS,
+    POOPERSCOOPER_PICTURE,
+    VERSION,
+)
 
 log = logging.getLogger(__name__)
 

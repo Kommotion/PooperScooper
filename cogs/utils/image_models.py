@@ -18,7 +18,6 @@ from enum import Enum, StrEnum
 from PIL import Image
 
 from cogs.utils import comfy_client
-from cogs.utils.constants import *
 
 
 WAI_ILLUSTRIOUS_PATH = r".\ComfyUI_New\models\checkpoints\waiIllustriousSDXL_v170.safetensors"

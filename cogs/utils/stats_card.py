@@ -121,18 +121,18 @@ def _coerce_names(names: CardNames | dict | None) -> CardNames:
     return CardNames(channels, users, emojis, avatars)
 
 
+_FIT_DRAW = ImageDraw.Draw(Image.new("RGB", (1, 1)))
+
+
 def _fit(text: str, font: ImageFont.ImageFont, width: int) -> str:
     cleaned = " ".join(str(text).split()) or "-"
-    draw = _fit._draw
+    draw = _FIT_DRAW
     if draw.textlength(cleaned, font=font) <= width:
         return cleaned
     ellipsis = "..."
     while cleaned and draw.textlength(cleaned + ellipsis, font=font) > width:
         cleaned = cleaned[:-1]
     return (cleaned + ellipsis) if cleaned else ellipsis
-
-
-_fit._draw = ImageDraw.Draw(Image.new("RGB", (1, 1)))  # type: ignore[attr-defined]
 
 
 def _month_day(value) -> str:
