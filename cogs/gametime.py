@@ -187,6 +187,9 @@ class Gametime(Cog):
 
     gametime_group = app_commands.Group(name="gametime", description="Track time spent playing games.")
 
+    def cog_unload(self) -> None:
+        self.update_gametime.cancel()
+
     @tasks.loop(seconds=UPDATE_FREQUENCY)
     async def update_gametime(self) -> None:
         now = time.time()

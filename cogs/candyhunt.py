@@ -1765,9 +1765,13 @@ def stored_candy_message_refs(state: object) -> list[tuple[int, int]]:
     def add(channel_id: object, message_id: object) -> None:
         if isinstance(channel_id, bool) or isinstance(message_id, bool):
             return
+        if not isinstance(channel_id, (int, float, str, bytes, bytearray)) or not isinstance(
+            message_id, (int, float, str, bytes, bytearray)
+        ):
+            return
         try:
-            cid = int(channel_id)  # type: ignore[arg-type]
-            mid = int(message_id)  # type: ignore[arg-type]
+            cid = int(channel_id)
+            mid = int(message_id)
         except (TypeError, ValueError):
             return
         if cid <= 0 or mid <= 0 or (cid, mid) in seen:
@@ -2048,8 +2052,10 @@ def apply_claim(
 
 
 def _nonneg_int(value: object) -> int:
+    if not isinstance(value, (int, float, str, bytes, bytearray)):
+        return 0
     try:
-        number = int(value)  # type: ignore[arg-type]
+        number = int(value)
     except (TypeError, ValueError):
         return 0
     return max(0, number)
@@ -2623,10 +2629,10 @@ def parse_clock_minutes(value: object) -> int | None:
 
 def _bounded_unit(value: object) -> float | None:
     """A factor in (0, 1]. Booleans and non-numbers are rejected."""
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, bytes, bytearray)):
         return None
     try:
-        number = float(value)  # type: ignore[arg-type]
+        number = float(value)
     except (TypeError, ValueError):
         return None
     if number != number or number in (float("inf"), float("-inf")):
@@ -2645,11 +2651,13 @@ def _bounded_minutes(value: object, *, high: int = 24 * 60) -> int | None:
         number = int(value)
     elif isinstance(value, int):
         number = value
-    else:
+    elif isinstance(value, (str, bytes, bytearray)):
         try:
-            number = int(value)  # type: ignore[arg-type]
+            number = int(value)
         except (TypeError, ValueError):
             return None
+    else:
+        return None
     if 1 <= number <= high:
         return number
     return None
@@ -2674,10 +2682,10 @@ def _positive_int(value: object, *, high: int = 10_000) -> int | None:
 
 
 def _nonneg_float(value: object, *, high: float) -> float | None:
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, bytes, bytearray)):
         return None
     try:
-        number = float(value)  # type: ignore[arg-type]
+        number = float(value)
     except (TypeError, ValueError):
         return None
     if number != number or number < 0 or number > high or number == float("inf"):
@@ -2687,10 +2695,10 @@ def _nonneg_float(value: object, *, high: float) -> float | None:
 
 def _unit_interval(value: object) -> float | None:
     """A chance in [0, 1]. Booleans are rejected."""
-    if isinstance(value, bool):
+    if isinstance(value, bool) or not isinstance(value, (int, float, str, bytes, bytearray)):
         return None
     try:
-        number = float(value)  # type: ignore[arg-type]
+        number = float(value)
     except (TypeError, ValueError):
         return None
     if number != number or number in (float("inf"), float("-inf")):

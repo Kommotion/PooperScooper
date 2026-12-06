@@ -1,5 +1,4 @@
 import asyncio
-import functools
 from io import BytesIO
 import random
 import re
@@ -13,7 +12,6 @@ from enum import Enum, StrEnum
 from discord.ext import commands, tasks
 from discord.ext.commands import Cog
 from discord import app_commands, ui
-from cogs.utils.constants import *
 from cogs.utils.identity_edit import (
     AVATAR_EDIT_SIZE,
     HALLOWEEN_FRAMES,
@@ -882,13 +880,6 @@ class ImageGenPromptModal(ui.Modal, title="🖼️ Enter Prompt for Image Genera
         )
 
 
-def to_thread(func: typing.Callable) -> typing.Coroutine:
-    @functools.wraps(func)
-    async def wrapper(*args, **kwargs):
-        return await asyncio.to_thread(func, *args, **kwargs)
-    return wrapper
-
-
 class PromptDetailButton(ui.View):
     def __init__(self, user_prompt: str, user_negative: str, positive: str, negative: str,
                  image: ImageCreation, author_id: int, gen_time: float, guild_id: int):
@@ -1544,7 +1535,7 @@ class ImageDiffusion(Cog):
 
         image: ImageCreation = await self.image_queue.get()
         if self.active_model != image.model:
-            comfy_client.free_memory()
+            await asyncio.to_thread(comfy_client.free_memory)
         self.active_model = image.model
 
         self._generation_in_progress = True
@@ -1567,7 +1558,7 @@ class ImageDiffusion(Cog):
     async def comfy_health_watcher(self) -> None:
         if self._generation_in_progress:
             return
-        if comfy_client.is_comfy_running():
+        if await asyncio.to_thread(comfy_client.is_comfy_running):
             if self.comfy_startup_error:
                 self.comfy_startup_error = None
             return
@@ -1631,7 +1622,7 @@ class ImageDiffusion(Cog):
         except KeyError as exc:
             raise RuntimeError(f"Unknown model: {image.model}") from exc
 
-        if not comfy_client.is_comfy_running():
+        if not await asyncio.to_thread(comfy_client.is_comfy_running):
             try:
                 await asyncio.to_thread(comfy_client.ensure_comfy_running)
                 self.comfy_startup_error = None
@@ -1692,7 +1683,7 @@ class ImageDiffusion(Cog):
             try:
                 await image.interaction.channel.send(
                     content=safe_message,
-                    allowed_mentions=discord.AllowedMentions(users=True)
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
                 )
             except Exception as send_error:
                 log.error(f"Failed to send generation error message: {send_error}")
@@ -1702,7 +1693,7 @@ class ImageDiffusion(Cog):
             _record_image_result(getattr(self, "bot", None), image, seconds=None, success=False)
             return
 
-        if not comfy_client.is_comfy_running():
+        if not await asyncio.to_thread(comfy_client.is_comfy_running):
             try:
                 await asyncio.to_thread(comfy_client.ensure_comfy_running)
                 self.comfy_startup_error = None
@@ -1766,7 +1757,12 @@ class ImageDiffusion(Cog):
                 gen_time=gen_time,
                 author_id=image.interaction.user.id,
                 guild_id=image.interaction.guild_id,
-                allowed_mentions=discord.AllowedMentions(users=True, replied_user=True),
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=False,
+                    roles=False,
+                    users=True,
+                    replied_user=True,
+                ),
             )
         except Exception as e:
             log.error(f"Error: {e}")

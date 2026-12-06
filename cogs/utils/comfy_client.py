@@ -748,11 +748,20 @@ def interrupt_or_delete_prompt(
     return PromptCancelResult(leftovers, completed=False, cancelled=cancelled)
 
 
-def free_memory(host: str = "127.0.0.1", port: int = 8188, unload_models: bool = True, free_memory: bool = True):
-    url = f"http://{host}:{port}/free"
+def free_memory(
+    host: Optional[str] = None,
+    port: Optional[int] = None,
+    unload_models: bool = True,
+    free_memory: bool = True,
+):
+    if host is None or port is None:
+        cfg_host, cfg_port, _, _ = _settings_from_config()
+        host = host if host is not None else cfg_host
+        port = port if port is not None else cfg_port
+    url = f"{comfy_base_url(host, port)}/free"
     payload = {
         "unload_models": unload_models,
-        "free_memory": free_memory
+        "free_memory": free_memory,
     }
     try:
         r = requests.post(url, json=payload, timeout=10)

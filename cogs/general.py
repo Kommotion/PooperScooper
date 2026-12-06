@@ -1,3 +1,4 @@
+import asyncio
 import typing
 from typing import Literal
 import logging
@@ -8,7 +9,13 @@ from discord.ext import commands
 from discord.ext.commands import Cog
 from cogs.utils import utils
 from cogs.utils.checks import is_admin_or_illuminaughty
-from cogs.utils.constants import *
+from cogs.utils.constants import (
+    BOT_AUTHOR,
+    COOKS_AND_MOCHA,
+    GOOD_BOYS_AND_GIRLS,
+    POOPERSCOOPER_PICTURE,
+    VERSION,
+)
 
 log = logging.getLogger(__name__)
 
@@ -417,7 +424,7 @@ class General(Cog):
             if details:
                 facts["startup_error"] = getattr(image_cog, "comfy_startup_error", None)
         if loaded or details:
-            comfy = self._read_comfy_status()
+            comfy = await asyncio.to_thread(self._read_comfy_status)
             facts["running"] = bool(comfy.get("running"))
             if details:
                 facts["comfy"] = comfy
