@@ -4,6 +4,17 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.16 — 2026-12-06
+
+**PooperScooper v2.9.16 🐶💩**
+
+### New stuff
+- Image replies can no longer ping everyone or roles.
+- PalWorld scheduled restarts now actually relaunch a dead server.
+
+### Background
+- Stability and cleanup: cog reloads no longer leave duplicate background loops, ComfyUI work no longer blocks the bot, and shared helpers, imports, and unused code were cleaned up.
+
 ## v2.9.15 — 2026-12-06
 
 **PooperScooper v2.9.15 🐶💩**
