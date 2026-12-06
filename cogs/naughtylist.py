@@ -64,6 +64,8 @@ QUESTION_FIRST_DAY = date(2026, 12, 7)
 QUESTION_LAST_DAY = date(2026, 12, 24)
 QUESTION_HOUR = 19  # 7 PM America/Los_Angeles
 QUESTION_END_HOUR = 23  # 19:00 through 22:59 (no late catch-up)
+QUESTION_EVE_HOUR = 10  # 10 AM America/Los_Angeles (Dec 24 only, before 5 PM reveal)
+QUESTION_EVE_END_HOUR = 14  # 10:00 through 13:59 (no late catch-up)
 
 FESTIVE_RED = discord.Colour(0xC41E3A)
 FESTIVE_GREEN = discord.Colour(0x1E7B34)
@@ -170,10 +172,13 @@ def question_number_for_day(day: date | datetime | str) -> int | None:
 
 
 def should_post_question(now: datetime) -> bool:
-    """True when ``now`` is in a valid Dec 7-24 19:00-22:59 LA question window."""
+    """True when ``now`` is in a valid LA daily question window (Dec 7-23 19:00-22:59, Dec 24 10:00-13:59)."""
     local_now = as_la(now)
-    if question_number_for_day(local_now.date()) is None:
+    today = local_now.date()
+    if question_number_for_day(today) is None:
         return False
+    if today == QUESTION_LAST_DAY:
+        return QUESTION_EVE_HOUR <= local_now.hour < QUESTION_EVE_END_HOUR
     return QUESTION_HOUR <= local_now.hour < QUESTION_END_HOUR
 
 
@@ -725,36 +730,33 @@ class NaughtyList(commands.Cog):
             if await self.apply_avatar():
                 avatar_action = "avatar_apply"
 
-        if state.paused:
+        if state.paused or state.revealed_at is not None:
             return avatar_action
 
-        # Only skip the reveal branch once revealed_at is set: the reveal posts
-        # at 17:00 on Dec 24, and question 18 must still post at 19:00 that evening.
-        if state.revealed_at is None:
-            reveal_at = reveal_moment_for(state.enabled_at)
-            cutoff = reveal_cutoff_for(state.enabled_at)
+        reveal_at = reveal_moment_for(state.enabled_at)
+        cutoff = reveal_cutoff_for(state.enabled_at)
 
-            if reveal_at <= moment < cutoff:
-                if not self.store.claim_reveal(MTS_GUILD_ID, moment):
-                    return avatar_action
-                try:
-                    channel = await self._resolve_general_channel()
-                    if channel is None:
-                        raise RuntimeError("MTS #general channel not found for naughty list reveal")
-                    ranked, nicest, names = self._standings_for_day(reveal_at.date())
-                    content, embed = render_reveal(ranked, nicest, names)
-                    sent = await channel.send(
-                        content=content,
-                        embed=embed,
-                        allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
-                    )
-                    self.store.set_reveal_message(MTS_GUILD_ID, int(sent.id))
-                    log.info("Posted naughty list reveal message_id=%s", sent.id)
-                    return "reveal"
-                except Exception:
-                    log.exception("Naughty list reveal failed; releasing claim for retry")
-                    self.store.release_reveal(MTS_GUILD_ID)
-                    return avatar_action
+        if reveal_at <= moment < cutoff:
+            if not self.store.claim_reveal(MTS_GUILD_ID, moment):
+                return avatar_action
+            try:
+                channel = await self._resolve_general_channel()
+                if channel is None:
+                    raise RuntimeError("MTS #general channel not found for naughty list reveal")
+                ranked, nicest, names = self._standings_for_day(reveal_at.date())
+                content, embed = render_reveal(ranked, nicest, names)
+                sent = await channel.send(
+                    content=content,
+                    embed=embed,
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
+                )
+                self.store.set_reveal_message(MTS_GUILD_ID, int(sent.id))
+                log.info("Posted naughty list reveal message_id=%s", sent.id)
+                return "reveal"
+            except Exception:
+                log.exception("Naughty list reveal failed; releasing claim for retry")
+                self.store.release_reveal(MTS_GUILD_ID)
+                return avatar_action
 
         if should_post_question(moment):
             today = moment.date()

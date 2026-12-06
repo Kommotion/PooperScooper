@@ -24,6 +24,8 @@ from cogs.naughtylist import (
     MTS_GUILD_ID,
     NAUGHTY_START_AT,
     QUESTION_END_HOUR,
+    QUESTION_EVE_END_HOUR,
+    QUESTION_EVE_HOUR,
     QUESTION_FIRST_DAY,
     QUESTION_HOUR,
     QUESTION_LAST_DAY,
@@ -1595,6 +1597,8 @@ def test_daily_question_mapping_and_catalog():
     assert QUESTION_LAST_DAY == date(2026, 12, 24)
     assert QUESTION_HOUR == 19
     assert QUESTION_END_HOUR == 23
+    assert QUESTION_EVE_HOUR == 10
+    assert QUESTION_EVE_END_HOUR == 14
 
     assert isinstance(DAILY_QUESTIONS, tuple)
     assert len(DAILY_QUESTIONS) == 18
@@ -1623,28 +1627,39 @@ def test_daily_question_mapping_and_catalog():
 
 
 def test_should_post_question_window():
-    # First day (Dec 7) boundaries
+    # Dec 7..Dec 23 boundaries (19:00-22:59 LA)
     assert should_post_question(datetime(2026, 12, 7, 18, 59, tzinfo=LA)) is False
     assert should_post_question(datetime(2026, 12, 7, 19, 0, tzinfo=LA)) is True
     assert should_post_question(datetime(2026, 12, 7, 22, 59, tzinfo=LA)) is True
     assert should_post_question(datetime(2026, 12, 7, 23, 0, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 23, 18, 59, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 23, 19, 0, tzinfo=LA)) is True
+    assert should_post_question(datetime(2026, 12, 23, 22, 59, tzinfo=LA)) is True
+    assert should_post_question(datetime(2026, 12, 23, 23, 0, tzinfo=LA)) is False
 
-    # Last day (Dec 24) boundaries
-    assert should_post_question(datetime(2026, 12, 24, 18, 59, tzinfo=LA)) is False
-    assert should_post_question(datetime(2026, 12, 24, 19, 0, tzinfo=LA)) is True
-    assert should_post_question(datetime(2026, 12, 24, 22, 59, tzinfo=LA)) is True
-    assert should_post_question(datetime(2026, 12, 24, 23, 0, tzinfo=LA)) is False
+    # Last day (Dec 24) morning boundaries (10:00-13:59 LA, before 17:00 reveal)
+    assert should_post_question(datetime(2026, 12, 24, 9, 59, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 24, 10, 0, tzinfo=LA)) is True
+    assert should_post_question(datetime(2026, 12, 24, 13, 59, tzinfo=LA)) is True
+    assert should_post_question(datetime(2026, 12, 24, 14, 0, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 24, 19, 0, tzinfo=LA)) is False
 
     # Outside Dec 7..Dec 24
+    assert should_post_question(datetime(2026, 12, 6, 10, 0, tzinfo=LA)) is False
     assert should_post_question(datetime(2026, 12, 6, 19, 0, tzinfo=LA)) is False
     assert should_post_question(datetime(2026, 12, 6, 22, 59, tzinfo=LA)) is False
+    assert should_post_question(datetime(2026, 12, 25, 10, 0, tzinfo=LA)) is False
     assert should_post_question(datetime(2026, 12, 25, 19, 0, tzinfo=LA)) is False
     assert should_post_question(datetime(2026, 12, 25, 22, 59, tzinfo=LA)) is False
 
     # UTC equivalents during PST (UTC-8)
     assert should_post_question(datetime(2026, 12, 8, 2, 59, tzinfo=timezone.utc)) is False
     assert should_post_question(datetime(2026, 12, 8, 3, 0, tzinfo=timezone.utc)) is True
-    assert should_post_question(datetime(2026, 12, 25, 6, 59, tzinfo=timezone.utc)) is True
+    assert should_post_question(datetime(2026, 12, 24, 17, 59, tzinfo=timezone.utc)) is False
+    assert should_post_question(datetime(2026, 12, 24, 18, 0, tzinfo=timezone.utc)) is True
+    assert should_post_question(datetime(2026, 12, 24, 21, 59, tzinfo=timezone.utc)) is True
+    assert should_post_question(datetime(2026, 12, 24, 22, 0, tzinfo=timezone.utc)) is False
+    assert should_post_question(datetime(2026, 12, 25, 6, 59, tzinfo=timezone.utc)) is False
     assert should_post_question(datetime(2026, 12, 25, 7, 0, tzinfo=timezone.utc)) is False
 
 
@@ -1767,8 +1782,8 @@ def test_daily_question_scheduler_idempotence_mentions_and_no_teasers(tmp_path):
             store2.close()
 
 
-def test_dec_24_question_posts_after_reveal_without_duplicate_reveal(tmp_path):
-    db_path = tmp_path / "dec24_reveal_and_question.sqlite3"
+def test_dec_24_morning_question_then_reveal_and_no_evening_repost(tmp_path):
+    db_path = tmp_path / "dec24_question_and_reveal.sqlite3"
     store1 = NaughtyStore(db_path)
     store2 = None
     try:
@@ -1790,25 +1805,29 @@ def test_dec_24_question_posts_after_reveal_without_duplicate_reveal(tmp_path):
         )
 
         async def run():
-            # 17:00 on Dec 24 posts the reveal
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 17, 0, tzinfo=LA)) == "reveal"
-            assert len(general.sent) == 1
-            assert store1.revealed_at(MTS_GUILD_ID) is not None
+            # 09:59 on Dec 24 -> morning question window has not started
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 9, 59, tzinfo=LA)) is None
+            assert len(general.sent) == 0
 
-            # 18:59 -> reveal is not repeated and question window has not started
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 18, 59, tzinfo=LA)) is None
+            # 10:00 on Dec 24 -> posts question 18 once (AllowedMentions none, no embed)
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 10, 0, tzinfo=LA)) == "question"
             assert len(general.sent) == 1
-
-            # 19:00 -> question 18 still posts after reveal
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 19, 0, tzinfo=LA)) == "question"
-            assert len(general.sent) == 2
-            q_content, q_kwargs = general.sent[1]
+            q_content, q_kwargs = general.sent[0]
             assert q_content == render_question(18)
             assert _mentions_none(q_kwargs["allowed_mentions"])
             assert "embed" not in q_kwargs
 
-            # Subsequent ticks (same cog and after restart) post neither reveal nor question again
-            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 19, 5, tzinfo=LA)) is None
+            # Later tick in the morning window does not repost
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 13, 59, tzinfo=LA)) is None
+            assert len(general.sent) == 1
+
+            # 17:00 on Dec 24 posts the reveal once
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 17, 0, tzinfo=LA)) == "reveal"
+            assert len(general.sent) == 2
+            assert store1.revealed_at(MTS_GUILD_ID) is not None
+
+            # 19:00 on Dec 24 (and after restart) posts neither a question nor a second reveal
+            assert await cog1.run_scheduler_tick(datetime(2026, 12, 24, 19, 0, tzinfo=LA)) is None
             nonlocal store2
             store2 = NaughtyStore(db_path)
             cog2 = NaughtyList(
