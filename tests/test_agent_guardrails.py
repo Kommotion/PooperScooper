@@ -90,11 +90,38 @@ def _is_autosharded_bot_base(node: ast.expr) -> bool:
 def _is_discord_allowed_mentions_call(node: ast.AST) -> bool:
     return (
         isinstance(node, ast.Call)
-        and isinstance(node.func, ast.Attribute)
-        and node.func.attr == "AllowedMentions"
-        and isinstance(node.func.value, ast.Name)
-        and node.func.value.id == "discord"
+        and (
+            (
+                isinstance(node.func, ast.Attribute)
+                and node.func.attr == "AllowedMentions"
+                and isinstance(node.func.value, ast.Name)
+                and node.func.value.id == "discord"
+            )
+            or (isinstance(node.func, ast.Name) and node.func.id == "AllowedMentions")
+        )
     )
+
+
+def _is_allowed_mentions_all_call(node: ast.AST) -> bool:
+    return (
+        isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Attribute)
+        and node.func.attr == "all"
+        and (
+            (isinstance(node.func.value, ast.Attribute) and node.func.value.attr == "AllowedMentions")
+            or (isinstance(node.func.value, ast.Name) and node.func.value.id == "AllowedMentions")
+        )
+    )
+
+
+def _non_test_py_files() -> list[str]:
+    tracked_py = _git_ls_files("--", "*.py")
+    untracked_py = _git_ls_files("--others", "--exclude-standard", "--", "*.py")
+    return [
+        rel_posix
+        for rel_posix in sorted(tracked_py | untracked_py)
+        if "tests" not in rel_posix.split("/")[:-1]
+    ]
 
 
 def _git_ls_files(*args: str) -> set[str]:
@@ -235,3 +262,64 @@ def test_bot_default_allowed_mentions_disable_role_and_everyone():
         assert isinstance(value_node, ast.Constant) and value_node.value is expected_value, (
             f"discord.AllowedMentions must set {key}={expected_value!r}"
         )
+
+
+def test_allowed_mentions_calls_explicitly_disable_everyone_and_unscoped_roles():
+    """Every discord.AllowedMentions(...) call must explicitly disable @everyone and unscoped @roles.
+
+    discord.py defaults AllowedMentions(everyone=True, roles=True, users=True), so
+    passing e.g. discord.AllowedMentions(users=True) silently overrides the bot's
+    default and re-enables @everyone and role pings.
+    """
+    violations: list[str] = []
+
+    for rel_posix in _non_test_py_files():
+        path = ROOT / rel_posix
+        if not path.is_file():
+            continue
+        try:
+            source = path.read_text(encoding="utf-8").lstrip("\ufeff")
+        except UnicodeDecodeError:
+            continue
+        try:
+            tree = ast.parse(source, filename=rel_posix)
+        except SyntaxError as exc:
+            pytest.fail(f"SyntaxError while parsing {rel_posix}:{exc.lineno}: {exc.msg}")
+
+        for node in ast.walk(tree):
+            if _is_allowed_mentions_all_call(node):
+                violations.append(
+                    f"{rel_posix}:{node.lineno}: AllowedMentions.all() enables @everyone and @roles"
+                )
+                continue
+            if not _is_discord_allowed_mentions_call(node):
+                continue
+            assert isinstance(node, ast.Call)
+            if node.args or any(kw.arg is None for kw in node.keywords):
+                violations.append(
+                    f"{rel_posix}:{node.lineno}: use explicit keyword arguments "
+                    f"(everyone=False, roles=False or scoped list)"
+                )
+                continue
+
+            kwargs = {kw.arg: kw.value for kw in node.keywords}
+            everyone_node = kwargs.get("everyone")
+            if not (isinstance(everyone_node, ast.Constant) and everyone_node.value is False):
+                violations.append(
+                    f"{rel_posix}:{node.lineno}: missing explicit everyone=False "
+                    f"(discord.AllowedMentions defaults everyone=True)"
+                )
+            roles_node = kwargs.get("roles")
+            if roles_node is None or (isinstance(roles_node, ast.Constant) and roles_node.value is True):
+                violations.append(
+                    f"{rel_posix}:{node.lineno}: missing explicit roles=False or scoped role list "
+                    f"(discord.AllowedMentions defaults roles=True)"
+                )
+
+    assert not violations, (
+        "Unsafe discord.AllowedMentions call(s) found. In discord.py, omitted `everyone` and `roles` "
+        "default to True and override PooperScooper's bot-wide default. Use "
+        "`discord.AllowedMentions.none()` or pass explicit `everyone=False, roles=False` "
+        "(or a scoped `roles=[role]` list):\n"
+        + "\n".join(violations)
+    )

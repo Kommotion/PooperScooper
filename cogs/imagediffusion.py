@@ -1692,7 +1692,7 @@ class ImageDiffusion(Cog):
             try:
                 await image.interaction.channel.send(
                     content=safe_message,
-                    allowed_mentions=discord.AllowedMentions(users=True)
+                    allowed_mentions=discord.AllowedMentions(everyone=False, roles=False, users=True),
                 )
             except Exception as send_error:
                 log.error(f"Failed to send generation error message: {send_error}")
@@ -1766,7 +1766,12 @@ class ImageDiffusion(Cog):
                 gen_time=gen_time,
                 author_id=image.interaction.user.id,
                 guild_id=image.interaction.guild_id,
-                allowed_mentions=discord.AllowedMentions(users=True, replied_user=True),
+                allowed_mentions=discord.AllowedMentions(
+                    everyone=False,
+                    roles=False,
+                    users=True,
+                    replied_user=True,
+                ),
             )
         except Exception as e:
             log.error(f"Error: {e}")
