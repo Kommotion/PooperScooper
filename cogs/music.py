@@ -1008,16 +1008,36 @@ def track_identity(track) -> tuple[str, str] | None:
     return None
 
 
+def _track_source(track) -> str | None:
+    return getattr(track, "source", None) or getattr(track, "sourceName", None) or None
+
+
 def tracks_match(left, right) -> bool:
+    """True when two tracks share encoded, (source, identifier), or uri.
+
+    Lavalink re-encodes tracks with the current playback position on TrackEnd,
+    so the same track arrives with a different encoded string at natural end.
+    """
     if left is None or right is None:
         return False
     if left is right:
         return True
-    left_id = track_identity(left)
-    right_id = track_identity(right)
-    if left_id is None or right_id is None:
-        return False
-    return left_id == right_id
+    left_encoded = getattr(left, "encoded", None)
+    right_encoded = getattr(right, "encoded", None)
+    if left_encoded and right_encoded and left_encoded == right_encoded:
+        return True
+    left_identifier = getattr(left, "identifier", None)
+    right_identifier = getattr(right, "identifier", None)
+    if left_identifier and right_identifier and left_identifier == right_identifier:
+        left_source = _track_source(left)
+        right_source = _track_source(right)
+        if not left_source or not right_source or left_source == right_source:
+            return True
+    left_uri = getattr(left, "uri", None)
+    right_uri = getattr(right, "uri", None)
+    if left_uri and right_uri and left_uri == right_uri:
+        return True
+    return False
 
 
 def track_end_should_advance(reason: str | None) -> bool:
@@ -3803,7 +3823,17 @@ class Music(Cog):
                 track,
                 original,
             ):
-                log.debug("Ignoring late track end for old track in guild %s", guild_id)
+                current_track = (
+                    session.current_entry.track if session.current_entry is not None else None
+                )
+                log.info(
+                    "Ignoring late track end in guild %s (reason=%s, ended=%r [%s], current=%r)",
+                    guild_id,
+                    reason,
+                    getattr(track, "title", None),
+                    getattr(track, "identifier", None),
+                    getattr(current_track, "title", None),
+                )
                 return
             if session.active_playback_token > 0 and session.signaled_playback_token == session.active_playback_token:
                 if reason == "loadFailed":
