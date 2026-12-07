@@ -4,6 +4,16 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.18 — 2026-12-07
+
+**PooperScooper v2.9.18 🐶💩**
+
+### New stuff
+- The music queue now moves to the next song right away, instead of pausing for up to about 20 seconds between songs.
+
+### Background
+- Queued tracks that finish are recognized immediately, even when Lavalink sends a re-encoded end event, so the queue no longer waits on the backup timer.
+
 ## v2.9.17 — 2026-12-06
 
 **PooperScooper v2.9.17 🐶💩**
