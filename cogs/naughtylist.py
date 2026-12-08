@@ -12,6 +12,7 @@ from __future__ import annotations
 import asyncio
 import inspect
 import logging
+import re
 from collections import deque
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -28,6 +29,7 @@ from cogs.utils.naughty_store import (
     ACTIVE_WINDOW_DAYS,
     BURST_MESSAGES,
     BURST_WINDOW_S,
+    MANUAL_MAX_ABS_POINTS,
     MemberScore,
     NaughtyStore,
     as_la,
@@ -77,7 +79,10 @@ _OWNER_COMMANDS = frozenset({
     "naughty pause",
     "naughty resume",
     "naughty avatar",
+    "naughty add",
 })
+
+_MEMBER_ID_RE = re.compile(r"(?:<@!?(\d+)>|(\d+))")
 
 _PLACE_TITLES: tuple[tuple[str, str], ...] = (
     ("🥇", "Pooper Claus's Favorite Menace"),
@@ -867,7 +872,7 @@ class NaughtyList(commands.Cog):
                 lines.append(
                     f"{idx}. {label_for(entry.user_id)} — **{entry.points} pts** "
                     f"(prof={entry.profanity}, late={entry.late_night}, "
-                    f"burst={entry.burst}, emoji={entry.emoji}, days={entry.active_days})"
+                    f"burst={entry.burst}, emoji={entry.emoji}, manual={entry.manual}, days={entry.active_days})"
                 )
 
         _ranked, nicest, _names = self._standings_for_day(now.date())
@@ -908,7 +913,7 @@ class NaughtyList(commands.Cog):
         if not await self._user_is_owner(ctx.author):
             return
         await ctx.reply(
-            "Subcommands: `status`, `preview launch|teaser|reveal|question [n]`, `pause`, `resume`, `avatar`.",
+            "Subcommands: `status`, `preview launch|teaser|reveal|question [n]`, `pause`, `resume`, `avatar`, `add <member> <points> <reason>`.",
             mention_author=False,
         )
 
@@ -1034,6 +1039,106 @@ class NaughtyList(commands.Cog):
             mention_author=False,
             allowed_mentions=discord.AllowedMentions.none(),
         )
+
+    @naughty.command(name="add", hidden=True)
+    @commands.is_owner()
+    async def naughty_add(
+        self,
+        ctx: commands.Context,
+        member: str = "",
+        points: str = "",
+        *,
+        reason: str = "",
+    ) -> None:
+        """Owner-only. Manually add or subtract naughty list points for an eligible member."""
+        if not await self._user_is_owner(ctx.author):
+            return
+        silent = discord.AllowedMentions.none()
+        match = _MEMBER_ID_RE.fullmatch((member or "").strip())
+        if match is None:
+            await ctx.reply(
+                "Usage: `!naughty add <member> <points> <reason>`.",
+                mention_author=False,
+                allowed_mentions=silent,
+            )
+            return
+        member_id = int(match.group(1) or match.group(2))
+        guild = self._guild(MTS_GUILD_ID)
+        getter = getattr(guild, "get_member", None) if guild is not None else None
+        target = getter(member_id) if callable(getter) else None
+        if target is None:
+            await ctx.reply(
+                f"Couldn't find member `{member_id}` in MTS.",
+                mention_author=False,
+                allowed_mentions=silent,
+            )
+            return
+        if not self._member_is_eligible(target):
+            await ctx.reply(
+                "That member is not an eligible Menace.",
+                mention_author=False,
+                allowed_mentions=silent,
+            )
+            return
+
+        raw_points = (points or "").strip()
+        try:
+            pts = int(raw_points)
+        except ValueError:
+            await ctx.reply(
+                f"Points must be a nonzero integer between -{MANUAL_MAX_ABS_POINTS} and {MANUAL_MAX_ABS_POINTS}.",
+                mention_author=False,
+                allowed_mentions=silent,
+            )
+            return
+        if pts == 0 or abs(pts) > MANUAL_MAX_ABS_POINTS:
+            await ctx.reply(
+                f"Points must be nonzero and between -{MANUAL_MAX_ABS_POINTS} and {MANUAL_MAX_ABS_POINTS}.",
+                mention_author=False,
+                allowed_mentions=silent,
+            )
+            return
+
+        cleaned_reason = (reason or "").strip()
+        if not cleaned_reason:
+            await ctx.reply(
+                "Usage: `!naughty add <member> <points> <reason>` (reason is required).",
+                mention_author=False,
+                allowed_mentions=silent,
+            )
+            return
+
+        try:
+            self.store.add_manual(
+                MTS_GUILD_ID,
+                int(target.id),
+                pts,
+                cleaned_reason,
+                source="command",
+            )
+        except ValueError as exc:
+            await ctx.reply(str(exc), mention_author=False, allowed_mentions=silent)
+            return
+
+        log.info(
+            "Added manual naughty points guild_id=%s user_id=%s points=%s",
+            MTS_GUILD_ID,
+            target.id,
+            pts,
+        )
+        all_scores = self.store.scores(MTS_GUILD_ID)
+        entry = all_scores.get(int(target.id))
+        total = entry.points if entry is not None else pts
+        display_name = (
+            getattr(target, "display_name", None)
+            or getattr(target, "global_name", None)
+            or getattr(target, "name", None)
+            or str(target.id)
+        )
+        reply_text = f"Added {pts:+d} manual points for **{display_name}** (new total: {total} pts)."
+        if entry is None or entry.active_days == 0 or entry.last_active_day is None:
+            reply_text += " Note: they will not appear in the reveal until they have been active."
+        await ctx.reply(reply_text, mention_author=False, allowed_mentions=silent)
 
 
 async def setup(bot: commands.Bot) -> None:

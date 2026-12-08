@@ -1868,7 +1868,7 @@ def test_preview_question_default_explicit_and_invalid(tmp_path):
             help_ctx = _make_ctx(bot, cog, owner=True, command=cog.naughty)
             await cog.naughty.callback(cog, help_ctx)
             help_ctx.reply.assert_awaited_once_with(
-                "Subcommands: `status`, `preview launch|teaser|reveal|question [n]`, `pause`, `resume`, `avatar`.",
+                "Subcommands: `status`, `preview launch|teaser|reveal|question [n]`, `pause`, `resume`, `avatar`, `add <member> <points> <reason>`.",
                 mention_author=False,
             )
 

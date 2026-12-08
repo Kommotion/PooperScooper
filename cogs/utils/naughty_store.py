@@ -5,7 +5,11 @@ Counts only — never message text, content, or matched words.
 
 from __future__ import annotations
 
+import hashlib
+import json
+import re
 import sqlite3
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime, timezone
 from pathlib import Path
@@ -41,6 +45,10 @@ BURST_WINDOW_S = 15
 
 # Members must have been active within this many days of the reveal date.
 ACTIVE_WINDOW_DAYS = 14
+
+MANUAL_MAX_ABS_POINTS = 25
+MANUAL_REASON_MAX_LEN = 200
+_BATCH_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}")
 
 SKULL_EMOJI = "\U0001F480"
 MIDDLE_FINGER_EMOJI = "\U0001F595"
@@ -79,6 +87,27 @@ CREATE TABLE IF NOT EXISTS naughty_teaser (
     day TEXT NOT NULL,
     message_id INTEGER,
     PRIMARY KEY (guild_id, day)
+);
+CREATE TABLE IF NOT EXISTS naughty_manual (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    guild_id INTEGER NOT NULL,
+    user_id INTEGER NOT NULL,
+    points INTEGER NOT NULL,
+    reason TEXT NOT NULL,
+    batch_id TEXT,
+    entry_idx INTEGER,
+    created_at TEXT NOT NULL,
+    source TEXT NOT NULL DEFAULT 'command'
+);
+CREATE UNIQUE INDEX IF NOT EXISTS idx_naughty_manual_batch
+    ON naughty_manual (guild_id, batch_id, entry_idx);
+CREATE TABLE IF NOT EXISTS naughty_batch (
+    guild_id INTEGER NOT NULL,
+    batch_id TEXT NOT NULL,
+    entries_hash TEXT NOT NULL,
+    applied_at TEXT NOT NULL,
+    entry_count INTEGER NOT NULL,
+    PRIMARY KEY (guild_id, batch_id)
 );
 """
 
@@ -165,6 +194,7 @@ class MemberScore:
     points: int = 0
     active_days: int = 0
     last_active_day: str | None = None
+    manual: int = 0
 
     @property
     def signals(self) -> dict[str, int]:
@@ -186,6 +216,44 @@ class MemberScore:
                 best_weighted = weighted
                 best = sig
         return best
+
+
+class BatchConflictError(ValueError):
+    """Raised when a manual points batch ID is reused with different entries."""
+
+
+@dataclass(frozen=True)
+class BatchResult:
+    batch_id: str
+    status: str
+    inserted: int
+    total_points: int
+
+
+def _validate_manual_entry(points: object, reason: object) -> tuple[int, str]:
+    """Validate and normalize ``(points, reason)`` for a manual points entry."""
+    if isinstance(points, bool) or not isinstance(points, int):
+        raise ValueError("points must be a nonzero integer")
+    if points == 0 or abs(points) > MANUAL_MAX_ABS_POINTS:
+        raise ValueError(f"points must be nonzero and between -{MANUAL_MAX_ABS_POINTS} and {MANUAL_MAX_ABS_POINTS}")
+    if not isinstance(reason, str):
+        raise ValueError("reason must be a non-empty string")
+    cleaned = reason.strip()
+    if not cleaned:
+        raise ValueError("reason must not be empty")
+    return points, cleaned[:MANUAL_REASON_MAX_LEN]
+
+
+def _parse_int_id(value: object, field_name: str) -> int:
+    if isinstance(value, bool):
+        raise ValueError(f"{field_name} must be an integer")
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        stripped = value.strip()
+        if stripped.isdigit():
+            return int(stripped)
+    raise ValueError(f"{field_name} must be an integer")
 
 
 class NaughtyStore:
@@ -456,10 +524,26 @@ class NaughtyStore:
             bucket = per_user.setdefault(uid, {item: 0 for item in SIGNALS})
             bucket[sig] = int(row["total"])
 
+        manual_rows = self._conn.execute(
+            """
+            SELECT user_id, SUM(points) AS total
+            FROM naughty_manual
+            WHERE guild_id = ?
+            GROUP BY user_id
+            """,
+            (gid,),
+        ).fetchall()
+        manual_by_user: dict[int, int] = {}
+        for row in manual_rows:
+            uid = int(row["user_id"])
+            per_user.setdefault(uid, {item: 0 for item in SIGNALS})
+            manual_by_user[uid] = int(row["total"])
+
         result: dict[int, MemberScore] = {}
         for uid, counts in per_user.items():
             last_active_day, active_days = members.get(uid, (None, 0))
-            points = sum(counts[sig] * int(WEIGHTS[sig]) for sig in SIGNALS)
+            manual_pts = manual_by_user.get(uid, 0)
+            points = sum(counts[sig] * int(WEIGHTS[sig]) for sig in SIGNALS) + manual_pts
             result[uid] = MemberScore(
                 user_id=uid,
                 profanity=counts["profanity"],
@@ -469,8 +553,166 @@ class NaughtyStore:
                 points=points,
                 active_days=active_days,
                 last_active_day=last_active_day,
+                manual=manual_pts,
             )
         return result
+
+    def add_manual(
+        self,
+        guild_id: int,
+        user_id: int,
+        points: int,
+        reason: str,
+        *,
+        batch_id: str | None = None,
+        entry_idx: int | None = None,
+        source: str = "command",
+        when: datetime | str | None = None,
+    ) -> int:
+        """Insert a single manual points adjustment and return its row id."""
+        gid = _parse_int_id(guild_id, "guild_id")
+        uid = _parse_int_id(user_id, "user_id")
+        pts, cleaned_reason = _validate_manual_entry(points, reason)
+        if batch_id is not None:
+            if not isinstance(batch_id, str) or not _BATCH_ID_RE.fullmatch(batch_id):
+                raise ValueError("batch_id must be 1-64 characters of letters, digits, dash, or underscore")
+        if entry_idx is not None and (isinstance(entry_idx, bool) or not isinstance(entry_idx, int)):
+            raise ValueError("entry_idx must be an integer")
+        if not isinstance(source, str) or not source.strip():
+            raise ValueError("source must be a non-empty string")
+        created_at = _moment_iso(when if when is not None else datetime.now(LA))
+        with self._conn:
+            cursor = self._conn.execute(
+                """
+                INSERT INTO naughty_manual (
+                    guild_id, user_id, points, reason, batch_id, entry_idx, created_at, source
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (gid, uid, pts, cleaned_reason, batch_id, entry_idx, created_at, source.strip()),
+            )
+            assert cursor.lastrowid is not None
+            return int(cursor.lastrowid)
+
+    def apply_manual_batch(
+        self,
+        guild_id: int,
+        batch_id: str,
+        entries: Sequence[Mapping[str, object]],
+    ) -> BatchResult:
+        """Atomically apply a batch of manual points entries, idempotent by ``batch_id``."""
+        gid = _parse_int_id(guild_id, "guild_id")
+        if not isinstance(batch_id, str) or not _BATCH_ID_RE.fullmatch(batch_id):
+            raise ValueError("batch_id must be 1-64 characters of letters, digits, dash, or underscore")
+        if isinstance(entries, (str, bytes, Mapping)) or not isinstance(entries, Sequence):
+            raise ValueError("entries must be a sequence of entry dicts")
+
+        normalized: list[tuple[int, int, str]] = []
+        for idx, entry in enumerate(entries):
+            if not isinstance(entry, Mapping):
+                raise ValueError(f"Invalid entry at index {idx}: must be a mapping")
+            if "user_id" not in entry or "points" not in entry or "reason" not in entry:
+                raise ValueError(f"Invalid entry at index {idx}: missing required fields")
+            try:
+                uid = _parse_int_id(entry["user_id"], "user_id")
+                pts, cleaned_reason = _validate_manual_entry(entry["points"], entry["reason"])
+            except ValueError as exc:
+                msg = str(exc)
+                if "reason" in msg:
+                    raise ValueError(f"Invalid entry at index {idx}: invalid reason") from exc
+                raise ValueError(f"Invalid entry at index {idx}: {msg}") from exc
+            normalized.append((uid, pts, cleaned_reason))
+
+        canonical = json.dumps(
+            [[uid, pts, rsn] for uid, pts, rsn in normalized],
+            separators=(",", ":"),
+            ensure_ascii=False,
+        )
+        entries_hash = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+        total_points = sum(pts for _, pts, _ in normalized)
+
+        if self._conn.in_transaction:
+            self._conn.rollback()
+
+        self._conn.execute("BEGIN IMMEDIATE")
+        try:
+            existing = self._conn.execute(
+                "SELECT entries_hash FROM naughty_batch WHERE guild_id = ? AND batch_id = ?",
+                (gid, batch_id),
+            ).fetchone()
+            if existing is not None:
+                self._conn.rollback()
+                if str(existing["entries_hash"]) == entries_hash:
+                    return BatchResult(
+                        batch_id=batch_id,
+                        status="already_applied",
+                        inserted=0,
+                        total_points=total_points,
+                    )
+                raise BatchConflictError(
+                    f"Batch {batch_id!r} was already applied with different entries"
+                )
+
+            now_iso = _moment_iso(datetime.now(LA))
+            for idx, (uid, pts, rsn) in enumerate(normalized):
+                self._conn.execute(
+                    """
+                    INSERT INTO naughty_manual (
+                        guild_id, user_id, points, reason, batch_id, entry_idx, created_at, source
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, 'batch')
+                    """,
+                    (gid, uid, pts, rsn, batch_id, idx, now_iso),
+                )
+            self._conn.execute(
+                """
+                INSERT INTO naughty_batch (guild_id, batch_id, entries_hash, applied_at, entry_count)
+                VALUES (?, ?, ?, ?, ?)
+                """,
+                (gid, batch_id, entries_hash, now_iso, len(normalized)),
+            )
+            self._conn.commit()
+            return BatchResult(
+                batch_id=batch_id,
+                status="applied",
+                inserted=len(normalized),
+                total_points=total_points,
+            )
+        except Exception:
+            if self._conn.in_transaction:
+                self._conn.rollback()
+            raise
+
+    def manual_entries(
+        self,
+        guild_id: int,
+        *,
+        user_id: int | None = None,
+    ) -> list[dict[str, object]]:
+        """Return manual points rows for ``guild_id`` ordered by id."""
+        gid = _parse_int_id(guild_id, "guild_id")
+        if user_id is None:
+            rows = self._conn.execute(
+                """
+                SELECT id, user_id, points, reason, batch_id, created_at, source
+                FROM naughty_manual
+                WHERE guild_id = ?
+                ORDER BY id ASC
+                """,
+                (gid,),
+            ).fetchall()
+        else:
+            uid = _parse_int_id(user_id, "user_id")
+            rows = self._conn.execute(
+                """
+                SELECT id, user_id, points, reason, batch_id, created_at, source
+                FROM naughty_manual
+                WHERE guild_id = ? AND user_id = ?
+                ORDER BY id ASC
+                """,
+                (gid, uid),
+            ).fetchall()
+        return [dict(row) for row in rows]
 
     def claim_teaser(self, guild_id: int, day: date | datetime | str) -> bool:
         """Atomically claim a teaser slot for ``day``. Returns True only the first time."""
