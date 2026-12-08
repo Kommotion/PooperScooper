@@ -4,6 +4,16 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.19 — 2026-12-07
+
+**PooperScooper v2.9.19 🐶💩**
+
+### New stuff
+- Holiday update
+
+### Background
+- Behind-the-scenes admin tooling
+
 ## v2.9.18 — 2026-12-07
 
 **PooperScooper v2.9.18 🐶💩**
