@@ -89,6 +89,75 @@ RADIO_TUNING_TIMEOUT_SECONDS = 4.0
 RADIO_TITLE_POLL_SECONDS = 30.0
 RADIO_TITLE_MIN_EDIT_INTERVAL_SECONDS = 5.0
 CONFIRM_TIMEOUT_SECONDS = 30.0
+PLAY_IN_VOICE_NAME = "Play in voice"
+MTS_GUILD_ID = 932057681307512922
+BOT_SPAM_CHANNEL_NAME = "bot-spam"
+_MESSAGE_URL_RE = re.compile(r"<?(https?://[^\s<>]+)>?")
+_URL_TRAILING_PUNCTUATION = ".,;:!?)]}"
+_EXACT_MUSIC_HOSTS = frozenset({
+    "youtu.be",
+    "open.spotify.com",
+    "spotify.link",
+    "on.soundcloud.com",
+})
+_SUBDOMAIN_MUSIC_HOSTS = ("youtube.com", "soundcloud.com")
+_AUDIO_EXTENSIONS = frozenset({"mp3", "wav", "ogg", "oga", "opus", "flac", "m4a", "aac", "wma"})
+
+
+@dataclass(frozen=True)
+class PlayableTarget:
+    url: str
+    label: str | None = None
+
+
+def _is_supported_music_host(url: str) -> bool:
+    try:
+        parsed = urlparse(url)
+    except ValueError:
+        return False
+    if parsed.scheme.lower() not in ("http", "https"):
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    if host in _EXACT_MUSIC_HOSTS:
+        return True
+    return any(host == domain or host.endswith(f".{domain}") for domain in _SUBDOMAIN_MUSIC_HOSTS)
+
+
+def first_playable_from_message(message) -> PlayableTarget | None:
+    """Return the first supported music URL or audio attachment from a message."""
+    if message is None:
+        return None
+    content = getattr(message, "content", None)
+    if content:
+        for match in _MESSAGE_URL_RE.finditer(content):
+            candidate = match.group(1).rstrip(_URL_TRAILING_PUNCTUATION)
+            if candidate and _is_supported_music_host(candidate):
+                return PlayableTarget(url=candidate, label=None)
+
+    for attachment in getattr(message, "attachments", None) or ():
+        url = getattr(attachment, "url", None)
+        if not url:
+            continue
+        content_type = (getattr(attachment, "content_type", None) or "").split(";", 1)[0].strip().lower()
+        filename = getattr(attachment, "filename", None) or ""
+        ext = Path(filename).suffix.lstrip(".").lower() if filename else ""
+        if content_type.startswith("audio/") or ext in _AUDIO_EXTENSIONS:
+            return PlayableTarget(url=url, label=filename or None)
+    return None
+
+
+def play_in_voice_card_channel(guild, invoking_channel):
+    """Return the channel where Play in voice should post its now-playing card."""
+    if guild is None or getattr(guild, "id", None) != MTS_GUILD_ID:
+        return invoking_channel
+    for channel in getattr(guild, "text_channels", None) or ():
+        raw_name = (getattr(channel, "name", None) or "").lower()
+        cleaned = "".join(ch for ch in raw_name if ch.isalnum() or ch == "-")
+        if cleaned == BOT_SPAM_CHANNEL_NAME or BOT_SPAM_CHANNEL_NAME in cleaned or "botspam" in cleaned:
+            return channel
+    return None
 
 
 def _radio_tuning_sound_path() -> Path:
@@ -894,6 +963,28 @@ class ChannelContext:
     Everything else (guild, author, message) comes from the interaction context.
     """
 
+    def __init__(self, ctx: commands.Context, channel=None) -> None:
+        self._ctx = ctx
+        self._channel = channel
+
+    @property
+    def channel(self):
+        return self._channel if self._channel is not None else self._ctx.channel
+
+    def __getattr__(self, name):
+        return getattr(self._ctx, name)
+
+    async def send(self, *args, **kwargs):
+        return await self.channel.send(*args, **kwargs)
+
+
+class EphemeralContext:
+    """Context wrapper that routes replies through an ephemeral interaction followup."""
+
+    _UNSUPPORTED_FOLLOWUP_KWARGS = frozenset(
+        {"delete_after", "reference", "mention_author", "nonce", "stickers"}
+    )
+
     def __init__(self, ctx: commands.Context) -> None:
         self._ctx = ctx
 
@@ -901,7 +992,10 @@ class ChannelContext:
         return getattr(self._ctx, name)
 
     async def send(self, *args, **kwargs):
-        return await self._ctx.channel.send(*args, **kwargs)
+        kwargs["ephemeral"] = True
+        for key in self._UNSUPPORTED_FOLLOWUP_KWARGS:
+            kwargs.pop(key, None)
+        return await self._ctx.interaction.followup.send(*args, **kwargs)
 
 
 class _RadioInteractionContext:
@@ -1774,6 +1868,15 @@ class Music(Cog):
         self._lavalink_shutdown_done = False
         self._unloading = False
         self._autocomplete_state()
+        self.play_in_voice_menu = app_commands.ContextMenu(
+            name=PLAY_IN_VOICE_NAME,
+            callback=self.play_in_voice,
+            type=discord.AppCommandType.message,
+        )
+        app_commands.guild_only()(self.play_in_voice_menu)
+        tree = getattr(bot, "tree", None) if bot is not None else None
+        if tree is not None:
+            tree.add_command(self.play_in_voice_menu)
 
     # Patched in tests so autocomplete timing does not depend on the wall clock.
     _clock = staticmethod(time.monotonic)
@@ -5112,6 +5215,99 @@ class Music(Cog):
     ) -> list[app_commands.Choice[str]]:
         return await self._play_query_autocomplete(interaction, current)
 
+    @app_commands.guild_only()
+    async def play_in_voice(
+        self,
+        interaction: discord.Interaction,
+        message: discord.Message,
+    ) -> None:
+        """Message context menu: queue a supported link or audio attachment in voice."""
+        if not interaction.response.is_done():
+            await interaction.response.defer(ephemeral=True, thinking=True)
+
+        try:
+            target = first_playable_from_message(message)
+            if target is None:
+                await interaction.followup.send(
+                    "Nothing playable in that message. I can play YouTube, Spotify and SoundCloud links, "
+                    "or an uploaded audio file.",
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+                return
+
+            voice = getattr(interaction.user, "voice", None)
+            if voice is None or getattr(voice, "channel", None) is None:
+                await interaction.followup.send(
+                    "Join a voice channel first, then try again.",
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+                return
+
+            card_channel = play_in_voice_card_channel(interaction.guild, interaction.channel)
+            if card_channel is None:
+                await interaction.followup.send(
+                    "I could not find the bot-spam channel for the now playing card.",
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+                return
+
+            guild = getattr(interaction, "guild", None)
+            me = getattr(guild, "me", None) if guild is not None else None
+            perms_for = getattr(card_channel, "permissions_for", None)
+            if me is not None and callable(perms_for):
+                try:
+                    perms = perms_for(me)
+                    if getattr(perms, "send_messages", True) is False:
+                        await interaction.followup.send(
+                            f"I cannot post the now playing card in {getattr(card_channel, 'mention', 'that channel')}.",
+                            ephemeral=True,
+                            allowed_mentions=NO_MENTIONS,
+                        )
+                        return
+                except Exception:
+                    pass
+
+            base_ctx = await commands.Context.from_interaction(interaction)
+            ctx = EphemeralContext(base_ctx)
+            try:
+                await self._join_author_voice(ctx)
+            except commands.CommandError:
+                return
+
+            entry_ctx = ChannelContext(base_ctx, channel=card_channel)
+
+            async def reply(tracks, queued, skipped):
+                first_title = getattr(tracks[0], "title", None) if tracks else None
+                title = _plain(first_title or target.label or "that track")
+                if queued == 1:
+                    text = f"Queued: {title}"
+                else:
+                    text = f"Queued: {queued} songs, starting with {title}"
+                if skipped:
+                    text += f" ({skipped} skipped because the queue is capped at {MAX_QUEUE}.)"
+                await ctx.send(text, allowed_mentions=NO_MENTIONS)
+
+            await self._play(
+                ctx,
+                target.url,
+                entry_ctx=entry_ctx,
+                interaction=interaction,
+                queued_reply=reply,
+            )
+        except Exception:
+            log.exception("Failed to handle Play in voice context menu")
+            try:
+                await interaction.followup.send(
+                    "Something went wrong trying to play that message.",
+                    ephemeral=True,
+                    allowed_mentions=NO_MENTIONS,
+                )
+            except Exception:
+                pass
+
     @app_commands.command(
         name="radio",
         description="Start a nonstop radio station in your voice channel.",
@@ -5529,6 +5725,7 @@ class Music(Cog):
         entry_ctx=None,
         picked: wavelink.Playable | None = None,
         interaction: discord.Interaction | None = None,
+        queued_reply=None,
     ):
         if not self._lavalink_ready():
             embed = discord.Embed(
@@ -5642,6 +5839,10 @@ class Music(Cog):
             if notice.error:
                 await ctx.send(embed=embed)
                 return
+
+        if queued_reply is not None and queued > 0:
+            await queued_reply(outcome.tracks, queued, skipped)
+            return
 
         await ctx.send(embed=embed)
 
@@ -5831,6 +6032,11 @@ class Music(Cog):
 
     async def cog_unload(self):
         self._unloading = True
+        menu = getattr(self, "play_in_voice_menu", None)
+        bot = getattr(self, "bot", None)
+        tree = getattr(bot, "tree", None) if bot is not None else None
+        if menu is not None and tree is not None:
+            tree.remove_command(menu.name, type=menu.type)
         idle_loop = getattr(self, "idle_timeout", None)
         if idle_loop is not None:
             idle_loop.cancel()
