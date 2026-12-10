@@ -29,6 +29,9 @@ from cogs.utils.flow_music import (
     FlowResolveResult,
     FlowSongMetadata,
     apply_flow_metadata,
+    classify_flow_url,
+    flow_display,
+    flow_metadata_for,
     resolve_flow_url,
 )
 from cogs.utils.lavalink_server import (
@@ -54,6 +57,7 @@ TRACK_FINISHED_SHORT_RATIO = 0.25
 TRACK_CONSECUTIVE_FAILURE_CAP = 3
 TRACK_FAILURE_BACKOFF_SECONDS = 1.5
 MAX_QUEUE = 2000
+FLOW_PLAYLIST_LOAD_CONCURRENCY = 4
 # Same ceiling Lavalink's ytdlp playlistLoadLimit uses. Recovery never asks for more.
 YOUTUBE_PLAYLIST_RECOVERY_LIMIT = 1000
 YTDLP_PLAYLIST_LIST_TIMEOUT_SECONDS = 90
@@ -122,7 +126,10 @@ def _is_supported_music_host(url: str) -> bool:
         return False
     if host in _EXACT_MUSIC_HOSTS:
         return True
-    return any(host == domain or host.endswith(f".{domain}") for domain in _SUBDOMAIN_MUSIC_HOSTS)
+    if any(host == domain or host.endswith(f".{domain}") for domain in _SUBDOMAIN_MUSIC_HOSTS):
+        return True
+    flow_match = classify_flow_url(url)
+    return flow_match is not None and flow_match.kind in ("song", "playlist")
 
 
 def first_playable_from_message(message) -> PlayableTarget | None:
@@ -758,6 +765,8 @@ class TrackResolve:
     empty_listing: bool = False
     stopped_early: bool = False
     recovered: bool = False
+    playlist_name: str | None = None
+    unavailable_skipped: int = 0
 
 
 @dataclass(frozen=True)
@@ -799,6 +808,48 @@ def _untried_sentence(count: int, *, stopped_early: bool) -> str:
     )
 
 
+def _named_playlist_queue_notice(
+    url: str,
+    queued: int,
+    queue_skipped: int,
+    outcome: TrackResolve,
+) -> QueueNotice:
+    if queued == 0 and queue_skipped > 0:
+        return _classic_queue_notice(url, queued, queue_skipped)
+    name = _plain(outcome.playlist_name or "playlist")
+    if queued == 0:
+        if outcome.unplayable == 1:
+            sentence = f"Could not load the song from **{name}**."
+        elif outcome.unplayable > 1:
+            sentence = f"None of the {outcome.unplayable} songs from **{name}** could be loaded."
+        else:
+            sentence = f"Could not find any playable tracks in **{name}**."
+        if outcome.unavailable_skipped == 1:
+            sentence += " 1 private or deleted song was skipped."
+        elif outcome.unavailable_skipped:
+            sentence += f" {outcome.unavailable_skipped} private or deleted songs were skipped."
+        return QueueNotice("Error", sentence, True)
+
+    count_label = "1 song" if queued == 1 else f"{queued} songs"
+    shown = f"{count_label} from **{name}**"
+    notes: list[str] = []
+    if outcome.unavailable_skipped == 1:
+        notes.append("1 private or deleted song was skipped.")
+    elif outcome.unavailable_skipped:
+        notes.append(f"{outcome.unavailable_skipped} private or deleted songs were skipped.")
+    if outcome.unplayable == 1:
+        notes.append("1 track couldn't be loaded and was skipped.")
+    elif outcome.unplayable:
+        notes.append(f"{outcome.unplayable} tracks couldn't be loaded and were skipped.")
+    if queue_skipped:
+        notes.append(
+            f"{queue_skipped} didn't fit because the queue is capped at {MAX_QUEUE}."
+        )
+    if not notes:
+        return QueueNotice("Queued up", shown, False)
+    return QueueNotice("Queued up", f"{shown}. " + " ".join(notes), False)
+
+
 def queue_result_copy(
     url: str,
     queued: int,
@@ -811,6 +862,8 @@ def queue_result_copy(
     returned HTTP 500 says how many tracks were actually queued, how many
     could not be loaded, and how many were never tried.
     """
+    if outcome.playlist_name and not outcome.recovered:
+        return _named_playlist_queue_notice(url, queued, queue_skipped, outcome)
     involved = bool(
         outcome.recovered
         or outcome.listing_failed
@@ -1453,8 +1506,11 @@ class NowPlayingView(discord.ui.LayoutView):
                 accent = PLAYING_ACCENT
                 eyebrow = "-# NOW PLAYING"
 
-            header = [eyebrow, f"### {linked_track_title(track.title, getattr(track, 'uri', None))}"]
-            subtitle = track_subtitle(getattr(track, "author", None), getattr(track, "length", None))
+            title, author, _artwork = flow_display(track)
+            flow_meta = flow_metadata_for(track)
+            track_uri = (flow_meta.get("page_url") if flow_meta else None) or getattr(track, "uri", None)
+            header = [eyebrow, f"### {linked_track_title(title, track_uri)}"]
+            subtitle = track_subtitle(author, getattr(track, "length", None))
             if subtitle:
                 header.append(subtitle)
 
@@ -1519,9 +1575,9 @@ class NowPlayingView(discord.ui.LayoutView):
                 lines.append(f"-# <t:{int(started.timestamp())}:R>")
             text = "\n".join(lines)
 
-        artwork = getattr(self.entry.track, "artwork", None)
+        title, _author, artwork = flow_display(self.entry.track)
         if isinstance(artwork, str) and artwork.startswith(("http://", "https://")):
-            alt = (getattr(self.entry.track, "title", None) or "Album art")[:256]
+            alt = (title or "Album art")[:256]
             return discord.ui.Section(
                 text,
                 accessory=discord.ui.Thumbnail(artwork, description=str(alt)),
@@ -1847,7 +1903,7 @@ def entry_display_title(entry: MusicEntry) -> str:
     if station is not None and getattr(station, "name", None):
         return station.name
     track = getattr(entry, "track", None)
-    return getattr(track, "title", None) or "Unknown track"
+    return flow_display(track)[0] or "Unknown track"
 
 
 class Music(Cog):
@@ -1933,7 +1989,7 @@ class Music(Cog):
             entry = session.current_entry
             if entry is None or session.halt:
                 continue
-            titles.append(getattr(entry.track, "title", None) or "")
+            titles.append(flow_display(entry.track)[0] or "")
         return titles
 
     async def refresh_music_presence(self, *, idle: bool = False) -> None:
@@ -1958,6 +2014,9 @@ class Music(Cog):
         track, stop, or disconnect is not overwritten by this one.
         """
         epoch = self.voice_status.begin_track(channel)
+        if flow_metadata_for(track) is not None:
+            title, author, _artwork = flow_display(track)
+            track = _RadioStatusTrack(title=title or "", author=author)
         coro = self.voice_status.set_now_playing(channel, track, epoch=epoch)
         task = asyncio.create_task(self._guard_voice_status(coro), name="voice-status")
         self._voice_status_tasks.add(task)
@@ -4505,7 +4564,7 @@ class Music(Cog):
             await self.refresh_music_presence()
 
     async def _notify_repeated_track_failure(self, entry: MusicEntry, *, mode: str) -> None:
-        title = _plain(getattr(entry.track, "title", None) or "Unknown track")
+        title = _plain(flow_display(entry.track)[0] or "Unknown track")
         if mode == "repeat":
             action = "Disabled Repeat so playback doesn't keep retrying it."
         else:
@@ -5030,9 +5089,11 @@ class Music(Cog):
         await self.bot.wait_until_ready()
 
     async def error_playing_embed(self, entry: MusicEntry):
+        flow_meta = flow_metadata_for(entry.track)
+        desc = (flow_meta.get("page_url") if flow_meta else None) or entry.track.uri or str(entry.track)
         embed = discord.Embed(
             title='Error While Playing:',
-            description=entry.track.uri or str(entry.track),
+            description=desc,
             colour=discord.Colour.blue(),
         )
         await entry.ctx.send(embed=embed)
@@ -5229,8 +5290,8 @@ class Music(Cog):
             target = first_playable_from_message(message)
             if target is None:
                 await interaction.followup.send(
-                    "Nothing playable in that message. I can play YouTube, Spotify and SoundCloud links, "
-                    "or an uploaded audio file.",
+                    "Nothing playable in that message. I can play YouTube, Spotify, SoundCloud, "
+                    "and Flow Music links, or an uploaded audio file.",
                     ephemeral=True,
                     allowed_mentions=NO_MENTIONS,
                 )
@@ -5280,7 +5341,7 @@ class Music(Cog):
             entry_ctx = ChannelContext(base_ctx, channel=card_channel)
 
             async def reply(tracks, queued, skipped):
-                first_title = getattr(tracks[0], "title", None) if tracks else None
+                first_title = flow_display(tracks[0])[0] if tracks else None
                 title = _plain(first_title or target.label or "that track")
                 if queued == 1:
                     text = f"Queued: {title}"
@@ -5671,20 +5732,64 @@ class Music(Cog):
             recovered=True,
         )
 
+    async def _load_flow_playlist_tracks(
+        self,
+        flow_result: FlowResolveResult,
+    ) -> TrackResolve:
+        semaphore = asyncio.Semaphore(FLOW_PLAYLIST_LOAD_CONCURRENCY)
+
+        async def load_one(song: FlowSongMetadata):
+            async with semaphore:
+                try:
+                    result = await self._search(song.audio_url)
+                except Exception as exc:
+                    log.warning(
+                        "Failed to load Flow Music track %s (%s): %s",
+                        song.clip_id or song.title,
+                        song.audio_url,
+                        exc,
+                    )
+                    return None
+            track = first_loaded_track(result)
+            if track is None:
+                return None
+            apply_flow_metadata(track, song)
+            return track
+
+        loaded = await asyncio.gather(*(load_one(song) for song in flow_result.songs))
+        tracks = []
+        unplayable = 0
+        for track in loaded:
+            if track is None:
+                unplayable += 1
+            else:
+                tracks.append(track)
+
+        return TrackResolve(
+            tracks,
+            unplayable=unplayable,
+            playlist_name=flow_result.playlist_name or "Flow Music playlist",
+            unavailable_skipped=flow_result.skipped,
+        )
+
     async def _resolve_tracks(
         self,
         query: str,
         *,
         expand_collection: bool = False,
         flow_song: FlowSongMetadata | None = None,
+        flow_result: FlowResolveResult | None = None,
     ) -> TrackResolve:
         query = canonical_youtube_url(query.strip())
-        if flow_song is None:
+        if flow_song is None and flow_result is None:
             flow_result = await resolve_flow_url(query)
-            if flow_result is not None:
-                if flow_result.status != "success" or flow_result.song is None:
-                    return TrackResolve([])
-                flow_song = flow_result.song
+            if flow_result is not None and flow_result.status != "success":
+                return TrackResolve([])
+
+        if flow_song is None and flow_result is not None and flow_result.kind == "song":
+            flow_song = flow_result.song
+            if flow_song is None:
+                return TrackResolve([])
 
         if flow_song is not None:
             result = await self._search(flow_song.audio_url)
@@ -5692,6 +5797,9 @@ class Music(Cog):
             for track in outcome.tracks:
                 apply_flow_metadata(track, flow_song)
             return outcome
+
+        if flow_result is not None and flow_result.kind == "playlist":
+            return await self._load_flow_playlist_tracks(flow_result)
 
         result = None
         is_url = self._is_url(query)
@@ -5736,34 +5844,43 @@ class Music(Cog):
             await ctx.send(embed=embed)
             return
 
-        flow_song: FlowSongMetadata | None = None
+        flow_result: FlowResolveResult | None = None
         if picked is None:
             try:
                 flow_result = await resolve_flow_url(url)
             except Exception as e:
                 log.warning("Failed to resolve Flow Music URL %s: %s", url, e)
-                flow_result = FlowResolveResult(status="error", kind="song", error=str(e))
+                flow_result = FlowResolveResult(status="error", kind="song")
             if flow_result is not None:
                 if flow_result.status == "unsupported_collection":
                     embed = discord.Embed(
                         title="Single song link needed",
                         description=(
                             "Flow session and project links can't be played directly. "
-                            "Please share a single song link (`flowmusic.app/song/...`) instead."
+                            "Please share a single song link (`flowmusic.app/song/...`) "
+                            "or playlist link (`flowmusic.app/playlist/...`) instead."
                         ),
                         colour=discord.Colour.red(),
                     )
                     await ctx.send(embed=embed)
                     return
-                if flow_result.status != "success" or flow_result.song is None:
+                if (
+                    flow_result.status != "success"
+                    or (flow_result.kind == "song" and flow_result.song is None)
+                    or (flow_result.kind == "playlist" and not flow_result.songs)
+                ):
+                    default_err = (
+                        "Could not resolve that Flow Music playlist link."
+                        if flow_result.kind == "playlist"
+                        else "Could not resolve that Flow Music song link."
+                    )
                     embed = discord.Embed(
                         title="Error",
-                        description="Could not resolve that Flow Music song link.",
+                        description=flow_result.error or default_err,
                         colour=discord.Colour.red(),
                     )
                     await ctx.send(embed=embed)
                     return
-                flow_song = flow_result.song
 
         session = self._session(ctx.guild.id)
         gen = session.mode_generation
@@ -5795,7 +5912,7 @@ class Music(Cog):
                     outcome = await self._resolve_tracks(
                         url,
                         expand_collection=expand_collection,
-                        flow_song=flow_song,
+                        flow_result=flow_result,
                     )
                 except Exception as e:
                     log.warning("Failed to resolve tracks for %s: %s", url, e)

@@ -51,7 +51,11 @@ def no_live_calls(monkeypatch):
     def boom(*_args, **_kwargs):
         raise AssertionError("live Lavalink call")
 
+    async def no_api(*_args, **_kwargs):
+        return None
+
     monkeypatch.setattr(wavelink.Playable, "search", boom)
+    monkeypatch.setattr(flow_music, "_resolve_flow_song_via_api", no_api)
 
 
 class _Typing:
