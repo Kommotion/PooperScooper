@@ -4,6 +4,15 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.20 — 2026-12-09
+
+**PooperScooper v2.9.20 🐶💩**
+
+### New stuff
+- New right-click option: right-click or long-press a message, then Apps > Play in voice. It queues the first YouTube, Spotify, or SoundCloud link, or the first uploaded audio file, in that message.
+- Play in voice replies are private, so only you see them ("Queued: song name", or a note to join a voice channel first or that nothing playable was found).
+- In MTS, the now-playing card for Play in voice always goes to bot-spam, just like !play. In other servers it posts where you used it.
+
 ## v2.9.19 — 2026-12-07
 
 **PooperScooper v2.9.19 🐶💩**
