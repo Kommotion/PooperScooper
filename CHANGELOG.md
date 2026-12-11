@@ -4,6 +4,18 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.21 — 2026-12-10
+
+**PooperScooper v2.9.21 🐶💩**
+
+### New stuff
+- !play, /play, and Play in voice now take Flow Music playlist and song links (flowmusic.app).
+- Flow Music playlists queue every song in order, and the confirmation shows the playlist name and how many songs were added.
+- The now-playing card for Flow Music songs shows the song title, artist, and cover art.
+
+### Background
+- Playlist tracks come from Flow Music's public site data, which is unofficial and could change.
+
 ## v2.9.20 — 2026-12-09
 
 **PooperScooper v2.9.20 🐶💩**
