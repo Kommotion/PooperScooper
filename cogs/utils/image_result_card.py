@@ -25,6 +25,8 @@ DISCORD_ACTION_ROW_MAX_BUTTONS = 5
 DISCORD_BUTTON_LABEL_MAX = 80
 _LONG_PROMPT_PREFIX_CAP = 1500
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
+_QUOTED_SUBTEXT_PREFIX = "> -# "
+_MULTILINE_WS_RE = re.compile(r"\s*\n+\s*")
 
 
 @dataclass(frozen=True)
@@ -68,6 +70,7 @@ _BOILERPLATE_TAGS: frozenset[str] = frozenset(
         "official art",
         "mature features",
         "solo",
+        "newest",
     }
 )
 
@@ -149,35 +152,44 @@ def truncate_on_word_boundary(text: str, max_chars: int) -> str:
     return snippet.rstrip() + "…"
 
 
+def _collapse_to_single_line(text: str) -> str:
+    """Collapse newlines and surrounding whitespace into single spaces."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return ""
+    return _MULTILINE_WS_RE.sub(" ", normalized).strip()
+
+
+def format_quoted_subtext(text: str) -> str:
+    """Format ``text`` as a single-line Discord quoted subtext: ``> -# <text>``."""
+    single_line = _collapse_to_single_line(text)
+    if not single_line:
+        return ""
+    return f"{_QUOTED_SUBTEXT_PREFIX}{single_line}"
+
+
+def fit_quoted_subtext(text: str, max_chars: int) -> str:
+    """Format ``text`` as single-line ``> -# `` quoted subtext within ``max_chars``."""
+    single_line = _collapse_to_single_line(text)
+    if not single_line or max_chars <= 0:
+        return ""
+    full = f"{_QUOTED_SUBTEXT_PREFIX}{single_line}"
+    if len(full) <= max_chars:
+        return full
+    remaining = max_chars - len(_QUOTED_SUBTEXT_PREFIX)
+    if remaining >= 2:
+        return f"{_QUOTED_SUBTEXT_PREFIX}{truncate_on_word_boundary(single_line, remaining)}"
+    if remaining == 1:
+        return f"{_QUOTED_SUBTEXT_PREFIX}…"
+    return ""
+
+
 def format_subtext(text: str) -> str:
     """Format ``text`` as Discord subtext with every line prefixed by ``-# ``."""
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
         return ""
     return "\n".join(f"-# {line}" for line in normalized.split("\n"))
-
-
-def format_block_quote(text: str) -> str:
-    """Format ``text`` as a Discord multi-line block quote with a leading ``>>> ``."""
-    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not normalized:
-        return ""
-    return f">>> {normalized}"
-
-
-def fit_block_quote(text: str, max_chars: int) -> str:
-    """Format ``text`` as a ``>>> `` block quote and cap its total length at ``max_chars``."""
-    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not normalized or max_chars <= 0:
-        return ""
-    quote_prefix = ">>> "
-    full_quote = f"{quote_prefix}{normalized}"
-    if len(full_quote) <= max_chars:
-        return full_quote
-    if max_chars <= len(quote_prefix):
-        return "…"
-    body_budget = max_chars - len(quote_prefix)
-    return f"{quote_prefix}{truncate_on_word_boundary(normalized, body_budget)}"
 
 
 def fit_subtext(text: str, max_chars: int) -> str:
@@ -374,6 +386,7 @@ def prepare_card_texts(
     raw_prompt = (user_prompt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     hide_prompt = _hides_prompt_quote(image) or not raw_prompt
     stripped_prompt = "" if hide_prompt else strip_prompt_boilerplate(raw_prompt)
+    single_line_prompt = "" if hide_prompt else _collapse_to_single_line(stripped_prompt)
     is_long_prompt = (not hide_prompt) and (
         len(raw_prompt) > PROMPT_CARD_PREVIEW_CHARS or stripped_prompt != raw_prompt
     )
@@ -381,9 +394,9 @@ def prepare_card_texts(
     raw_preview = (
         ""
         if hide_prompt
-        else truncate_on_word_boundary(stripped_prompt, PROMPT_CARD_PREVIEW_CHARS)
+        else truncate_on_word_boundary(single_line_prompt, PROMPT_CARD_PREVIEW_CHARS)
     )
-    initial_collapsed = "" if hide_prompt else format_block_quote(raw_preview)
+    initial_collapsed = "" if hide_prompt else format_quoted_subtext(raw_preview)
 
     raw_prefix = (content_prefix or "").strip()
     if raw_prefix:
@@ -400,7 +413,7 @@ def prepare_card_texts(
     if hide_prompt or prompt_budget == 0:
         collapsed_prompt = ""
     else:
-        collapsed_prompt = fit_block_quote(raw_preview, prompt_budget)
+        collapsed_prompt = fit_quoted_subtext(raw_preview, prompt_budget)
 
     return CardTextPlan(
         prefix=prefix,

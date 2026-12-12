@@ -152,7 +152,7 @@ def test_short_prompt_layout_order_no_container_and_icon_only_buttons():
 
     texts = [td.content for td in _text_displays(card)]
     assert texts[0] == "-# Requested by <@123> · 🟠 WAI Illustrious"
-    assert texts[1] == ">>> line one\nline two"
+    assert texts[1] == "> -# line one line two"
     assert texts[2] == "-# 💡 WAI follows tags better than sentences. Tap the 💡 button for examples."
     assert not any(t.startswith("-# seed ") for t in texts)
 
@@ -210,10 +210,10 @@ def test_long_prompt_truncates_on_word_boundary_without_toggle():
 
     prompt_display = card.children[2]
     assert isinstance(prompt_display, ui.TextDisplay)
-    assert prompt_display.content.startswith(">>> ")
-    assert not prompt_display.content.startswith("-# ")
+    assert prompt_display.content.startswith("> -# ")
+    assert not prompt_display.content.startswith(">>> ")
     assert prompt_display.content.endswith("…")
-    body = prompt_display.content[4:]
+    body = prompt_display.content[5:]
     assert len(body) <= PROMPT_CARD_PREVIEW_CHARS
     # Truncated cleanly at a word boundary, not mid-token.
     last_token = body[:-1].split()[-1]
@@ -524,7 +524,7 @@ def test_mts_and_slash_post_paths_send_view_and_file_without_content(monkeypatch
     assert "Party Time" not in mts_text
     assert "Round 1" not in mts_text
     assert mts_texts[0] == "-# Requested by MTS Party Prompts · 🔵 One Obsession Anima"
-    assert mts_texts[1] == ">>> a cozy lantern"
+    assert mts_texts[1] == "> -# a cozy lantern"
     assert "plain English" not in mts_text
     assert "seed 31415" not in mts_text
 
@@ -560,7 +560,7 @@ def test_mts_and_slash_post_paths_send_view_and_file_without_content(monkeypatch
     slash_texts = [td.content for td in _text_displays(slash_call["view"])]
     slash_text = "\n".join(slash_texts)
     assert slash_texts[0] == "-# Requested by <@42> · 🟠 WAI Illustrious"
-    assert slash_texts[1] == ">>> a mossy bridge"
+    assert slash_texts[1] == "> -# a mossy bridge"
     assert "· tags" not in slash_text
     assert "seed 271828" not in slash_text
 
@@ -668,9 +668,9 @@ def test_prompt_card_preview_chars_is_300_and_word_boundary():
     )
     assert _sections(card) == []
     prompt_td = _text_displays(card)[1]
-    assert prompt_td.content.startswith(">>> ")
-    assert "-# " not in prompt_td.content
-    body = prompt_td.content[4:]
+    assert prompt_td.content.startswith("> -# ")
+    assert not prompt_td.content.startswith(">>> ")
+    body = prompt_td.content[5:]
     assert len(body) <= 300
     assert body.endswith("…")
     assert body[:-1].split()[-1] in words
@@ -695,6 +695,28 @@ def test_strip_prompt_boilerplate_case_insensitive_whole_tag_and_fallback():
     assert strip_prompt_boilerplate(only_boilerplate) == only_boilerplate
 
 
+def test_strip_prompt_boilerplate_strips_standalone_newest_only():
+    assert strip_prompt_boilerplate("1girl, newest, sunset") == "sunset"
+    assert strip_prompt_boilerplate("a girl in a red dress, NEWEST") == "a girl in a red dress"
+    assert strip_prompt_boilerplate("newest, cozy lantern, Newest, moonlit street, newest") == (
+        "cozy lantern, moonlit street"
+    )
+    assert strip_prompt_boilerplate("newest style, newestfriend, a cat") == (
+        "newest style, newestfriend, a cat"
+    )
+    assert strip_prompt_boilerplate("newest") == "newest"
+
+    card = build_generation_card(
+        ImageCreation("1girl, newest, cozy lantern, NEWEST", Models.ANIME_WAI_ILLUSTRIOUS),
+        positive="pos",
+        negative="neg",
+        gen_time=1.0,
+        author_id=1,
+        guild_id=1,
+    )
+    assert _text_displays(card)[1].content == "> -# cozy lantern"
+
+
 def test_boilerplate_stripped_in_preview_and_full_prompt_in_settings_embed():
     short_prompt = "masterpiece, best quality, 1girl, solo, cozy lantern in a forest"
     assert len(short_prompt) < PROMPT_CARD_PREVIEW_CHARS
@@ -708,7 +730,7 @@ def test_boilerplate_stripped_in_preview_and_full_prompt_in_settings_embed():
     )
     assert _find_button(card, "Show full prompt") is None
     assert _sections(card) == []
-    assert _text_displays(card)[1].content == ">>> cozy lantern in a forest"
+    assert _text_displays(card)[1].content == "> -# cozy lantern in a forest"
 
     async def scenario():
         click_settings = _fake_interaction(user_id=12)
@@ -758,11 +780,13 @@ def test_header_requester_formatting_and_no_style_suffix():
     assert edit_header == "-# **Edit** — Requested by <@9> · ⚪ Identity Edit"
 
 
-def test_quoted_preview_250_chars_not_truncated_and_multiline_stays_in_quote():
+def test_quoted_subtext_preview_250_chars_not_truncated_and_multiline_collapses_to_one_line():
     prompt_250 = " ".join(f"token{i}" for i in range(28))
     assert 160 < len(prompt_250) < PROMPT_CARD_PREVIEW_CHARS
 
-    multiline_prompt = f"masterpiece, best quality, 1girl, solo, {prompt_250}\nsecond line of prompt"
+    multiline_prompt = (
+        f"masterpiece, best quality, 1girl, solo, {prompt_250}  \n\n\t  second line of prompt\r\nthird line"
+    )
     user = SimpleNamespace(id=33, mention="<@33>")
     card = build_generation_card(
         ImageCreation(
@@ -779,19 +803,20 @@ def test_quoted_preview_250_chars_not_truncated_and_multiline_stays_in_quote():
 
     tds = _text_displays(card)
     assert len(tds) == 3
-    header_td, quote_td, tip_td = tds
+    header_td, prompt_td, tip_td = tds
 
     assert header_td.content == "-# Requested by <@33> · 🟠 WAI Illustrious"
-    assert quote_td.content.startswith(">>> ")
-    assert "-# " not in quote_td.content
-    assert quote_td.content == f">>> {prompt_250}\nsecond line of prompt"
-    assert "Requested by" not in quote_td.content
-    assert "WAI Illustrious" not in quote_td.content
-    assert "follows tags better than sentences" not in quote_td.content
+    assert prompt_td.content.startswith("> -# ")
+    assert not prompt_td.content.startswith(">>> ")
+    assert "\n" not in prompt_td.content
+    assert prompt_td.content == f"> -# {prompt_250} second line of prompt third line"
+    assert "Requested by" not in prompt_td.content
+    assert "WAI Illustrious" not in prompt_td.content
+    assert "follows tags better than sentences" not in prompt_td.content
     assert tip_td.content == "-# 💡 WAI follows tags better than sentences. Tap the 💡 button for examples."
 
 
-def test_quoted_preview_respects_4000_char_budget_with_multiline_prompt():
+def test_quoted_subtext_preview_respects_4000_char_budget_with_multiline_prompt():
     multiline_prompt = "\n".join(f"line {i} " + ("word " * 12) for i in range(6))
     huge_prefix = "Prefix line\n" * 400
     card = build_generation_card(
@@ -813,7 +838,9 @@ def test_quoted_preview_respects_4000_char_budget_with_multiline_prompt():
     assert len(tds) == 4
     assert tds[0].content == "-# Requested by <@8> · 🟠 WAI Illustrious"
     assert tds[1].content.startswith("-# Prefix line")
-    assert tds[2].content.startswith(">>> ")
-    assert "-# " not in tds[2].content
-    assert len(tds[2].content[4:]) <= PROMPT_CARD_PREVIEW_CHARS
+    assert tds[2].content.startswith("> -# ")
+    assert "\n" not in tds[2].content
+    assert ">>> " not in tds[2].content
+    preview_body = tds[2].content[5:]
+    assert len(preview_body) <= PROMPT_CARD_PREVIEW_CHARS
     assert tds[3].content.startswith("-# 💡 ")
