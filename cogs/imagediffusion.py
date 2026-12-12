@@ -901,7 +901,7 @@ class PromptDetailButton(ui.LayoutView):
         image_height: int | None = None,
         seed: int | None = None,
     ):
-        super().__init__(timeout=900)
+        super().__init__(timeout=3600)
 
         self.user_prompt = user_prompt
         self.user_negative = user_negative
@@ -1009,10 +1009,9 @@ class PromptDetailButton(ui.LayoutView):
 
     async def on_timeout(self) -> None:
         for item in self.walk_children():
-            if isinstance(item, ModelTipsButton):
-                continue
-            if isinstance(item, ui.Button):
-                item.disabled = True
+            target = item.item if isinstance(item, ui.DynamicItem) else item
+            if isinstance(target, ui.Button):
+                target.disabled = True
         message = getattr(self, "message", None)
         if message is None:
             return

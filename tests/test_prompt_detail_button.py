@@ -80,7 +80,7 @@ def _assert_disabled(view) -> None:
     assert len(tips) == 1
     assert len(buttons) == 4
     assert all(child.disabled for child in buttons)
-    assert tips[0].item.disabled is False
+    assert tips[0].item.disabled is True
 
 
 def test_on_timeout_ignores_unknown_message(caplog):
@@ -160,7 +160,7 @@ def test_on_timeout_disables_buttons_on_the_message_that_is_still_there():
         await view.on_timeout()
         assert seen["view"] is view
         assert seen["disabled"] == [True, True, True, True]
-        assert seen["tips_disabled"] == [False]
+        assert seen["tips_disabled"] == [True]
 
     _run(run())
 

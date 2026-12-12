@@ -984,7 +984,7 @@ def test_generate_job_posts_the_five_prompt_buttons(tmp_path):
     assert view.author_id == 0
     assert view.guild_id == 12345
     assert view.message is not None
-    assert view.timeout == 900
+    assert view.timeout == 3600
     assert "content" not in channel.calls[0]
     texts = _card_texts(view)
     assert texts[0] == "Tea\nhot"

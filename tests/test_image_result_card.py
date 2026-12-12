@@ -407,7 +407,7 @@ def test_limits_hold_for_6000_char_prompt_and_long_content_prefix():
     assert total_text_display_chars(card) <= DISCORD_V2_MAX_TEXT_CHARS
 
 
-def test_on_timeout_disables_all_buttons_including_toggle_except_tips():
+def test_on_timeout_disables_all_buttons_including_toggle_and_tips():
     long_prompt = "word " * 100
     image = ImageCreation(
         long_prompt,
@@ -431,10 +431,25 @@ def test_on_timeout_disables_all_buttons_including_toggle_except_tips():
     tips_items = [item for item in card.walk_children() if isinstance(item, ModelTipsButton)]
     regular_buttons = [item for item in card.walk_children() if isinstance(item, ui.Button)]
     assert len(tips_items) == 1
-    assert tips_items[0].item.disabled is False
-    # 4 action-row buttons + 1 Show full prompt button = 5 disabled buttons.
+    assert tips_items[0].item.disabled is True
+    assert tips_items[0].custom_id == f"imgtips:{Models.ANIME_WAI_ILLUSTRIOUS.value}"
+    # 4 action-row buttons + 1 Show full prompt button = 5 regular buttons, plus Tips.
     assert len(regular_buttons) == 5
     assert all(btn.disabled is True for btn in regular_buttons)
+
+    # Confirm the disabled flag and custom_id end up in serialized component JSON.
+    serialized_buttons = []
+    for comp in card.to_components():
+        for inner in comp.get("components", []):
+            if "accessory" in inner:
+                serialized_buttons.append(inner["accessory"])
+            if inner.get("type") == 1:
+                serialized_buttons.extend(inner.get("components", []))
+    assert len(serialized_buttons) == 6
+    assert all(btn.get("disabled") is True for btn in serialized_buttons)
+    tips_json = [btn for btn in serialized_buttons if btn.get("label") == "Tips"]
+    assert len(tips_json) == 1
+    assert tips_json[0]["custom_id"] == f"imgtips:{Models.ANIME_WAI_ILLUSTRIOUS.value}"
 
 
 def test_tips_button_keeps_custom_id_template_and_short_label():

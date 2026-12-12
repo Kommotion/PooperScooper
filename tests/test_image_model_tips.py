@@ -172,7 +172,7 @@ def test_model_tips_button_custom_id_round_trip_and_callback():
     asyncio.run(scenario())
 
 
-def test_prompt_detail_button_has_five_buttons_and_tips_survives_timeout():
+def test_prompt_detail_button_has_five_buttons_and_all_disable_on_timeout():
     async def scenario():
         image = ImageCreation(prompt="a cat", model=Models.ONE_OBSESSION_ANIMA)
         view = PromptDetailButton(
@@ -205,7 +205,8 @@ def test_prompt_detail_button_has_five_buttons_and_tips_survives_timeout():
         tips_children = [child for child in view.walk_children() if isinstance(child, ModelTipsButton)]
         other_buttons = [child for child in view.walk_children() if isinstance(child, discord.ui.Button)]
         assert len(tips_children) == 1
-        assert tips_children[0].item.disabled is False
+        assert tips_children[0].item.disabled is True
+        assert tips_children[0].custom_id == f"imgtips:{Models.ONE_OBSESSION_ANIMA.value}"
         assert len(other_buttons) == 4
         assert all(child.disabled is True for child in other_buttons)
 
