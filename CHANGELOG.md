@@ -4,6 +4,14 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.27 — 2026-12-12
+
+**PooperScooper v2.9.27 🐶💩**
+
+### Changes
+- Image posts now show a longer prompt preview of up to 300 characters, in a small quoted line under the image.
+- The "newest" quality tag is now left out of the prompt preview.
+
 ## v2.9.26 — 2026-12-12
 
 **PooperScooper v2.9.26 🐶💩**
