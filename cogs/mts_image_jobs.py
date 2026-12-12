@@ -784,8 +784,7 @@ async def post_generated_images(channel, job: GenerateJob, generated: list[Gener
 
     Nothing is sent until every image is known to fit the upload cap. A later
     failure therefore posts nothing from this function when the check fails
-    first. Title and caption, when present, sit above the /imagegen line on
-    every message.
+    first.
     """
     if not generated:
         raise JobError("nothing to post")
@@ -795,7 +794,6 @@ async def post_generated_images(channel, job: GenerateJob, generated: list[Gener
                 f"generated image exceeds the {MAX_UPLOAD_BYTES} byte upload cap "
                 f"({len(item.png_bytes)} bytes)"
             )
-    prefix = message_content(job.title, job.caption)
     guild_id = channel_guild_id(channel)
     for item in generated:
         await post_generation_result(
@@ -809,7 +807,6 @@ async def post_generated_images(channel, job: GenerateJob, generated: list[Gener
             guild_id=guild_id,
             allowed_mentions=NO_MENTIONS,
             attribution=GENERATE_ATTRIBUTION,
-            content_prefix=prefix,
         )
 
 

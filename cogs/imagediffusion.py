@@ -1068,6 +1068,22 @@ class PromptDetailButton(ui.LayoutView):
         embed.add_field(name="Added default negative prompt", value=str(self.use_default_negative), inline=False)
         embed.add_field(name="Nsfw Level", value=str(self.nsfw_level), inline=False)
         embed.add_field(name="LLM prompt enhance", value=str(self.llm_prompt_enhance), inline=False)
+        seed_value = (
+            str(self.seed)
+            if self.seed is not None and not isinstance(self.seed, bool)
+            else "Unknown"
+        )
+        embed.add_field(name="Seed", value=seed_value, inline=False)
+        has_size = (
+            isinstance(self.image_width, int)
+            and not isinstance(self.image_width, bool)
+            and self.image_width > 0
+            and isinstance(self.image_height, int)
+            and not isinstance(self.image_height, bool)
+            and self.image_height > 0
+        )
+        size_value = f"{self.image_width}×{self.image_height}" if has_size else "Unknown"
+        embed.add_field(name="Size", value=size_value, inline=False)
         embed.add_field(name="Generation time", value=f"{self.gen_time:.2f} seconds", inline=False)
         self.already_clicked_prompt_details.add(interaction.user.id)
         await _respond_quietly(interaction, embed=embed, ephemeral=True)

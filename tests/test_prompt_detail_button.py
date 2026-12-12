@@ -177,6 +177,8 @@ def test_prompt_details_still_send_the_ephemeral_embed():
         assert embed.title == "🖼️ Image Generation Details"
         assert "a cat in a hat" in fields["User Prompt"]
         assert fields["Positive Prompt"] == "positive cat"
+        assert fields["Seed"] == "Unknown"
+        assert fields["Size"] == "Unknown"
         assert fields["Generation time"] == "1.50 seconds"
         interaction.response.defer.assert_not_awaited()
         interaction.followup.send.assert_not_awaited()

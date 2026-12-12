@@ -35,6 +35,8 @@ from cogs.utils.image_result_card import (
     SHOW_FULL_PROMPT_LABEL,
     SHOW_LESS_PROMPT_LABEL,
     count_layout_components,
+    format_card_header,
+    strip_prompt_boilerplate,
     total_text_display_chars,
 )
 
@@ -120,9 +122,9 @@ def test_short_prompt_has_plain_text_display_and_no_toggle():
     assert _find_button(card, SHOW_FULL_PROMPT_LABEL) is None
 
     texts = [td.content for td in _text_displays(card)]
-    assert texts[0] == "<@123> 🟠 **WAI Illustrious · tags**"
+    assert texts[0] == "<@123> 🟠 **WAI Illustrious**"
     assert texts[1] == "> line one\n> line two"
-    assert texts[-1] == "-# seed 777 • 832×1216 • 3.2s"
+    assert not any(t.startswith("-# seed ") for t in texts)
 
     action_rows = [item for item in card.walk_children() if isinstance(item, ui.ActionRow)]
     assert len(action_rows) == 1
@@ -301,10 +303,10 @@ def test_two_image_result_files_gallery_and_halloweenify_hides_prompt():
     assert "**Halloweenify** (Vampire) — <@7>" in all_text
     assert "secret internal halloween prompt" not in all_text
     assert _sections(card) == []
-    assert "-# seed 9001 • 512×512 • 5.4s" in all_text
+    assert "seed 9001" not in all_text
 
 
-def test_footer_uses_real_seed_and_dimensions_and_omits_unknowns():
+def test_no_visible_footer_and_settings_embed_shows_seed_size_and_gen_time():
     # Real seed + PIL result dimensions take precedence over settings dimensions.
     with_seed = ImageCreation(
         "a sunset",
@@ -320,7 +322,9 @@ def test_footer_uses_real_seed_and_dimensions_and_omits_unknowns():
         guild_id=1,
         result_image=PILImage.new("RGB", (1024, 768)),
     )
-    assert _text_displays(card)[-1].content == "-# seed 987654321 • 1024×768 • 4.3s"
+    card_text = "\n".join(td.content for td in _text_displays(card))
+    assert "seed " not in card_text
+    assert "×" not in card_text
 
     # PNG bytes header provides dimensions when no PIL image is passed.
     from_png = ImageCreation("a sunset", Models.KREA2_TURBO, generation_settings={"seed": 42})
@@ -333,7 +337,9 @@ def test_footer_uses_real_seed_and_dimensions_and_omits_unknowns():
         guild_id=1,
         png_bytes=_png_bytes(640, 480),
     )
-    assert _text_displays(png_card)[-1].content == "-# seed 42 • 640×480 • 2.0s"
+    png_text = "\n".join(td.content for td in _text_displays(png_card))
+    assert "seed " not in png_text
+    assert "×" not in png_text
 
     # Settings width/height fallback when neither PIL image nor valid PNG bytes are present.
     from_settings = ImageCreation(
@@ -349,11 +355,11 @@ def test_footer_uses_real_seed_and_dimensions_and_omits_unknowns():
         author_id=1,
         guild_id=1,
     )
-    footer = _text_displays(settings_card)[-1].content
-    assert "seed" not in footer
-    assert footer == "-# 768×1280 • 1.5s"
+    settings_text = "\n".join(td.content for td in _text_displays(settings_card))
+    assert "seed " not in settings_text
+    assert "×" not in settings_text
 
-    # Both seed and size unknown -> only generation time shown.
+    # Both seed and size unknown -> Settings embed shows Unknown.
     bare = ImageCreation("a sunset", Models.KREA2_TURBO, generation_settings=None)
     bare_card = build_generation_card(
         bare,
@@ -363,10 +369,23 @@ def test_footer_uses_real_seed_and_dimensions_and_omits_unknowns():
         author_id=1,
         guild_id=1,
     )
-    bare_footer = _text_displays(bare_card)[-1].content
-    assert "seed" not in bare_footer
-    assert "×" not in bare_footer
-    assert bare_footer == "-# 0.8s"
+
+    async def check_settings():
+        for c, exp_seed, exp_size, exp_time in (
+            (card, "987654321", "1024×768", "4.30 seconds"),
+            (png_card, "42", "640×480", "2.00 seconds"),
+            (settings_card, "Unknown", "768×1280", "1.50 seconds"),
+            (bare_card, "Unknown", "Unknown", "0.80 seconds"),
+        ):
+            click = _fake_interaction(user_id=101)
+            await _find_button(c, "Settings").callback(click)
+            embed = click.response.send_message.await_args.kwargs["embed"]
+            fields = {f.name: f.value for f in embed.fields}
+            assert fields["Seed"] == exp_seed
+            assert fields["Size"] == exp_size
+            assert fields["Generation time"] == exp_time
+
+    _run(check_settings())
 
 
 def test_limits_hold_for_6000_char_prompt_and_long_content_prefix():
@@ -511,8 +530,12 @@ def test_mts_and_slash_post_paths_send_view_and_file_without_content(monkeypatch
         "attachment://generated.png"
     ]
     mts_text = "\n".join(td.content for td in _text_displays(mts_call["view"]))
-    assert "Party Time\nRound 1" in mts_text
-    assert "seed 31415 • 128×128 • 2.5s" in mts_text
+    assert "Party Time" not in mts_text
+    assert "Round 1" not in mts_text
+    assert "Requested by MTS Party Prompts" in mts_text
+    assert "**One Obsession Anima**" in mts_text
+    assert "plain English" not in mts_text
+    assert "seed 31415" not in mts_text
 
     # 2. Slash command post path
     monkeypatch.setattr("cogs.imagediffusion.comfy_client.is_comfy_running", lambda: True)
@@ -544,8 +567,9 @@ def test_mts_and_slash_post_paths_send_view_and_file_without_content(monkeypatch
     assert slash_call["view"].has_components_v2() is True
     assert slash_call["file"].filename == "generated.png"
     slash_text = "\n".join(td.content for td in _text_displays(slash_call["view"]))
-    assert "<@42> 🟠 **WAI Illustrious · tags**" in slash_text
-    assert "seed 271828 • 64×64 • 3.0s" in slash_text
+    assert "<@42> 🟠 **WAI Illustrious**" in slash_text
+    assert "· tags" not in slash_text
+    assert "seed 271828" not in slash_text
 
 
 def test_generate_stores_generation_settings_with_workflow_seed(monkeypatch):
@@ -634,3 +658,83 @@ def test_generate_stores_generation_settings_with_workflow_seed(monkeypatch):
     assert edit_image.generation_settings is not None
     assert edit_image.generation_settings["seed"] == 777888999
     assert submitted_prompts[-1]["53"]["inputs"]["seed"] == 777888999
+
+
+def test_prompt_card_preview_chars_is_160_and_word_boundary():
+    assert PROMPT_CARD_PREVIEW_CHARS == 160
+    words = [f"lantern{i}" for i in range(30)]
+    prompt = " ".join(words)
+    assert len(prompt) > 160
+    card = build_generation_card(
+        ImageCreation(prompt, Models.KREA2_TURBO),
+        positive=prompt,
+        negative="",
+        gen_time=1.0,
+        author_id=1,
+        guild_id=1,
+    )
+    sections = _sections(card)
+    assert len(sections) == 1
+    body = sections[0].children[0].content[2:]
+    assert len(body) <= 160
+    assert body.endswith("…")
+    assert body[:-1].split()[-1] in words
+
+
+def test_strip_prompt_boilerplate_case_insensitive_whole_tag_and_fallback():
+    prompt = (
+        "  ((Masterpiece))., (Best Quality), [ABSURDRES], score_9, score_8_up, "
+        "1girl, two adult women, mature man, solo, "
+        "a girl in a red dress, moonlit street, cherry blossoms, "
+        "Highly Detailed Anime Illustration, official art, mature features"
+    )
+    stripped = strip_prompt_boilerplate(prompt)
+    assert stripped == "a girl in a red dress, moonlit street, cherry blossoms"
+
+    # Whole-tag rule preserves scene tags containing subject words.
+    scene = "one adult woman holding an umbrella, 1boy sitting on a bench"
+    assert strip_prompt_boilerplate(scene) == scene
+
+    # Fallback to original prompt when everything is boilerplate.
+    only_boilerplate = "masterpiece, best quality, 1girl, solo, score_9"
+    assert strip_prompt_boilerplate(only_boilerplate) == only_boilerplate
+
+
+def test_short_prompt_with_boilerplate_shows_toggle_and_expands_to_original():
+    short_prompt = "masterpiece, best quality, 1girl, solo, cozy lantern in a forest"
+    assert len(short_prompt) < PROMPT_CARD_PREVIEW_CHARS
+    card = build_generation_card(
+        ImageCreation(short_prompt, Models.ANIME_WAI_ILLUSTRIOUS),
+        positive="pos",
+        negative="neg",
+        gen_time=1.2,
+        author_id=1,
+        guild_id=1,
+    )
+    toggle_btn = _find_button(card, SHOW_FULL_PROMPT_LABEL)
+    assert toggle_btn is not None
+    prompt_display = _sections(card)[0].children[0]
+    assert prompt_display.content == "> cozy lantern in a forest"
+
+    async def scenario():
+        click_expand = _fake_interaction(user_id=11)
+        await toggle_btn.callback(click_expand)
+        assert prompt_display.content == f"> {short_prompt}"
+        assert toggle_btn.label == SHOW_LESS_PROMPT_LABEL
+
+        click_settings = _fake_interaction(user_id=12)
+        await _find_button(card, "Settings").callback(click_settings)
+        embed = click_settings.response.send_message.await_args.kwargs["embed"]
+        fields = {f.name: f.value for f in embed.fields}
+        assert fields["User Prompt"] == short_prompt
+
+    _run(scenario())
+
+
+def test_header_has_no_style_suffix():
+    for model in Models:
+        style = get_model_card_style(model)
+        header = format_card_header(ImageCreation("a cat", model))
+        assert header.endswith(f"{style.emoji} **{style.display_name}**")
+        assert "· tags" not in header
+        assert "· plain English" not in header

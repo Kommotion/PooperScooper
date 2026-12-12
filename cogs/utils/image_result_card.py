@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 import struct
 from dataclasses import dataclass
 from io import BytesIO
@@ -15,11 +16,10 @@ from cogs.utils.image_model_tips import (
     ModelCardStyle,
     get_model_card_style,
     is_tag_style_model,
-    model_style_label,
 )
 from cogs.utils.image_models import Models
 
-PROMPT_CARD_PREVIEW_CHARS = 300
+PROMPT_CARD_PREVIEW_CHARS = 160
 DISCORD_V2_MAX_COMPONENTS = 40
 DISCORD_V2_MAX_TEXT_CHARS = 4000
 DISCORD_ACTION_ROW_MAX_BUTTONS = 5
@@ -45,6 +45,87 @@ class CardTextPlan:
 
 def _valid_dim(value) -> bool:
     return isinstance(value, int) and not isinstance(value, bool) and value > 0
+
+
+_BOILERPLATE_TAGS: frozenset[str] = frozenset(
+    {
+        "masterpiece",
+        "best quality",
+        "amazing quality",
+        "great quality",
+        "good quality",
+        "normal quality",
+        "high quality",
+        "absurdres",
+        "highres",
+        "very aesthetic",
+        "aesthetic",
+        "highly detailed",
+        "ultra detailed",
+        "extremely detailed",
+        "incredibly detailed",
+        "detailed",
+        "anime",
+        "anime style",
+        "anime illustration",
+        "highly detailed anime illustration",
+        "anime artwork",
+        "official art",
+        "mature features",
+        "solo",
+    }
+)
+
+_SCORE_TAG_RE = re.compile(r"^score_\d+(?:_up)?$")
+_SUBJECT_COUNT_TAG_RE = re.compile(
+    r"^(?:(?:a|one|two|three|four|five|six)\s+|\d+\s*)(?:adult\s+)?"
+    r"(?:woman|women|man|men|girl|girls|boy|boys|person|people)$"
+)
+_ADULT_SUBJECT_TAG_RE = re.compile(r"^(?:adult|mature)\s+(?:woman|women|man|men)$")
+
+
+def _normalize_prompt_tag(tag: str) -> str:
+    s = tag.strip().lower().rstrip(".").strip()
+    while len(s) >= 2 and (
+        (s[0] == "(" and s[-1] == ")")
+        or (s[0] == "[" and s[-1] == "]")
+        or (s[0] == "{" and s[-1] == "}")
+    ):
+        s = s[1:-1].strip()
+    s = s.rstrip(".").strip()
+    return re.sub(r"\s+", " ", s)
+
+
+def _is_boilerplate_tag(normalized_tag: str) -> bool:
+    if not normalized_tag:
+        return True
+    if normalized_tag in _BOILERPLATE_TAGS:
+        return True
+    if _SCORE_TAG_RE.fullmatch(normalized_tag):
+        return True
+    if _SUBJECT_COUNT_TAG_RE.fullmatch(normalized_tag):
+        return True
+    if _ADULT_SUBJECT_TAG_RE.fullmatch(normalized_tag):
+        return True
+    return False
+
+
+def strip_prompt_boilerplate(text: str) -> str:
+    """Strip quality/safety boilerplate comma-tags for collapsed card previews."""
+    raw = (text or "").strip()
+    if not raw:
+        return ""
+    kept: list[str] = []
+    for part in raw.split(","):
+        trimmed = part.strip()
+        if not trimmed:
+            continue
+        if _is_boilerplate_tag(_normalize_prompt_tag(trimmed)):
+            continue
+        kept.append(trimmed)
+    if not kept:
+        return raw
+    return ", ".join(kept)
 
 
 def truncate_on_word_boundary(text: str, max_chars: int) -> str:
@@ -194,8 +275,7 @@ def format_card_header(image, attribution: str | None = None) -> str:
     """Build the card header line with requester/caption semantics and model chip."""
     model = getattr(image, "model", None)
     style = get_model_card_style(model)
-    style_label = model_style_label(model)
-    chip = f"{style.emoji} **{style.display_name} · {style_label}**"
+    chip = f"{style.emoji} **{style.display_name}**"
 
     who = _resolve_who(image, attribution)
     label = getattr(image, "caption_label", "") or ""
@@ -253,7 +333,7 @@ def prepare_card_texts(
     """Compute and budget every ``TextDisplay`` string to stay within Discord's 4000-char limit."""
     header = format_card_header(image, attribution)
     hint = format_tag_hint(getattr(image, "model", None))
-    footer = format_card_footer(seed=seed, width=width, height=height, gen_time=gen_time)
+    footer = ""
 
     # Guard against unexpectedly huge headers/attribution.
     base_fixed = len(hint) + len(footer)
@@ -265,16 +345,15 @@ def prepare_card_texts(
 
     raw_prompt = (user_prompt or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     hide_prompt = _hides_prompt_quote(image) or not raw_prompt
-    is_long_prompt = (not hide_prompt) and len(raw_prompt) > PROMPT_CARD_PREVIEW_CHARS
+    stripped_prompt = "" if hide_prompt else strip_prompt_boilerplate(raw_prompt)
+    is_long_prompt = (not hide_prompt) and (
+        len(raw_prompt) > PROMPT_CARD_PREVIEW_CHARS or stripped_prompt != raw_prompt
+    )
 
     raw_preview = (
         ""
         if hide_prompt
-        else (
-            truncate_on_word_boundary(raw_prompt, PROMPT_CARD_PREVIEW_CHARS)
-            if is_long_prompt
-            else raw_prompt
-        )
+        else truncate_on_word_boundary(stripped_prompt, PROMPT_CARD_PREVIEW_CHARS)
     )
     initial_collapsed = "" if hide_prompt else format_prompt_quote(raw_preview)
 
@@ -296,12 +375,8 @@ def prepare_card_texts(
         has_prompt_toggle = False
     else:
         collapsed_prompt = fit_quoted_prompt(raw_preview, prompt_budget)
-        if is_long_prompt:
-            expanded_prompt = fit_quoted_prompt(raw_prompt, prompt_budget)
-            has_prompt_toggle = expanded_prompt != collapsed_prompt
-        else:
-            expanded_prompt = collapsed_prompt
-            has_prompt_toggle = False
+        expanded_prompt = fit_quoted_prompt(raw_prompt, prompt_budget)
+        has_prompt_toggle = expanded_prompt != collapsed_prompt
 
     return CardTextPlan(
         prefix=prefix,
@@ -350,9 +425,6 @@ def build_card_container(
 
     children.append(ui.Separator())
     children.append(action_row)
-
-    if texts.footer:
-        children.append(ui.TextDisplay(texts.footer))
 
     container = ui.Container(*children, accent_colour=style.accent_color)
     return container, prompt_display
