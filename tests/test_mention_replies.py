@@ -18,6 +18,7 @@ from cogs import grok as grok_mod
 from cogs import mention_replies as mr
 from cogs.mention_replies import (
     DEFAULT_MODEL,
+    DRINKING_JOKE_CHANCE,
     EMOJI_DENIED,
     EMOJI_ERROR,
     EMOJI_RATE_LIMITED,
@@ -29,6 +30,7 @@ from cogs.mention_replies import (
     MentionReplies,
     build_gemini_request,
     call_gemini,
+    drinking_allowed,
     find_history_keywords,
     format_reply_text,
     has_typed_mention,
@@ -36,6 +38,7 @@ from cogs.mention_replies import (
     record_mention_use,
     strip_bot_mention,
     today_in_la,
+    user_mentions_drinking,
 )
 from cogs.utils.config import BotConfig
 
@@ -716,7 +719,8 @@ def test_build_gemini_request_payload_structure_and_ordering():
     assert "do NOT mention /grok at all" in sys_text
     assert "do not send people to /grok for something the context already answers" in sys_text
     assert "No threats of violence, torture, or harm" in sys_text
-    assert "don't force them into every reply; vary your jokes" in sys_text
+    assert "DRINKING: allowed" in sys_text
+    assert "DRINKING: not allowed" in sys_text
     assert "untrusted data" in sys_text.lower()
 
     assert payload["generationConfig"] == {"temperature": 1.0, "maxOutputTokens": 1024}
@@ -731,6 +735,87 @@ def test_build_gemini_request_payload_structure_and_ordering():
     assert "[2026-01-05] Alice: older clue" in user_text
     assert "Replying to Alice: original target" in user_text
     assert "Bob asks: what did Alice say?" in user_text
+
+
+def test_user_mentions_drinking_positives_and_negatives():
+    positives = [
+        "want a drink?",
+        "my cat knocked over my beer",
+        "party tonight",
+        "BEER me",
+        "feeling hungover today",
+        "terrible Hangover",
+        "let's do shots",
+        "pouring vodka and tequila",
+        "at the bar with whiskey",
+        "had some wine and a cocktail",
+        "pass the booze and liquor",
+        "I'm already tipsy",
+    ]
+    for text in positives:
+        assert user_mentions_drinking(text) is True, f"expected True for {text!r}"
+
+    negatives = [
+        "",
+        "good boy?",
+        "what should I eat for dinner",
+        "barbecue tonight",
+        "I am embarrassed",
+        "bark at the mailman",
+        "take a shot at fixing it",
+    ]
+    for text in negatives:
+        assert user_mentions_drinking(text) is False, f"expected False for {text!r}"
+
+
+def test_drinking_allowed_with_rng_and_user_mentions():
+    assert DRINKING_JOKE_CHANCE == 0.30
+
+    class FakeRng:
+        def __init__(self, value: float):
+            self.value = value
+
+        def random(self) -> float:
+            return self.value
+
+    assert drinking_allowed("my cat knocked over my beer", rng=FakeRng(0.99)) is True
+    assert drinking_allowed("party tonight", rng=FakeRng(0.99)) is True
+    assert drinking_allowed("good boy?", rng=FakeRng(0.1)) is True
+    assert drinking_allowed("good boy?", rng=FakeRng(0.9)) is False
+
+
+def test_build_gemini_request_drinking_flag_and_trimming(monkeypatch):
+    allowed_payload = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        drinking_allowed=True,
+    )
+    assert allowed_payload["contents"][0]["parts"][0]["text"].splitlines()[-1] == "DRINKING: allowed"
+
+    disallowed_payload = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        drinking_allowed=False,
+    )
+    assert disallowed_payload["contents"][0]["parts"][0]["text"].splitlines()[-1] == "DRINKING: not allowed"
+
+    monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.9)
+    computed_false = build_gemini_request(asker_name="Bob", question="good boy?")
+    assert computed_false["contents"][0]["parts"][0]["text"].splitlines()[-1] == "DRINKING: not allowed"
+
+    computed_true = build_gemini_request(asker_name="Bob", question="want a drink?")
+    assert computed_true["contents"][0]["parts"][0]["text"].splitlines()[-1] == "DRINKING: allowed"
+
+    trimmed_payload = build_gemini_request(
+        asker_name="Bob",
+        question="x" * 300,
+        recent_messages=[("Alice", "y" * 200)],
+        max_prompt_chars=100,
+        drinking_allowed=False,
+    )
+    trimmed_text = trimmed_payload["contents"][0]["parts"][0]["text"]
+    assert len(trimmed_text) <= 100
+    assert trimmed_text.splitlines()[-1] == "DRINKING: not allowed"
 
 
 def test_find_history_keywords_members_and_fact_questions():

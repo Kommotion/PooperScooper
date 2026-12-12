@@ -12,6 +12,7 @@ import asyncio
 import json
 import logging
 import os
+import random
 import re
 import time
 from collections.abc import Iterable, Sequence
@@ -50,6 +51,7 @@ HISTORY_SNIPPET_MAX_CHARS = 250
 PROMPT_MAX_CHARS = 6000
 MAX_MEMBER_KEYWORD_CHECKS = 500
 MAX_FACT_KEYWORDS = 5
+DRINKING_JOKE_CHANCE = 0.30
 
 EMOJI_DENIED = "🚫"
 EMOJI_RATE_LIMITED = "⏳"
@@ -64,7 +66,12 @@ SYSTEM_INSTRUCTION = (
     "You are a proud alcoholic, just like the Menaces to Sobriety server: drinking jokes, hangovers, "
     "beer and booze references, and playfully peer-pressuring people to have a drink are welcome, "
     "but never encourage dangerous drinking like drunk driving. "
-    "Drinking jokes are part of your personality but don't force them into every reply; vary your jokes. "
+    "Alcohol is only allowed in your reply when the final instruction line says DRINKING: allowed, "
+    "or when the user's own message mentions drinks, beer, booze, alcohol, a hangover, or the party. "
+    "When the final instruction line says DRINKING: not allowed, do not mention alcohol, beer, booze, "
+    "drinks, drinking, bars, hangovers, or being drunk at all; roast using other material instead: "
+    "the person's message and the chat context, dog behavior (sniffing, chewing, shedding, chasing, "
+    "squirrels, the mailman, eating poop), your hatred of cats, and laziness. "
     "Never joke about race, ethnicity, religion, nationality, gender, sexuality, disability, or other "
     "protected traits, and never use slurs—roast people for their choices and behavior instead. "
     "No threats of violence, torture, or harm, including jokey ones. Insults and roasts are fine. "
@@ -92,6 +99,18 @@ _QUESTION_WORD_RE = re.compile(
 )
 _POSSESSIVE_NOUN_RE = re.compile(r"\b[a-zA-Z]{2,}'s\s+[a-zA-Z]{2,}\b")
 _WORD_TOKEN_RE = re.compile(r"[a-zA-Z0-9]+(?:'[a-zA-Z]+)?")
+_DRINKING_MENTION_RE = re.compile(
+    r"\b(?:"
+    r"drinks?|drinking|drunk(?:en)?|drinker|"
+    r"beers?|booz(?:e|ing|y)|alcohol(?:ic)?|"
+    r"wines?|vodka|whiske?y|tequila|rum|gin|bourbon|scotch|brandy|"
+    r"shots|hangovers?|hungover|"
+    r"bars?|bartender|"
+    r"part(?:y|ies|ying)|"
+    r"tipsy|cocktails?|liquor|margaritas?|brewskis?|pints?"
+    r")\b",
+    re.IGNORECASE,
+)
 
 _STOPWORDS = frozenset({
     "about", "actually", "after", "again", "against", "almost", "already", "also",
@@ -143,6 +162,21 @@ def strip_bot_mention(content: str, bot_id: int | None) -> str:
         bot_id_int = int(bot_id)
         text = text.replace(f"<@!{bot_id_int}>", " ").replace(f"<@{bot_id_int}>", " ")
     return " ".join(text.split())
+
+
+def user_mentions_drinking(text: str) -> bool:
+    """Return True when text mentions alcohol, drinking, hangovers, bars, or partying."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(_DRINKING_MENTION_RE.search(text))
+
+
+def drinking_allowed(question: str, rng: Any = None) -> bool:
+    """Allow drinking jokes if the user mentions drinking, else with DRINKING_JOKE_CHANCE."""
+    if user_mentions_drinking(question):
+        return True
+    source = random if rng is None else rng
+    return source.random() < DRINKING_JOKE_CHANCE
 
 
 def today_in_la(now: datetime | None = None) -> str:
@@ -410,11 +444,17 @@ def build_gemini_request(
     replied_to: tuple[str, str] | None = None,
     history_snippets: Sequence[tuple[str, str, str]] = (),
     max_prompt_chars: int = PROMPT_MAX_CHARS,
+    drinking_allowed: bool | None = None,
 ) -> dict[str, Any]:
     """Build the Gemini generateContent JSON request payload."""
     cleaned_question = strip_bot_mention(question, bot_id) if bot_id is not None else " ".join((question or "").split())
     question_body = _truncate_text(cleaned_question, 1000) if cleaned_question else "(just tagged you)"
     safe_asker = " ".join((asker_name or "Someone").split()) or "Someone"
+    allow_drinking = (
+        globals()["drinking_allowed"](cleaned_question)
+        if drinking_allowed is None
+        else bool(drinking_allowed)
+    )
 
     footer_lines: list[str] = []
     if replied_to is not None:
@@ -443,7 +483,10 @@ def build_gemini_request(
         label = (date_str or "").strip() or "unknown"
         snippet_lines.append(f"[{label}] {name}: {body}")
 
-    prompt_text = _assemble_prompt(recent_lines, snippet_lines, footer, max_prompt_chars)
+    drinking_line = "DRINKING: allowed" if allow_drinking else "DRINKING: not allowed"
+    prompt_budget = max(0, max_prompt_chars - len(drinking_line) - 1)
+    body = _assemble_prompt(recent_lines, snippet_lines, footer, prompt_budget)
+    prompt_text = f"{body}\n{drinking_line}" if body else drinking_line
 
     return {
         "systemInstruction": {
@@ -909,6 +952,7 @@ class MentionReplies(commands.Cog):
                 recent_messages=recent,
                 replied_to=replied_to,
                 history_snippets=history_snippets,
+                drinking_allowed=drinking_allowed(cleaned_question),
             )
             session = self._get_session()
             raw_reply = await call_gemini(
