@@ -124,6 +124,7 @@ class BotConfig(BaseModel):
     grok_webhook_key_header: str = ""
     gemini_api_key: SecretStr = SecretStr("")
     gemini_mention_model: str = ""
+    gemini_mention_daily_limit: int = 100
     error_webhook_url: str = ""
     error_webhook_key: SecretStr = SecretStr("")
     error_webhook_key_header: str = ""
@@ -146,6 +147,7 @@ class BotConfig(BaseModel):
                 "grok_webhook_key_header",
                 "gemini_api_key",
                 "gemini_mention_model",
+                "gemini_mention_daily_limit",
                 "error_webhook_url",
                 "error_webhook_key",
                 "error_webhook_key_header",

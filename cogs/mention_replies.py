@@ -2,8 +2,9 @@
 
 Responds only to explicit typed mentions (<@bot_id> / <@!bot_id>) in guilds.
 The owner can trigger it anywhere with no cap or cooldown. In Menaces to
-Sobriety, members with any Menace role get five successful replies per day
-(resetting at midnight America/Los_Angeles) with an 8-second cooldown.
+Sobriety, members with any Menace role share a daily pool of successful replies
+(default 100, resetting at midnight America/Los_Angeles) with an 8-second
+per-user cooldown.
 """
 
 from __future__ import annotations
@@ -36,7 +37,7 @@ DEFAULT_MODEL = "gemini-3.5-flash-lite"
 GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta/models"
 GEMINI_TIMEOUT_SECONDS = 10
 
-MENTION_DAILY_LIMIT = 5
+MENTION_DAILY_POOL_LIMIT = 100
 MENTION_COOLDOWN_SECONDS = 8.0
 MENTION_USAGE_PATH = DATA_DIR / "mention_usage.json"
 LA_TZ = ZoneInfo("America/Los_Angeles")
@@ -54,8 +55,15 @@ MAX_FACT_KEYWORDS = 5
 DRINKING_JOKE_CHANCE = 0.30
 
 EMOJI_DENIED = "🚫"
-EMOJI_RATE_LIMITED = "⏳"
 EMOJI_ERROR = "💤"
+
+POOL_EXHAUSTED_LINES = (
+    "I've barked myself hoarse and I'm going to sleep. Try again after midnight, you needy gremlins.",
+    "That's all the talking I've got in me today. Curling up on the rug now, bother me tomorrow.",
+    "Out of woofs for today. I'm passing out on the couch, come back after midnight.",
+    "My voice is gone and so is my patience. Going to sleep, try me again tomorrow.",
+    "Done for today. I'm tired, I'm cranky, and I'm going to bed. Catch me after midnight.",
+)
 
 SYSTEM_INSTRUCTION = (
     "You are PooperScooper, a German shepherd Discord bot: a good boy who turned into a menace. "
@@ -179,6 +187,12 @@ def drinking_allowed(question: str, rng: Any = None) -> bool:
     return source.random() < DRINKING_JOKE_CHANCE
 
 
+def pick_exhausted_line(rng: Any = None) -> str:
+    """Pick a random static line to send when the daily reply pool is exhausted."""
+    source = random if rng is None else rng
+    return source.choice(POOL_EXHAUSTED_LINES)
+
+
 def today_in_la(now: datetime | None = None) -> str:
     """Return the YYYY-MM-DD calendar date in America/Los_Angeles."""
     if now is None:
@@ -194,49 +208,63 @@ def _usage_store(path: Path | None = None) -> LockedJsonFile:
     return LockedJsonFile(path or MENTION_USAGE_PATH, default=dict, indent=2)
 
 
-def _normalize_usage(data: object) -> dict[str, dict[str, object]]:
+def _empty_pool_state(today: str = "") -> dict[str, object]:
+    return {"date": today, "count": 0, "notified": []}
+
+
+def _normalize_usage(data: object) -> dict[str, object]:
     if not isinstance(data, dict):
-        return {}
-    cleaned: dict[str, dict[str, object]] = {}
-    for key, value in data.items():
-        if isinstance(key, bool):
-            continue
+        return _empty_pool_state()
+    day = data.get("date")
+    if not isinstance(day, str):
+        return _empty_pool_state()
+    try:
+        date.fromisoformat(day)
+    except ValueError:
+        return _empty_pool_state()
+
+    raw_count = data.get("count", 0)
+    if isinstance(raw_count, bool):
+        count = 0
+    else:
         try:
-            user_id = int(key)
+            count = max(0, int(raw_count))
         except (TypeError, ValueError):
-            continue
-        if not isinstance(value, dict):
-            continue
-        day = value.get("day")
-        count = value.get("count")
-        if not isinstance(day, str) or isinstance(count, bool):
-            continue
-        try:
-            date.fromisoformat(day)
-            count_int = int(count)
-        except (TypeError, ValueError):
-            continue
-        if count_int > 0:
-            cleaned[str(user_id)] = {"day": day, "count": count_int}
-    return cleaned
+            count = 0
+
+    notified: list[str] = []
+    seen: set[str] = set()
+    raw_notified = data.get("notified")
+    if isinstance(raw_notified, list):
+        for item in raw_notified:
+            if isinstance(item, bool):
+                continue
+            try:
+                uid = str(int(item))
+            except (TypeError, ValueError):
+                continue
+            if uid not in seen:
+                seen.add(uid)
+                notified.append(uid)
+
+    return {"date": day, "count": count, "notified": notified}
 
 
-def _prune_usage(
-    users: dict[str, dict[str, object]],
-    today: str,
-) -> dict[str, dict[str, object]]:
+def _prune_usage(state: dict[str, object], today: str) -> dict[str, object]:
+    if state.get("date") != today:
+        return _empty_pool_state(today)
     return {
-        key: {"day": today, "count": int(entry["count"])}
-        for key, entry in users.items()
-        if entry.get("day") == today and int(entry.get("count", 0)) > 0
+        "date": today,
+        "count": int(state.get("count", 0)),
+        "notified": list(state.get("notified", [])),
     }
 
 
-def _save_usage(path: Path, users: dict[str, dict[str, object]]) -> None:
+def _save_usage(path: Path, state: dict[str, object]) -> None:
     """Atomic UTF-8 replace without BOM, used when the normal JSON reader cannot open the file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     tmp = path.with_suffix(path.suffix + ".tmp")
-    payload = json.dumps(users, indent=2)
+    payload = json.dumps(state, indent=2)
     if not payload.endswith("\n"):
         payload += "\n"
     try:
@@ -253,7 +281,7 @@ def _save_usage(path: Path, users: dict[str, dict[str, object]]) -> None:
         raise
 
 
-def _mutate_usage(mutator, path: Path | None = None) -> dict[str, dict[str, object]]:
+def _mutate_usage(mutator, path: Path | None = None) -> dict[str, object]:
     store = _usage_store(path)
     try:
         store.path.parent.mkdir(parents=True, exist_ok=True)
@@ -263,44 +291,81 @@ def _mutate_usage(mutator, path: Path | None = None) -> dict[str, dict[str, obje
         raise
     except (UnicodeError, OSError, json.JSONDecodeError) as exc:
         log.warning("Mention usage file %s is unusable (%s); starting empty.", store.path, exc)
-        users = mutator({})
+        state = mutator(_empty_pool_state())
         try:
-            _save_usage(store.path, users)
+            _save_usage(store.path, state)
         except OSError as write_exc:
             log.warning("Couldn't rewrite mention usage file %s: %s", store.path, write_exc)
-        return users
+        return state
 
 
-def mention_uses_today(
-    user_id: int,
+def pool_uses_today(
     now: datetime | None = None,
     path: Path | None = None,
 ) -> int:
-    """Prune entries from previous LA days and return today's count for user_id."""
+    """Reset the pool if the stored date is not today (LA) and return today's count."""
     day = today_in_la(now)
-    users = _mutate_usage(lambda data: _prune_usage(data, day), path)
-    entry = users.get(str(int(user_id)))
-    return int(entry["count"]) if entry is not None else 0
+    state = _mutate_usage(lambda data: _prune_usage(data, day), path)
+    return int(state["count"])
 
 
-def record_mention_use(
-    user_id: int,
+def record_pool_use(
     now: datetime | None = None,
     path: Path | None = None,
 ) -> int:
-    """Increment today's count for user_id and prune entries from previous LA days."""
+    """Increment today's shared pool count, resetting if the stored date is not today (LA)."""
     day = today_in_la(now)
 
-    def mutate(users: dict[str, dict[str, object]]) -> dict[str, dict[str, object]]:
-        pruned = _prune_usage(users, day)
-        key = str(int(user_id))
-        current = pruned.get(key)
-        count = int(current["count"]) + 1 if current is not None else 1
-        pruned[key] = {"day": day, "count": count}
-        return pruned
+    def mutate(data: dict[str, object]) -> dict[str, object]:
+        state = _prune_usage(data, day)
+        state["count"] = int(state["count"]) + 1
+        return state
 
     updated = _mutate_usage(mutate, path)
-    return int(updated[str(int(user_id))]["count"])
+    return int(updated["count"])
+
+
+def claim_exhausted_notice(
+    user_id: int,
+    now: datetime | None = None,
+    path: Path | None = None,
+) -> bool:
+    """Atomically check and mark user_id as notified for today; True if newly marked."""
+    day = today_in_la(now)
+    key = str(int(user_id))
+    claimed = False
+
+    def mutate(data: dict[str, object]) -> dict[str, object]:
+        nonlocal claimed
+        state = _prune_usage(data, day)
+        notified = list(state["notified"])
+        if key in notified:
+            claimed = False
+            return state
+        notified.append(key)
+        state["notified"] = notified
+        claimed = True
+        return state
+
+    _mutate_usage(mutate, path)
+    return claimed
+
+
+def release_exhausted_notice(
+    user_id: int,
+    now: datetime | None = None,
+    path: Path | None = None,
+) -> None:
+    """Remove user_id from today's notified list when sending the exhausted notice fails."""
+    day = today_in_la(now)
+    key = str(int(user_id))
+
+    def mutate(data: dict[str, object]) -> dict[str, object]:
+        state = _prune_usage(data, day)
+        state["notified"] = [uid for uid in state["notified"] if uid != key]
+        return state
+
+    _mutate_usage(mutate, path)
 
 
 def _contains_term(text_cf: str, term_cf: str) -> bool:
@@ -805,11 +870,16 @@ async def _safe_react(message: discord.Message, emoji: str) -> None:
         log.debug("Failed to add %s reaction (%s).", emoji, type(exc).__name__)
 
 
-def _read_gemini_settings() -> tuple[str, str]:
+def _read_gemini_settings() -> tuple[str, str, int]:
     cfg = load_config()
     api_key = cfg.gemini_api_key.get_secret_value().strip()
     model = (cfg.gemini_mention_model or "").strip() or DEFAULT_MODEL
-    return api_key, model
+    raw_limit = getattr(cfg, "gemini_mention_daily_limit", MENTION_DAILY_POOL_LIMIT)
+    if isinstance(raw_limit, bool) or not isinstance(raw_limit, int) or raw_limit <= 0:
+        daily_limit = MENTION_DAILY_POOL_LIMIT
+    else:
+        daily_limit = raw_limit
+    return api_key, model, daily_limit
 
 
 class MentionReplies(commands.Cog):
@@ -832,12 +902,12 @@ class MentionReplies(commands.Cog):
         if session is not None and not session.closed:
             await session.close()
 
-    async def _load_gemini_settings(self) -> tuple[str, str]:
+    async def _load_gemini_settings(self) -> tuple[str, str, int]:
         try:
             return await asyncio.to_thread(_read_gemini_settings)
         except Exception as exc:
             log.debug("Could not load Gemini config (%s).", type(exc).__name__)
-            return "", DEFAULT_MODEL
+            return "", DEFAULT_MODEL, MENTION_DAILY_POOL_LIMIT
 
     async def _is_owner(self, author: object) -> bool:
         try:
@@ -900,7 +970,7 @@ class MentionReplies(commands.Cog):
         if not has_typed_mention(content, bot_user.id):
             return
 
-        api_key, model = await self._load_gemini_settings()
+        api_key, model, daily_limit = await self._load_gemini_settings()
         if not api_key:
             if not self._logged_missing_key:
                 self._logged_missing_key = True
@@ -923,13 +993,28 @@ class MentionReplies(commands.Cog):
             self._mark_cooldown(user_id, now_mono)
 
             try:
-                uses = await asyncio.to_thread(mention_uses_today, user_id, now)
+                uses = await asyncio.to_thread(pool_uses_today, now)
             except TimeoutError as exc:
                 log.warning("Mention usage lock timed out: %s", exc)
                 await _safe_react(message, EMOJI_ERROR)
                 return
-            if uses >= MENTION_DAILY_LIMIT:
-                await _safe_react(message, EMOJI_RATE_LIMITED)
+            if uses >= daily_limit:
+                try:
+                    should_notify = await asyncio.to_thread(claim_exhausted_notice, user_id, now)
+                except TimeoutError as exc:
+                    log.warning("Mention usage lock timed out: %s", exc)
+                    await _safe_react(message, EMOJI_ERROR)
+                    return
+                if not should_notify:
+                    await _safe_react(message, EMOJI_ERROR)
+                    return
+                sent_notice = await self._send_reply(message, pick_exhausted_line())
+                if not sent_notice:
+                    try:
+                        await asyncio.to_thread(release_exhausted_notice, user_id, now)
+                    except Exception as exc:
+                        log.warning("Failed to release exhausted notice: %s", exc)
+                    await _safe_react(message, EMOJI_ERROR)
                 return
 
         reply_text: str | None = None
@@ -976,7 +1061,7 @@ class MentionReplies(commands.Cog):
 
         if not is_owner:
             try:
-                await asyncio.to_thread(record_mention_use, int(author.id), self._current_time())
+                await asyncio.to_thread(record_pool_use, self._current_time())
             except Exception as exc:
                 log.warning("Failed to record mention reply usage: %s", exc)
 

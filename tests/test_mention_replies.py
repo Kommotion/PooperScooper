@@ -21,21 +21,23 @@ from cogs.mention_replies import (
     DRINKING_JOKE_CHANCE,
     EMOJI_DENIED,
     EMOJI_ERROR,
-    EMOJI_RATE_LIMITED,
     MAX_REPLY_CHARS,
     MENACE_ROLE_IDS,
     MENTION_COOLDOWN_SECONDS,
-    MENTION_DAILY_LIMIT,
+    MENTION_DAILY_POOL_LIMIT,
     MTS_GUILD_ID,
+    POOL_EXHAUSTED_LINES,
     MentionReplies,
     build_gemini_request,
     call_gemini,
+    claim_exhausted_notice,
     drinking_allowed,
     find_history_keywords,
     format_reply_text,
     has_typed_mention,
-    mention_uses_today,
-    record_mention_use,
+    pick_exhausted_line,
+    pool_uses_today,
+    record_pool_use,
     strip_bot_mention,
     today_in_la,
     user_mentions_drinking,
@@ -283,17 +285,21 @@ def test_bot_config_gemini_fields_and_credentials_exclusion():
     default_cfg = BotConfig.model_validate({"token": "tok", "client_id": "123"})
     assert default_cfg.gemini_api_key.get_secret_value() == ""
     assert default_cfg.gemini_mention_model == ""
+    assert default_cfg.gemini_mention_daily_limit == 100
 
     configured = _config(
         gemini_api_key="super-secret-gemini-key",
         gemini_mention_model="gemini-2.5-flash",
+        gemini_mention_daily_limit=25,
     )
     assert configured.gemini_api_key.get_secret_value() == "super-secret-gemini-key"
     assert configured.gemini_mention_model == "gemini-2.5-flash"
+    assert configured.gemini_mention_daily_limit == 25
 
     creds = configured.to_credentials_dict()
     assert "gemini_api_key" not in creds
     assert "gemini_mention_model" not in creds
+    assert "gemini_mention_daily_limit" not in creds
     assert "super-secret-gemini-key" not in json.dumps(creds)
 
 
@@ -311,16 +317,17 @@ def test_default_model_is_flash_lite_and_config_overrides(monkeypatch):
 
         async with _managed_cog(is_owner=True) as cog:
             _use_config(monkeypatch, _config(gemini_mention_model=""))
-            _, default_model = await cog._load_gemini_settings()
+            _, default_model, default_limit = await cog._load_gemini_settings()
             assert default_model == "gemini-3.5-flash-lite"
+            assert default_limit == MENTION_DAILY_POOL_LIMIT == 100
             await cog.on_message(_fake_message(message_id=101))
 
             _use_config(monkeypatch, _config(gemini_mention_model="   "))
-            _, blank_model = await cog._load_gemini_settings()
+            _, blank_model, _ = await cog._load_gemini_settings()
             assert blank_model == "gemini-3.5-flash-lite"
 
             _use_config(monkeypatch, _config(gemini_mention_model="  gemini-2.5-flash  "))
-            _, override_model = await cog._load_gemini_settings()
+            _, override_model, _ = await cog._load_gemini_settings()
             assert override_model == "gemini-2.5-flash"
             await cog.on_message(_fake_message(message_id=102))
 
@@ -491,12 +498,50 @@ def test_access_control_owner_menace_and_denied(monkeypatch):
     asyncio.run(scenario())
 
 
+def test_daily_limit_config_override_and_invalid_fallbacks(monkeypatch):
+    assert MENTION_DAILY_POOL_LIMIT == 100
+
+    _use_config(monkeypatch, _config(gemini_mention_daily_limit=42))
+    assert mr._read_gemini_settings()[2] == 42
+
+    for bad_value in (0, -5, True, False, "not-an-int", None):
+        fake_cfg = SimpleNamespace(
+            gemini_api_key=SimpleNamespace(get_secret_value=lambda: TEST_GEMINI_KEY),
+            gemini_mention_model="",
+            gemini_mention_daily_limit=bad_value,
+        )
+        monkeypatch.setattr("cogs.mention_replies.load_config", lambda cfg=fake_cfg: cfg)
+        assert mr._read_gemini_settings()[2] == MENTION_DAILY_POOL_LIMIT
+
+    missing_field_cfg = SimpleNamespace(
+        gemini_api_key=SimpleNamespace(get_secret_value=lambda: TEST_GEMINI_KEY),
+        gemini_mention_model="",
+    )
+    monkeypatch.setattr("cogs.mention_replies.load_config", lambda: missing_field_cfg)
+    assert mr._read_gemini_settings()[2] == MENTION_DAILY_POOL_LIMIT
+
+
+def test_pick_exhausted_line_uses_rng_choice():
+    assert len(POOL_EXHAUSTED_LINES) == 5
+    seen_choices = []
+
+    class FakeRng:
+        def choice(self, seq):
+            seen_choices.append(seq)
+            return seq[2]
+
+    picked = pick_exhausted_line(FakeRng())
+    assert seen_choices == [POOL_EXHAUSTED_LINES]
+    assert picked == POOL_EXHAUSTED_LINES[2]
+    assert pick_exhausted_line() in POOL_EXHAUSTED_LINES
+
+
 # ---------------------------------------------------------------------------
-# Daily cap, failures not counted, cooldown, LA midnight & DST reset
+# Shared daily pool, exhausted notices, cooldown, LA midnight & DST reset
 # ---------------------------------------------------------------------------
 
 
-def test_daily_cap_five_allowed_sixth_reacts_hourglass_and_owner_unlimited(monkeypatch):
+def test_shared_pool_across_users_exhaustion_static_lines_and_owner_unlimited(monkeypatch):
     async def scenario():
         _use_config(monkeypatch, _config())
         gemini_mock = AsyncMock(return_value="Good boy comeback.")
@@ -505,37 +550,122 @@ def test_daily_cap_five_allowed_sixth_reacts_hourglass_and_owner_unlimited(monke
         clock = [100.0]
         monkeypatch.setattr("cogs.mention_replies.time.monotonic", lambda: clock[0])
 
-        async with _managed_cog(is_owner=False) as cog:
-            member = _fake_author(user_id=501, roles=[_role(next(iter(MENACE_ROLE_IDS)))])
+        menace_role = _role(next(iter(MENACE_ROLE_IDS)))
+        users = [_fake_author(user_id=500 + idx, display_name=f"User{idx}", roles=[menace_role]) for idx in range(5)]
 
-            for i in range(MENTION_DAILY_LIMIT):
+        async with _managed_cog(is_owner=False) as cog:
+            for i in range(MENTION_DAILY_POOL_LIMIT):
                 clock[0] += MENTION_COOLDOWN_SECONDS + 1.0
-                msg = _fake_message(author=member, message_id=1000 + i)
+                msg = _fake_message(author=users[i % len(users)], message_id=1000 + i)
                 await cog.on_message(msg)
                 msg.reply.assert_awaited_once()
                 msg.add_reaction.assert_not_awaited()
 
-            assert gemini_mock.await_count == MENTION_DAILY_LIMIT
+            assert gemini_mock.await_count == MENTION_DAILY_POOL_LIMIT
+            assert pool_uses_today() == MENTION_DAILY_POOL_LIMIT
 
-            # 6th attempt after cooldown -> ⏳ and Gemini NOT called.
+            # Pool is now exhausted: user 0 gets one static line (no Gemini, no typing), then 💤.
             clock[0] += MENTION_COOLDOWN_SECONDS + 1.0
-            sixth = _fake_message(author=member, message_id=2000)
-            await cog.on_message(sixth)
-            sixth.add_reaction.assert_awaited_once_with(EMOJI_RATE_LIMITED)
-            sixth.reply.assert_not_awaited()
-            assert gemini_mock.await_count == MENTION_DAILY_LIMIT
+            first_exhausted = _fake_message(author=users[0], message_id=2000)
+            await cog.on_message(first_exhausted)
+            assert gemini_mock.await_count == MENTION_DAILY_POOL_LIMIT
+            assert first_exhausted.channel._typing_cm.entered == 0
+            first_exhausted.reply.assert_awaited_once()
+            reply_args = first_exhausted.reply.await_args
+            assert reply_args.args[0] in POOL_EXHAUSTED_LINES
+            assert reply_args.kwargs["mention_author"] is False
+            allowed = reply_args.kwargs["allowed_mentions"]
+            assert isinstance(allowed, discord.AllowedMentions)
+            assert allowed.everyone is False
+            assert allowed.users is False
+            assert allowed.roles is False
+            assert allowed.replied_user is False
+            first_exhausted.add_reaction.assert_not_awaited()
+            assert pool_uses_today() == MENTION_DAILY_POOL_LIMIT
 
-        # Owner has no cap and no cooldown.
+            clock[0] += MENTION_COOLDOWN_SECONDS + 1.0
+            second_exhausted = _fake_message(author=users[0], message_id=2001)
+            await cog.on_message(second_exhausted)
+            second_exhausted.reply.assert_not_awaited()
+            second_exhausted.add_reaction.assert_awaited_once_with(EMOJI_ERROR)
+            assert second_exhausted.channel._typing_cm.entered == 0
+            assert gemini_mock.await_count == MENTION_DAILY_POOL_LIMIT
+
+            # A different user still gets the static line once, then 💤.
+            clock[0] += MENTION_COOLDOWN_SECONDS + 1.0
+            other_first = _fake_message(author=users[1], message_id=2002)
+            await cog.on_message(other_first)
+            other_first.reply.assert_awaited_once()
+            assert other_first.reply.await_args.args[0] in POOL_EXHAUSTED_LINES
+            other_first.add_reaction.assert_not_awaited()
+
+            clock[0] += MENTION_COOLDOWN_SECONDS + 1.0
+            other_second = _fake_message(author=users[1], message_id=2003)
+            await cog.on_message(other_second)
+            other_second.reply.assert_not_awaited()
+            other_second.add_reaction.assert_awaited_once_with(EMOJI_ERROR)
+            assert pool_uses_today() == MENTION_DAILY_POOL_LIMIT
+
+        # Owner has no pool cap, does not increment the pool, and never gets the static line.
         async with _managed_cog(is_owner=True) as owner_cog:
-            owner = _fake_author(user_id=501, roles=[])
+            owner = _fake_author(user_id=1, roles=[])
             gemini_mock.reset_mock()
-            for i in range(MENTION_DAILY_LIMIT + 2):
+            for i in range(3):
                 msg = _fake_message(author=owner, message_id=3000 + i)
                 await owner_cog.on_message(msg)
                 msg.reply.assert_awaited_once()
-            assert gemini_mock.await_count == MENTION_DAILY_LIMIT + 2
+                assert msg.reply.await_args.args[0] == "Good boy comeback."
+            assert gemini_mock.await_count == 3
+            assert pool_uses_today() == MENTION_DAILY_POOL_LIMIT
 
     asyncio.run(scenario())
+
+
+def test_configured_daily_limit_caps_pool_and_failed_notice_is_not_marked(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config(gemini_mention_daily_limit=2))
+        gemini_mock = AsyncMock(return_value="Woof!")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        clock = [100.0]
+        monkeypatch.setattr("cogs.mention_replies.time.monotonic", lambda: clock[0])
+
+        menace_role = _role(next(iter(MENACE_ROLE_IDS)))
+        user_a = _fake_author(user_id=401, roles=[menace_role])
+        user_b = _fake_author(user_id=402, roles=[menace_role])
+
+        async with _managed_cog(is_owner=False) as cog:
+            await cog.on_message(_fake_message(author=user_a, message_id=4101))
+            await cog.on_message(_fake_message(author=user_b, message_id=4102))
+            assert gemini_mock.await_count == 2
+            assert pool_uses_today() == 2
+
+            # Sending the static line fails -> 💤 reaction and user is NOT marked notified.
+            clock[0] += MENTION_COOLDOWN_SECONDS + 1.0
+            fail_msg = _fake_message(author=user_a, message_id=4103)
+            fail_msg.reply.side_effect = _http_error(500)
+            fail_msg.channel.send.side_effect = _http_error(500)
+            await cog.on_message(fail_msg)
+            fail_msg.add_reaction.assert_awaited_once_with(EMOJI_ERROR)
+
+            # Next attempt for the same user still gets the static line once.
+            clock[0] += MENTION_COOLDOWN_SECONDS + 1.0
+            retry_msg = _fake_message(author=user_a, message_id=4104)
+            await cog.on_message(retry_msg)
+            retry_msg.reply.assert_awaited_once()
+            assert retry_msg.reply.await_args.args[0] in POOL_EXHAUSTED_LINES
+            assert gemini_mock.await_count == 2
+
+    asyncio.run(scenario())
+
+
+def test_claim_exhausted_notice_is_atomic_across_concurrent_calls():
+    now = datetime(2026, 6, 15, 12, 0, tzinfo=LA_TZ)
+    assert claim_exhausted_notice(555, now=now) is True
+    assert claim_exhausted_notice(555, now=now) is False
+    assert claim_exhausted_notice(556, now=now) is True
+    stored = json.loads(mr.MENTION_USAGE_PATH.read_text(encoding="utf-8"))
+    assert stored == {"date": "2026-06-15", "count": 0, "notified": ["555", "556"]}
 
 
 def test_gemini_failure_reacts_zzz_and_does_not_count(monkeypatch):
@@ -552,7 +682,7 @@ def test_gemini_failure_reacts_zzz_and_does_not_count(monkeypatch):
             msg.add_reaction.assert_awaited_once_with(EMOJI_ERROR)
             msg.reply.assert_not_awaited()
             msg.channel.send.assert_not_awaited()
-            assert mention_uses_today(601) == 0
+            assert pool_uses_today() == 0
 
     asyncio.run(scenario())
 
@@ -580,7 +710,7 @@ def test_cooldown_silently_ignores_within_window_and_allows_after(monkeypatch):
             second.reply.assert_not_awaited()
             second.add_reaction.assert_not_awaited()
             assert gemini_mock.await_count == 1
-            assert mention_uses_today(701) == 1
+            assert pool_uses_today() == 1
 
             # After 8s total -> allowed again.
             clock[0] += 5.1
@@ -588,7 +718,7 @@ def test_cooldown_silently_ignores_within_window_and_allows_after(monkeypatch):
             await cog.on_message(third)
             third.reply.assert_awaited_once()
             assert gemini_mock.await_count == 2
-            assert mention_uses_today(701) == 2
+            assert pool_uses_today() == 2
 
     asyncio.run(scenario())
 
@@ -603,39 +733,41 @@ def test_la_midnight_reset_pruning_and_dst_boundaries():
     assert today_in_la(early_next_pt) == "2026-01-16"
 
     for _ in range(5):
-        record_mention_use(10, now=late_pt, path=path)
-    record_mention_use(20, now=late_pt, path=path)
-    assert mention_uses_today(10, now=late_pt, path=path) == 5
+        record_pool_use(now=late_pt, path=path)
+    assert claim_exhausted_notice(10, now=late_pt, path=path) is True
+    assert pool_uses_today(now=late_pt, path=path) == 5
 
-    # 12:01 AM PT next day resets and prunes previous day's entries from file.
-    assert mention_uses_today(10, now=early_next_pt, path=path) == 0
+    # 12:01 AM PT next day resets count to 0 and notified to [].
+    assert pool_uses_today(now=early_next_pt, path=path) == 0
     stored = json.loads(path.read_text(encoding="utf-8"))
-    assert stored == {}
+    assert stored == {"date": "2026-01-16", "count": 0, "notified": []}
+    assert claim_exhausted_notice(10, now=early_next_pt, path=path) is True
 
     # DST spring-forward day (2026-03-08: 23-hour day, PDT UTC-7 by midnight).
     spring_2359_utc = datetime(2026, 3, 9, 6, 59, tzinfo=timezone.utc)
     spring_0001_utc = datetime(2026, 3, 9, 7, 1, tzinfo=timezone.utc)
     assert today_in_la(spring_2359_utc) == "2026-03-08"
     assert today_in_la(spring_0001_utc) == "2026-03-09"
-    record_mention_use(10, now=spring_2359_utc, path=path)
-    assert mention_uses_today(10, now=spring_2359_utc, path=path) == 1
-    assert mention_uses_today(10, now=spring_0001_utc, path=path) == 0
+    record_pool_use(now=spring_2359_utc, path=path)
+    assert pool_uses_today(now=spring_2359_utc, path=path) == 1
+    assert pool_uses_today(now=spring_0001_utc, path=path) == 0
 
     # DST fall-back day (2026-11-01: 25-hour day, PST UTC-8 by midnight).
     fall_2359_utc = datetime(2026, 11, 2, 7, 59, tzinfo=timezone.utc)
     fall_0001_utc = datetime(2026, 11, 2, 8, 1, tzinfo=timezone.utc)
     assert today_in_la(fall_2359_utc) == "2026-11-01"
     assert today_in_la(fall_0001_utc) == "2026-11-02"
-    record_mention_use(10, now=fall_2359_utc, path=path)
-    assert mention_uses_today(10, now=fall_2359_utc, path=path) == 1
-    assert mention_uses_today(10, now=fall_0001_utc, path=path) == 0
+    record_pool_use(now=fall_2359_utc, path=path)
+    assert claim_exhausted_notice(99, now=fall_2359_utc, path=path) is True
+    assert pool_uses_today(now=fall_2359_utc, path=path) == 1
+    assert pool_uses_today(now=fall_0001_utc, path=path) == 0
 
-    # Previous day entries for other users are pruned on record_mention_use too.
-    record_mention_use(99, now=fall_2359_utc, path=path)
-    record_mention_use(10, now=fall_0001_utc, path=path)
+    # Previous day's count and notified list are cleared on record_pool_use too.
+    record_pool_use(now=fall_2359_utc, path=path)
+    assert claim_exhausted_notice(99, now=fall_2359_utc, path=path) is True
+    record_pool_use(now=fall_0001_utc, path=path)
     stored = json.loads(path.read_text(encoding="utf-8"))
-    assert "99" not in stored
-    assert stored == {"10": {"day": "2026-11-02", "count": 1}}
+    assert stored == {"date": "2026-11-02", "count": 1, "notified": []}
 
 
 def test_reply_finishing_after_midnight_pt_records_under_new_la_day(monkeypatch):
@@ -646,8 +778,8 @@ def test_reply_finishing_after_midnight_pt_records_under_new_la_day(monkeypatch)
 
         before_midnight = datetime(2026, 1, 15, 23, 59, 58, tzinfo=LA_TZ)
         after_midnight = datetime(2026, 1, 16, 0, 0, 2, tzinfo=LA_TZ)
-        for _ in range(MENTION_DAILY_LIMIT - 1):
-            record_mention_use(750, now=before_midnight)
+        for _ in range(MENTION_DAILY_POOL_LIMIT - 1):
+            record_pool_use(now=before_midnight)
 
         async with _managed_cog(is_owner=False) as cog:
             times = iter([before_midnight, after_midnight])
@@ -659,20 +791,32 @@ def test_reply_finishing_after_midnight_pt_records_under_new_la_day(monkeypatch)
 
             msg.reply.assert_awaited_once()
             gemini_mock.assert_awaited_once()
-            assert mention_uses_today(750, now=after_midnight) == 1
+            assert pool_uses_today(now=after_midnight) == 1
             stored = json.loads(mr.MENTION_USAGE_PATH.read_text(encoding="utf-8"))
-            assert stored == {"750": {"day": "2026-01-16", "count": 1}}
+            assert stored == {"date": "2026-01-16", "count": 1, "notified": []}
 
     asyncio.run(scenario())
 
 
-def test_usage_file_corrupt_recovery_and_lock_timeout_preserves_data(monkeypatch):
+def test_usage_file_old_format_non_dict_corrupt_and_lock_timeout(monkeypatch):
     path = mr.MENTION_USAGE_PATH
     now = datetime(2026, 5, 10, 12, 0, tzinfo=LA_TZ)
+
+    # Old per-user format is treated as an empty pool for today.
+    path.write_text(json.dumps({"123": {"day": "2026-05-10", "count": 4}}), encoding="utf-8")
+    assert pool_uses_today(now=now, path=path) == 0
+    assert json.loads(path.read_text(encoding="utf-8")) == {"date": "2026-05-10", "count": 0, "notified": []}
+
+    # Non-dict JSON is treated as an empty pool for today.
+    path.write_text(json.dumps(["unexpected", "list"]), encoding="utf-8")
+    assert pool_uses_today(now=now, path=path) == 0
+    assert json.loads(path.read_text(encoding="utf-8")) == {"date": "2026-05-10", "count": 0, "notified": []}
+
+    # Corrupt JSON with BOM recovers cleanly.
     path.write_bytes(b"\xef\xbb\xbf{broken json")
-    assert record_mention_use(42, now=now, path=path) == 1
+    assert record_pool_use(now=now, path=path) == 1
     assert not path.read_bytes().startswith(b"\xef\xbb\xbf")
-    assert json.loads(path.read_text(encoding="utf-8")) == {"42": {"day": "2026-05-10", "count": 1}}
+    assert json.loads(path.read_text(encoding="utf-8")) == {"date": "2026-05-10", "count": 1, "notified": []}
 
     class BoomStore:
         def __init__(self, p):
@@ -683,8 +827,8 @@ def test_usage_file_corrupt_recovery_and_lock_timeout_preserves_data(monkeypatch
 
     monkeypatch.setattr("cogs.mention_replies._usage_store", lambda p=None: BoomStore(p or path))
     with pytest.raises(TimeoutError):
-        mention_uses_today(42, now=now, path=path)
-    assert json.loads(path.read_text(encoding="utf-8")) == {"42": {"day": "2026-05-10", "count": 1}}
+        pool_uses_today(now=now, path=path)
+    assert json.loads(path.read_text(encoding="utf-8")) == {"date": "2026-05-10", "count": 1, "notified": []}
 
 
 # ---------------------------------------------------------------------------
@@ -1025,7 +1169,7 @@ def test_reply_uses_no_mentions_trims_to_400_and_falls_back_on_http_error(monkey
             both_fail.add_reaction.side_effect = _forbidden()
             await non_owner_cog.on_message(both_fail)
             both_fail.add_reaction.assert_awaited_once_with(EMOJI_ERROR)
-            assert mention_uses_today(808) == 0
+            assert pool_uses_today() == 0
 
     asyncio.run(scenario())
 
