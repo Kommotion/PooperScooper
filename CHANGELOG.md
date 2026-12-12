@@ -4,6 +4,20 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.24 — 2026-12-12
+
+**PooperScooper v2.9.24 🐶💩**
+
+### New stuff
+- @PooperScooper now fires back a quick, spicy one-liner when you @ him. Only a typed @ counts, not a ping from replying to one of his messages.
+- Each person gets 5 @PooperScooper replies per day, resetting at midnight PT. This is separate from the /grok limit.
+- For serious or factual questions he gives a short funny answer and points you to /grok.
+- If he can't answer, or you've hit the daily limit, or you don't have access, he reacts with an emoji instead of replying.
+
+### Background
+- @mention replies are powered by Gemini Flash-Lite.
+- Daily @mention usage is stored in data/mention_usage.json.
+
 ## v2.9.23 — 2026-12-12
 
 **PooperScooper v2.9.23 🐶💩**
