@@ -4,6 +4,17 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.26 — 2026-12-12
+
+**PooperScooper v2.9.26 🐶💩**
+
+### Changes
+- Image posts got a cleaner look: the image comes first, with no box around it, followed by a small gray line saying who requested it and which model made it.
+- The prompt under each image is now a short preview of up to 160 characters, with the quality filler tags like masterpiece and best quality left out.
+- The buttons under image posts are now icons: 🔁 Regenerate, ✏️ Edit and Regenerate, ⚙️ Settings, 💡 Tips, 🗑️ Delete.
+- Tap ⚙️ Settings to see the full prompt, plus the seed, image size, and generation time.
+- The weekly MTS image posts no longer show the job title and caption above each image.
+
 ## v2.9.25 — 2026-12-12
 
 **PooperScooper v2.9.25 🐶💩**
