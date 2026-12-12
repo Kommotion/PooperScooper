@@ -556,7 +556,7 @@ def test_generate_uses_the_shared_queue_one_prompt_at_a_time(tmp_path):
         assert "Requested by MTS Party Prompts" in texts[0]
         assert "WAI Illustrious" in texts[0]
         assert "· tags" not in texts[0]
-        assert f"-# {prompt}" in texts
+        assert f">>> {prompt}" in texts
     assert (tmp_path / "done" / "gen.json").is_file()
 
 
@@ -855,7 +855,7 @@ def test_generation_caption_uses_a_mention_or_plain_attribution():
         assert "<@42>" in texts[0]
         assert "WAI Illustrious" in texts[0]
         assert "· tags" not in texts[0]
-        assert "-# a ceramic cup" in texts
+        assert ">>> a ceramic cup" in texts
         assert call["allowed_mentions"] is mentions
         assert call["allowed_mentions"].users is True
         assert call["allowed_mentions"].replied_user is True
@@ -887,9 +887,9 @@ def test_generation_caption_uses_a_mention_or_plain_attribution():
         assert "<@" not in long_texts[0]
         assert "@" not in long_texts[0]
         assert long_texts[1] == "-# Title\n-# Caption"
-        assert long_texts[2].startswith("-# ")
+        assert long_texts[2].startswith(">>> ")
         assert long_texts[2].endswith("…")
-        assert len(long_texts[2][3:]) <= PROMPT_CARD_PREVIEW_CHARS
+        assert len(long_texts[2][4:]) <= PROMPT_CARD_PREVIEW_CHARS
         assert not any(
             isinstance(child, discord.ui.Button) and child.label == "Show full prompt"
             for child in long_call["view"].walk_children()
@@ -923,7 +923,7 @@ def test_slash_generation_posts_through_the_shared_helper(monkeypatch):
         assert "<@42>" in texts[0]
         assert "WAI Illustrious" in texts[0]
         assert "· tags" not in texts[0]
-        assert "-# a mountain" in texts
+        assert ">>> a mountain" in texts
         assert call["file"].filename == "generated.png"
         assert call["view"].author_id == 42
         assert call["view"].guild_id == 77
@@ -1011,7 +1011,7 @@ def test_generate_job_posts_the_five_prompt_buttons(tmp_path):
     assert "Requested by MTS Party Prompts" in texts[0]
     assert "WAI Illustrious" in texts[0]
     assert "· tags" not in texts[0]
-    assert "-# a cup of tea" in texts
+    assert ">>> a cup of tea" in texts
 
 
 def test_see_prompt_details_works_without_a_requesting_user(tmp_path):
@@ -1243,7 +1243,7 @@ def test_generate_posts_disable_mentions_when_the_text_pings_everyone(tmp_path):
     assert all("<@999> look" not in text for text in texts)
     assert "<@" not in texts[0]
     assert "@" not in texts[0]
-    assert "-# a panda" in texts
+    assert ">>> a panda" in texts
 
 
 def test_later_generate_failure_posts_nothing(tmp_path):

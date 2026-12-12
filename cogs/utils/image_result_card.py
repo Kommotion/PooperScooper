@@ -18,7 +18,7 @@ from cogs.utils.image_model_tips import (
 )
 from cogs.utils.image_models import Models
 
-PROMPT_CARD_PREVIEW_CHARS = 160
+PROMPT_CARD_PREVIEW_CHARS = 300
 DISCORD_V2_MAX_COMPONENTS = 40
 DISCORD_V2_MAX_TEXT_CHARS = 4000
 DISCORD_ACTION_ROW_MAX_BUTTONS = 5
@@ -155,6 +155,29 @@ def format_subtext(text: str) -> str:
     if not normalized:
         return ""
     return "\n".join(f"-# {line}" for line in normalized.split("\n"))
+
+
+def format_block_quote(text: str) -> str:
+    """Format ``text`` as a Discord multi-line block quote with a leading ``>>> ``."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized:
+        return ""
+    return f">>> {normalized}"
+
+
+def fit_block_quote(text: str, max_chars: int) -> str:
+    """Format ``text`` as a ``>>> `` block quote and cap its total length at ``max_chars``."""
+    normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
+    if not normalized or max_chars <= 0:
+        return ""
+    quote_prefix = ">>> "
+    full_quote = f"{quote_prefix}{normalized}"
+    if len(full_quote) <= max_chars:
+        return full_quote
+    if max_chars <= len(quote_prefix):
+        return "…"
+    body_budget = max_chars - len(quote_prefix)
+    return f"{quote_prefix}{truncate_on_word_boundary(normalized, body_budget)}"
 
 
 def fit_subtext(text: str, max_chars: int) -> str:
@@ -360,7 +383,7 @@ def prepare_card_texts(
         if hide_prompt
         else truncate_on_word_boundary(stripped_prompt, PROMPT_CARD_PREVIEW_CHARS)
     )
-    initial_collapsed = "" if hide_prompt else format_subtext(raw_preview)
+    initial_collapsed = "" if hide_prompt else format_block_quote(raw_preview)
 
     raw_prefix = (content_prefix or "").strip()
     if raw_prefix:
@@ -377,7 +400,7 @@ def prepare_card_texts(
     if hide_prompt or prompt_budget == 0:
         collapsed_prompt = ""
     else:
-        collapsed_prompt = fit_subtext(raw_preview, prompt_budget)
+        collapsed_prompt = fit_block_quote(raw_preview, prompt_budget)
 
     return CardTextPlan(
         prefix=prefix,
