@@ -4,6 +4,14 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.23 — 2026-12-12
+
+**PooperScooper v2.9.23 🐶💩**
+
+### Image generation
+- The buttons on image cards now stay active for 1 hour instead of 15 minutes.
+- When the buttons expire, every button on the card grays out, including 💡 Tips.
+
 ## v2.9.22 — 2026-12-11
 
 **PooperScooper v2.9.22 🐶💩**
