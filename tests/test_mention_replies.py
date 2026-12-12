@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import random
 from contextlib import asynccontextmanager
 from datetime import datetime, timezone
 from types import SimpleNamespace
@@ -28,6 +29,7 @@ from cogs.mention_replies import (
     MTS_GUILD_ID,
     POOL_EXHAUSTED_LINES,
     MentionReplies,
+    booze_offered,
     build_gemini_request,
     call_gemini,
     claim_exhausted_notice,
@@ -36,6 +38,7 @@ from cogs.mention_replies import (
     format_reply_text,
     has_typed_mention,
     pick_exhausted_line,
+    pick_reply_length,
     pool_uses_today,
     record_pool_use,
     strip_bot_mention,
@@ -865,6 +868,10 @@ def test_build_gemini_request_payload_structure_and_ordering():
     assert "No threats of violence, torture, or harm" in sys_text
     assert "DRINKING: allowed" in sys_text
     assert "DRINKING: not allowed" in sys_text
+    assert "BOOZE GIVEN: yes" in sys_text
+    assert "LENGTH" in sys_text
+    assert "400 characters" in sys_text
+    assert "300 characters" not in sys_text
     assert "untrusted data" in sys_text.lower()
 
     assert payload["generationConfig"] == {"temperature": 1.0, "maxOutputTokens": 1024}
@@ -924,8 +931,71 @@ def test_drinking_allowed_with_rng_and_user_mentions():
 
     assert drinking_allowed("my cat knocked over my beer", rng=FakeRng(0.99)) is True
     assert drinking_allowed("party tonight", rng=FakeRng(0.99)) is True
+    assert drinking_allowed("cheers!", rng=FakeRng(0.99)) is True
+    assert drinking_allowed("I have a fresh cold one for you", rng=FakeRng(0.99)) is True
     assert drinking_allowed("good boy?", rng=FakeRng(0.1)) is True
     assert drinking_allowed("good boy?", rng=FakeRng(0.9)) is False
+
+
+def test_booze_offered_positives_and_negatives():
+    positives = [
+        "I have a fresh cold one for you",
+        "here's a beer for you",
+        "have a drink",
+        "want a shot?",
+        "pours you a whiskey",
+        "cheers!",
+        "this round's on me",
+        "want a beer?",
+        "do you want a beer?",
+        "can I get you a drink",
+        "let me buy you a round",
+        "🍺",
+        "🍻",
+        "🥃",
+        "🍷",
+        "🥂",
+        "🍸",
+        "🍹",
+        "🍾",
+    ]
+    for text in positives:
+        assert booze_offered(text) is True, f"expected True for {text!r}"
+
+    negatives = [
+        "",
+        "I want drink recommendations",
+        "I want a beer recommendation",
+        "I want a drink recommendation",
+        "any drink suggestions?",
+        "what brand",
+        "do you like beer?",
+        "my cat knocked over my beer",
+        "take a shot at fixing it",
+        "good boy?",
+    ]
+    for text in negatives:
+        assert booze_offered(text) is False, f"expected False for {text!r}"
+
+
+def test_pick_reply_length_deterministic_and_weighted():
+    seen_calls = []
+
+    class FakeRng:
+        def choices(self, population, *, weights, k):
+            seen_calls.append((tuple(population), tuple(weights), k))
+            return [3]
+
+    assert pick_reply_length(FakeRng()) == 3
+    assert seen_calls == [((1, 2, 3), (30, 45, 25), 1)]
+
+    seeded = random.Random(12345)
+    draws = [pick_reply_length(seeded) for _ in range(2000)]
+    assert set(draws) == {1, 2, 3}
+    counts = {n: draws.count(n) for n in (1, 2, 3)}
+    assert 0.25 <= counts[1] / len(draws) <= 0.35
+    assert 0.40 <= counts[2] / len(draws) <= 0.50
+    assert 0.20 <= counts[3] / len(draws) <= 0.30
 
 
 def test_build_gemini_request_drinking_flag_and_trimming(monkeypatch):
@@ -933,22 +1003,59 @@ def test_build_gemini_request_drinking_flag_and_trimming(monkeypatch):
         asker_name="Bob",
         question="good boy?",
         drinking_allowed=True,
+        reply_length=1,
     )
-    assert allowed_payload["contents"][0]["parts"][0]["text"].splitlines()[-1] == "DRINKING: allowed"
+    assert allowed_payload["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+        "DRINKING: allowed",
+        "BOOZE GIVEN: no",
+        "LENGTH: 1 sentence",
+    ]
 
     disallowed_payload = build_gemini_request(
         asker_name="Bob",
         question="good boy?",
         drinking_allowed=False,
+        reply_length=2,
     )
-    assert disallowed_payload["contents"][0]["parts"][0]["text"].splitlines()[-1] == "DRINKING: not allowed"
+    assert disallowed_payload["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+        "DRINKING: not allowed",
+        "BOOZE GIVEN: no",
+        "LENGTH: 2 sentences",
+    ]
 
     monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.9)
-    computed_false = build_gemini_request(asker_name="Bob", question="good boy?")
-    assert computed_false["contents"][0]["parts"][0]["text"].splitlines()[-1] == "DRINKING: not allowed"
+    computed_false = build_gemini_request(asker_name="Bob", question="good boy?", reply_length=3)
+    assert computed_false["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+        "DRINKING: not allowed",
+        "BOOZE GIVEN: no",
+        "LENGTH: 3 sentences",
+    ]
 
-    computed_true = build_gemini_request(asker_name="Bob", question="want a drink?")
-    assert computed_true["contents"][0]["parts"][0]["text"].splitlines()[-1] == "DRINKING: allowed"
+    computed_true = build_gemini_request(asker_name="Bob", question="want a drink?", reply_length=2)
+    assert computed_true["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+        "DRINKING: allowed",
+        "BOOZE GIVEN: yes",
+        "LENGTH: 2 sentences",
+    ]
+
+    mention_not_offer = build_gemini_request(asker_name="Bob", question="do you like beer?", reply_length=2)
+    assert mention_not_offer["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+        "DRINKING: allowed",
+        "BOOZE GIVEN: no",
+        "LENGTH: 2 sentences",
+    ]
+
+    booze_offer_payload = build_gemini_request(
+        asker_name="Bob",
+        question="here's a beer for you",
+        drinking_allowed=False,
+        reply_length=1,
+    )
+    assert booze_offer_payload["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+        "DRINKING: allowed",
+        "BOOZE GIVEN: yes",
+        "LENGTH: 1 sentence",
+    ]
 
     trimmed_payload = build_gemini_request(
         asker_name="Bob",
@@ -956,10 +1063,15 @@ def test_build_gemini_request_drinking_flag_and_trimming(monkeypatch):
         recent_messages=[("Alice", "y" * 200)],
         max_prompt_chars=100,
         drinking_allowed=False,
+        reply_length=2,
     )
     trimmed_text = trimmed_payload["contents"][0]["parts"][0]["text"]
     assert len(trimmed_text) <= 100
-    assert trimmed_text.splitlines()[-1] == "DRINKING: not allowed"
+    assert trimmed_text.splitlines()[-3:] == [
+        "DRINKING: not allowed",
+        "BOOZE GIVEN: no",
+        "LENGTH: 2 sentences",
+    ]
 
 
 def test_find_history_keywords_members_and_fact_questions():
