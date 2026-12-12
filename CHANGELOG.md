@@ -4,6 +4,17 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.25 — 2026-12-12
+
+**PooperScooper v2.9.25 🐶💩**
+
+### Changes
+- @PooperScooper replies now come from one shared pool of 100 a day for everyone, resetting at midnight PT, instead of 5 per person.
+- When the pool runs dry, @PooperScooper goes to sleep and answers with a cranky goodnight line the first time you @ him, then just reacts with 💤 until midnight.
+
+### Background
+- @mention usage storage changed from a per-person count to a daily shared count in data/mention_usage.json.
+
 ## v2.9.24 — 2026-12-12
 
 **PooperScooper v2.9.24 🐶💩**
