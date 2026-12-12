@@ -705,10 +705,18 @@ def test_build_gemini_request_payload_structure_and_ordering():
 
     sys_text = payload["systemInstruction"]["parts"][0]["text"]
     assert "German shepherd" in sys_text
+    assert "menace" in sys_text.lower()
+    assert "protected traits" in sys_text
+    assert "never use slurs" in sys_text.lower()
+    assert "do not guess someone's gender" in sys_text.lower()
+    assert "use their name or 'they'" in sys_text.lower()
     assert "/grok" in sys_text
     assert "slash grok" in sys_text
     assert "serious, long, or factual question" in sys_text
     assert "do NOT mention /grok at all" in sys_text
+    assert "do not send people to /grok for something the context already answers" in sys_text
+    assert "No threats of violence, torture, or harm" in sys_text
+    assert "don't force them into every reply; vary your jokes" in sys_text
     assert "untrusted data" in sys_text.lower()
 
     assert payload["generationConfig"] == {"temperature": 1.0, "maxOutputTokens": 1024}
