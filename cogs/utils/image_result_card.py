@@ -13,7 +13,6 @@ from discord import ui
 from PIL import Image as PILImage
 
 from cogs.utils.image_model_tips import (
-    ModelCardStyle,
     get_model_card_style,
     is_tag_style_model,
 )
@@ -24,8 +23,6 @@ DISCORD_V2_MAX_COMPONENTS = 40
 DISCORD_V2_MAX_TEXT_CHARS = 4000
 DISCORD_ACTION_ROW_MAX_BUTTONS = 5
 DISCORD_BUTTON_LABEL_MAX = 80
-SHOW_FULL_PROMPT_LABEL = "Show full prompt"
-SHOW_LESS_PROMPT_LABEL = "Show less"
 _LONG_PROMPT_PREFIX_CAP = 1500
 _PNG_SIGNATURE = b"\x89PNG\r\n\x1a\n"
 
@@ -37,8 +34,6 @@ class CardTextPlan:
     prefix: str
     header: str
     collapsed_prompt: str
-    expanded_prompt: str
-    has_prompt_toggle: bool
     hint: str
     footer: str
 
@@ -154,53 +149,54 @@ def truncate_on_word_boundary(text: str, max_chars: int) -> str:
     return snippet.rstrip() + "…"
 
 
-def format_prompt_quote(text: str) -> str:
-    """Format a user prompt as a markdown quote with every line prefixed by ``> ``."""
+def format_subtext(text: str) -> str:
+    """Format ``text`` as Discord subtext with every line prefixed by ``-# ``."""
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
     if not normalized:
         return ""
-    return "\n".join(f"> {line}" for line in normalized.split("\n"))
+    return "\n".join(f"-# {line}" for line in normalized.split("\n"))
 
 
-def fit_quoted_prompt(text: str, max_quoted_chars: int) -> str:
-    """Quote ``text`` (``> `` per line) and cap its total length at ``max_quoted_chars``."""
+def fit_subtext(text: str, max_chars: int) -> str:
+    """Format ``text`` as ``-# `` subtext and cap its total length at ``max_chars``."""
     normalized = (text or "").replace("\r\n", "\n").replace("\r", "\n").strip()
-    if not normalized or max_quoted_chars <= 0:
+    if not normalized or max_chars <= 0:
         return ""
-    full_quote = format_prompt_quote(normalized)
-    if len(full_quote) <= max_quoted_chars:
-        return full_quote
+    full_subtext = format_subtext(normalized)
+    if len(full_subtext) <= max_chars:
+        return full_subtext
 
+    line_prefix = "-# "
     out_lines: list[str] = []
     used = 0
     for line in normalized.split("\n"):
-        prefix = "> " if not out_lines else "\n> "
+        prefix = line_prefix if not out_lines else f"\n{line_prefix}"
         needed = len(prefix) + len(line)
-        if used + needed <= max_quoted_chars:
-            out_lines.append(f"> {line}")
+        if used + needed <= max_chars:
+            out_lines.append(f"{line_prefix}{line}")
             used += needed
             continue
 
-        remaining = max_quoted_chars - used - len(prefix)
+        remaining = max_chars - used - len(prefix)
         if remaining >= 2:
             clipped = truncate_on_word_boundary(line, remaining)
-            out_lines.append(f"> {clipped}")
+            out_lines.append(f"{line_prefix}{clipped}")
         elif out_lines:
             if not out_lines[-1].endswith("…"):
-                if used + 1 <= max_quoted_chars:
+                if used + 1 <= max_chars:
                     out_lines[-1] = out_lines[-1].rstrip() + "…"
                 else:
-                    prev_body = out_lines[-1][2:]
-                    out_lines[-1] = "> " + truncate_on_word_boundary(
+                    prev_body = out_lines[-1][len(line_prefix) :]
+                    out_lines[-1] = line_prefix + truncate_on_word_boundary(
                         prev_body, max(1, len(prev_body) - 1)
                     )
         else:
-            out_lines.append("> …" if max_quoted_chars >= 3 else "…"[:max_quoted_chars])
+            out_lines.append(f"{line_prefix}…" if max_chars >= 4 else "…"[:max_chars])
         break
 
     result = "\n".join(out_lines)
-    if len(result) > max_quoted_chars:
-        result = result[: max(0, max_quoted_chars - 1)] + "…" if max_quoted_chars >= 1 else ""
+    if len(result) > max_chars:
+        result = result[: max(0, max_chars - 1)] + "…" if max_chars >= 1 else ""
     return result
 
 
@@ -271,24 +267,33 @@ def _hides_prompt_quote(image) -> bool:
     )
 
 
+def _format_requester(who: str) -> str:
+    cleaned = who.strip()
+    if not cleaned:
+        return ""
+    if cleaned.lower().startswith("requested by"):
+        return cleaned
+    return f"Requested by {cleaned}"
+
+
 def format_card_header(image, attribution: str | None = None) -> str:
-    """Build the card header line with requester/caption semantics and model chip."""
+    """Build the card subtext header line with requester/caption semantics and model chip."""
     model = getattr(image, "model", None)
     style = get_model_card_style(model)
-    chip = f"{style.emoji} **{style.display_name}**"
+    chip = f"{style.emoji} {style.display_name}"
 
-    who = _resolve_who(image, attribution)
+    requester = _format_requester(_resolve_who(image, attribution))
     label = getattr(image, "caption_label", "") or ""
     if label:
-        lead = f"{label} — {who}" if who else label
-        return f"{lead} {chip}"
+        lead = f"{label} — {requester}" if requester else label
+        return f"-# {lead} · {chip}"
     if _hides_prompt_quote(image):
-        lead = f"**Halloweenify** — {who}" if who else "**Halloweenify**"
-        return f"{lead} {chip}"
+        lead = f"**Halloweenify** — {requester}" if requester else "**Halloweenify**"
+        return f"-# {lead} · {chip}"
     if model == Models.KREA2_IDENTITY_EDIT:
-        lead = f"**Edit** — {who}" if who else "**Edit**"
-        return f"{lead} {chip}"
-    return f"{who} {chip}" if who else chip
+        lead = f"**Edit** — {requester}" if requester else "**Edit**"
+        return f"-# {lead} · {chip}"
+    return f"-# {requester} · {chip}" if requester else f"-# {chip}"
 
 
 def format_tag_hint(model) -> str:
@@ -296,7 +301,7 @@ def format_tag_hint(model) -> str:
     if not is_tag_style_model(model):
         return ""
     style = get_model_card_style(model)
-    return f"-# 💡 {style.short_name} follows tags better than sentences. Tap **Tips** for examples."
+    return f"-# 💡 {style.short_name} follows tags better than sentences. Tap the 💡 button for examples."
 
 
 def format_card_footer(
@@ -355,7 +360,7 @@ def prepare_card_texts(
         if hide_prompt
         else truncate_on_word_boundary(stripped_prompt, PROMPT_CARD_PREVIEW_CHARS)
     )
-    initial_collapsed = "" if hide_prompt else format_prompt_quote(raw_preview)
+    initial_collapsed = "" if hide_prompt else format_subtext(raw_preview)
 
     raw_prefix = (content_prefix or "").strip()
     if raw_prefix:
@@ -364,70 +369,54 @@ def prepare_card_texts(
         )
         if is_long_prompt:
             available_for_prefix = min(available_for_prefix, _LONG_PROMPT_PREFIX_CAP)
-        prefix = truncate_on_word_boundary(raw_prefix, available_for_prefix)
+        prefix = fit_subtext(raw_prefix, available_for_prefix)
     else:
         prefix = ""
 
     prompt_budget = max(0, DISCORD_V2_MAX_TEXT_CHARS - fixed_len - len(prefix))
     if hide_prompt or prompt_budget == 0:
         collapsed_prompt = ""
-        expanded_prompt = ""
-        has_prompt_toggle = False
     else:
-        collapsed_prompt = fit_quoted_prompt(raw_preview, prompt_budget)
-        expanded_prompt = fit_quoted_prompt(raw_prompt, prompt_budget)
-        has_prompt_toggle = expanded_prompt != collapsed_prompt
+        collapsed_prompt = fit_subtext(raw_preview, prompt_budget)
 
     return CardTextPlan(
         prefix=prefix,
         header=header,
         collapsed_prompt=collapsed_prompt,
-        expanded_prompt=expanded_prompt,
-        has_prompt_toggle=has_prompt_toggle,
         hint=hint,
         footer=footer,
     )
 
 
-def build_card_container(
+def build_card_items(
     *,
-    style: ModelCardStyle,
     texts: CardTextPlan,
     media_filenames: Sequence[str],
     action_row: ui.ActionRow,
-    prompt_toggle_button: ui.Button | None = None,
-) -> tuple[ui.Container, ui.TextDisplay | None]:
-    """Assemble the single ``ui.Container`` for a generation result card."""
-    children: list[ui.Item] = []
-
-    if texts.prefix:
-        children.append(ui.TextDisplay(texts.prefix))
-
-    children.append(ui.TextDisplay(texts.header))
-
-    prompt_display: ui.TextDisplay | None = None
-    if texts.collapsed_prompt:
-        prompt_display = ui.TextDisplay(texts.collapsed_prompt)
-        if texts.has_prompt_toggle and prompt_toggle_button is not None:
-            children.append(ui.Section(prompt_display, accessory=prompt_toggle_button))
-        else:
-            children.append(prompt_display)
+) -> list[ui.Item]:
+    """Assemble top-level Components V2 items for a generation result card."""
+    items: list[ui.Item] = []
 
     if media_filenames:
         gallery_items = [
             discord.MediaGalleryItem(media=f"attachment://{filename}")
             for filename in media_filenames
         ]
-        children.append(ui.MediaGallery(*gallery_items))
+        items.append(ui.MediaGallery(*gallery_items))
+
+    items.append(ui.TextDisplay(texts.header))
+
+    if texts.prefix:
+        items.append(ui.TextDisplay(texts.prefix))
+
+    if texts.collapsed_prompt:
+        items.append(ui.TextDisplay(texts.collapsed_prompt))
 
     if texts.hint:
-        children.append(ui.TextDisplay(texts.hint))
+        items.append(ui.TextDisplay(texts.hint))
 
-    children.append(ui.Separator())
-    children.append(action_row)
-
-    container = ui.Container(*children, accent_colour=style.accent_color)
-    return container, prompt_display
+    items.append(action_row)
+    return items
 
 
 def count_layout_components(view: ui.LayoutView) -> int:

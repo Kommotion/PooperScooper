@@ -189,16 +189,20 @@ def test_prompt_detail_button_has_five_buttons_and_all_disable_on_timeout():
         assert view.has_components_v2() is True
         action_rows = [child for child in view.walk_children() if isinstance(child, discord.ui.ActionRow)]
         assert len(action_rows) == 1
-        labels = [
-            child.item.label if isinstance(child, ModelTipsButton) else child.label
+        buttons = [
+            (
+                child.item.label if isinstance(child, ModelTipsButton) else child.label,
+                str(child.item.emoji) if isinstance(child, ModelTipsButton) else str(child.emoji),
+                child.item.style if isinstance(child, ModelTipsButton) else child.style,
+            )
             for child in action_rows[0].children
         ]
-        assert labels == [
-            "Regenerate",
-            "Edit and Regenerate",
-            "Tips",
-            "Settings",
-            "Delete",
+        assert buttons == [
+            (None, "🔁", discord.ButtonStyle.green),
+            (None, "✏️", discord.ButtonStyle.blurple),
+            (None, "⚙️", discord.ButtonStyle.secondary),
+            (None, "💡", discord.ButtonStyle.secondary),
+            (None, "🗑️", discord.ButtonStyle.red),
         ]
 
         await view.on_timeout()

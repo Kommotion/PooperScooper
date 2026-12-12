@@ -43,17 +43,14 @@ from cogs.utils.image_models import (
 )
 from cogs.utils.image_model_tips import (
     PICKER_MODELS,
-    get_model_card_style,
     get_model_tips,
     picker_description,
     picker_label,
 )
 from cogs.utils.image_result_card import (
     PROMPT_CARD_PREVIEW_CHARS,
-    SHOW_FULL_PROMPT_LABEL,
-    SHOW_LESS_PROMPT_LABEL,
     assert_card_within_limits,
-    build_card_container,
+    build_card_items,
     extract_real_seed,
     prepare_card_texts,
     resolve_image_dimensions,
@@ -858,7 +855,7 @@ class ModelTipsButton(
         self.model = model_key
         super().__init__(
             ui.Button(
-                label="Tips",
+                label=None,
                 style=discord.ButtonStyle.secondary,
                 emoji="💡",
                 custom_id=f"imgtips:{model_key}",
@@ -940,7 +937,6 @@ class PromptDetailButton(ui.LayoutView):
         self.seed = resolved_seed
         self.image_width = image_width
         self.image_height = image_height
-        self._prompt_expanded = False
         self._texts = prepare_card_texts(
             image=image,
             user_prompt=user_prompt,
@@ -952,59 +948,43 @@ class PromptDetailButton(ui.LayoutView):
             gen_time=gen_time,
         )
 
-        self._prompt_toggle_button: ui.Button | None = None
-        if self._texts.has_prompt_toggle:
-            toggle_btn = ui.Button(
-                label=SHOW_FULL_PROMPT_LABEL,
-                style=discord.ButtonStyle.secondary,
-            )
-
-            async def _toggle_cb(interaction: discord.Interaction, _btn=toggle_btn):
-                await self.toggle_prompt_button(interaction, _btn)
-
-            toggle_btn.callback = _toggle_cb
-            self._prompt_toggle_button = toggle_btn
-
-        regen_btn = ui.Button(label="Regenerate", style=discord.ButtonStyle.green)
+        regen_btn = ui.Button(label=None, emoji="🔁", style=discord.ButtonStyle.green)
 
         async def _regen_cb(interaction: discord.Interaction, _btn=regen_btn):
             await self.regenerate_button(interaction, _btn)
 
         regen_btn.callback = _regen_cb
 
-        edit_btn = ui.Button(label="Edit and Regenerate", style=discord.ButtonStyle.blurple)
+        edit_btn = ui.Button(label=None, emoji="✏️", style=discord.ButtonStyle.blurple)
 
         async def _edit_cb(interaction: discord.Interaction, _btn=edit_btn):
             await self.edit_regenerate_button(interaction, _btn)
 
         edit_btn.callback = _edit_cb
 
-        tips_btn = ModelTipsButton(image.model.value)
-
-        settings_btn = ui.Button(label="Settings", style=discord.ButtonStyle.secondary)
+        settings_btn = ui.Button(label=None, emoji="⚙️", style=discord.ButtonStyle.secondary)
 
         async def _settings_cb(interaction: discord.Interaction, _btn=settings_btn):
             await self.show_prompts(interaction, _btn)
 
         settings_btn.callback = _settings_cb
 
-        delete_btn = ui.Button(label="Delete", style=discord.ButtonStyle.red)
+        tips_btn = ModelTipsButton(image.model.value)
+
+        delete_btn = ui.Button(label=None, emoji="🗑️", style=discord.ButtonStyle.red)
 
         async def _delete_cb(interaction: discord.Interaction, _btn=delete_btn):
             await self.delete_button(interaction, _btn)
 
         delete_btn.callback = _delete_cb
 
-        self.action_row = ui.ActionRow(regen_btn, edit_btn, tips_btn, settings_btn, delete_btn)
-        style = get_model_card_style(image.model)
-        self.container, self._prompt_display = build_card_container(
-            style=style,
+        self.action_row = ui.ActionRow(regen_btn, edit_btn, settings_btn, tips_btn, delete_btn)
+        for item in build_card_items(
             texts=self._texts,
             media_filenames=tuple(media_filenames),
             action_row=self.action_row,
-            prompt_toggle_button=self._prompt_toggle_button,
-        )
-        self.add_item(self.container)
+        ):
+            self.add_item(item)
         assert_card_within_limits(self)
 
     async def on_timeout(self) -> None:
@@ -1020,23 +1000,6 @@ class PromptDetailButton(ui.LayoutView):
             expired="Prompt buttons timed out after the image message was deleted",
             failed="Could not disable prompt buttons after timeout",
             expired_debug=True,
-        )
-
-    async def toggle_prompt_button(self, interaction: discord.Interaction, button: ui.Button):
-        if self._prompt_display is None:
-            return
-        self._prompt_expanded = not self._prompt_expanded
-        if self._prompt_expanded:
-            self._prompt_display.content = self._texts.expanded_prompt
-            button.label = SHOW_LESS_PROMPT_LABEL
-        else:
-            self._prompt_display.content = self._texts.collapsed_prompt
-            button.label = SHOW_FULL_PROMPT_LABEL
-        assert_card_within_limits(self)
-        await _ignore_discord_http(
-            interaction.response.edit_message(view=self),
-            expired="Prompt toggle interaction expired",
-            failed="Prompt toggle edit failed",
         )
 
     async def show_prompts(self, interaction: discord.Interaction, button: ui.Button):

@@ -32,8 +32,6 @@ from cogs.utils.image_result_card import (
     DISCORD_V2_MAX_COMPONENTS,
     DISCORD_V2_MAX_TEXT_CHARS,
     PROMPT_CARD_PREVIEW_CHARS,
-    SHOW_FULL_PROMPT_LABEL,
-    SHOW_LESS_PROMPT_LABEL,
     count_layout_components,
     format_card_header,
     strip_prompt_boilerplate,
@@ -87,16 +85,36 @@ def _sections(view: ui.LayoutView) -> list[ui.Section]:
     return [item for item in view.walk_children() if isinstance(item, ui.Section)]
 
 
-def _find_button(view: ui.LayoutView, label: str):
+def _containers(view: ui.LayoutView) -> list[ui.Container]:
+    return [item for item in view.walk_children() if isinstance(item, ui.Container)]
+
+
+def _separators(view: ui.LayoutView) -> list[ui.Separator]:
+    return [item for item in view.walk_children() if isinstance(item, ui.Separator)]
+
+
+_BUTTON_EMOJIS = {
+    "Regenerate": "🔁",
+    "Edit and Regenerate": "✏️",
+    "Settings": "⚙️",
+    "Tips": "💡",
+    "Delete": "🗑️",
+}
+
+
+def _find_button(view: ui.LayoutView, name: str):
+    emoji = _BUTTON_EMOJIS.get(name, name)
     for item in view.walk_children():
-        if isinstance(item, ModelTipsButton) and item.item.label == label:
+        if isinstance(item, ModelTipsButton) and str(item.item.emoji) == emoji:
             return item
-        if isinstance(item, ui.Button) and item.label == label:
+        if isinstance(item, ui.Button) and str(getattr(item, "emoji", "")) == emoji:
+            return item
+        if isinstance(item, ui.Button) and item.label == name:
             return item
     return None
 
 
-def test_short_prompt_has_plain_text_display_and_no_toggle():
+def test_short_prompt_layout_order_no_container_and_icon_only_buttons():
     user = SimpleNamespace(id=123, mention="<@123>")
     image = ImageCreation(
         "line one\nline two",
@@ -117,31 +135,50 @@ def test_short_prompt_has_plain_text_display_and_no_toggle():
     assert isinstance(card, ui.LayoutView)
     assert isinstance(card, PromptDetailButton)
     assert card.has_components_v2() is True
-    assert card.container.accent_colour == get_model_card_style(Models.ANIME_WAI_ILLUSTRIOUS).accent_color
+    assert _containers(card) == []
+    assert _separators(card) == []
     assert _sections(card) == []
-    assert _find_button(card, SHOW_FULL_PROMPT_LABEL) is None
+    assert not hasattr(card, "container")
+    assert _find_button(card, "Show full prompt") is None
+
+    # Exact top-level component order: gallery, requester line, prompt line, tag tip, action row.
+    assert [type(item) for item in card.children] == [
+        ui.MediaGallery,
+        ui.TextDisplay,
+        ui.TextDisplay,
+        ui.TextDisplay,
+        ui.ActionRow,
+    ]
 
     texts = [td.content for td in _text_displays(card)]
-    assert texts[0] == "<@123> 🟠 **WAI Illustrious**"
-    assert texts[1] == "> line one\n> line two"
+    assert texts[0] == "-# Requested by <@123> · 🟠 WAI Illustrious"
+    assert texts[1] == "-# line one\n-# line two"
+    assert texts[2] == "-# 💡 WAI follows tags better than sentences. Tap the 💡 button for examples."
     assert not any(t.startswith("-# seed ") for t in texts)
 
     action_rows = [item for item in card.walk_children() if isinstance(item, ui.ActionRow)]
     assert len(action_rows) == 1
-    styles_and_labels = [
-        (item.item.label, item.item.style) if isinstance(item, ModelTipsButton) else (item.label, item.style)
+    buttons = [
+        (
+            (item.item.label, str(item.item.emoji), item.item.style)
+            if isinstance(item, ModelTipsButton)
+            else (item.label, str(item.emoji), item.style)
+        )
         for item in action_rows[0].children
     ]
-    assert styles_and_labels == [
-        ("Regenerate", discord.ButtonStyle.green),
-        ("Edit and Regenerate", discord.ButtonStyle.blurple),
-        ("Tips", discord.ButtonStyle.secondary),
-        ("Settings", discord.ButtonStyle.secondary),
-        ("Delete", discord.ButtonStyle.red),
+    assert buttons == [
+        (None, "🔁", discord.ButtonStyle.green),
+        (None, "✏️", discord.ButtonStyle.blurple),
+        (None, "⚙️", discord.ButtonStyle.secondary),
+        (None, "💡", discord.ButtonStyle.secondary),
+        (None, "🗑️", discord.ButtonStyle.red),
     ]
+    tips_btn = action_rows[0].children[3]
+    assert isinstance(tips_btn, ModelTipsButton)
+    assert tips_btn.custom_id == f"imgtips:{Models.ANIME_WAI_ILLUSTRIOUS.value}"
 
 
-def test_long_prompt_truncates_on_word_boundary_with_toggle_section():
+def test_long_prompt_truncates_on_word_boundary_without_toggle():
     words = [f"word{i}" for i in range(80)]
     long_prompt = " ".join(words)
     assert len(long_prompt) > PROMPT_CARD_PREVIEW_CHARS
@@ -160,68 +197,26 @@ def test_long_prompt_truncates_on_word_boundary_with_toggle_section():
         guild_id=10,
     )
 
-    sections = _sections(card)
-    assert len(sections) == 1
-    section = sections[0]
-    assert isinstance(section.accessory, ui.Button)
-    assert section.accessory.label == SHOW_FULL_PROMPT_LABEL
-    assert section.accessory.style == discord.ButtonStyle.secondary
+    assert _containers(card) == []
+    assert _sections(card) == []
+    assert _find_button(card, "Show full prompt") is None
+    # Plain-English model: gallery, requester line, prompt line, action row (no tip line).
+    assert [type(item) for item in card.children] == [
+        ui.MediaGallery,
+        ui.TextDisplay,
+        ui.TextDisplay,
+        ui.ActionRow,
+    ]
 
-    quote_display = section.children[0]
-    assert isinstance(quote_display, ui.TextDisplay)
-    assert quote_display.content.startswith("> ")
-    assert quote_display.content.endswith("…")
-    body = quote_display.content[2:]
+    prompt_display = card.children[2]
+    assert isinstance(prompt_display, ui.TextDisplay)
+    assert prompt_display.content.startswith("-# ")
+    assert prompt_display.content.endswith("…")
+    body = prompt_display.content[3:]
     assert len(body) <= PROMPT_CARD_PREVIEW_CHARS
     # Truncated cleanly at a word boundary, not mid-token.
     last_token = body[:-1].split()[-1]
     assert last_token in words
-
-
-def test_toggle_round_trip_expands_and_collapses_without_attachments_for_anyone():
-    long_prompt = " ".join(f"token{i}" for i in range(90))
-    image = ImageCreation(
-        long_prompt,
-        Models.ONE_OBSESSION_ANIMA,
-        interaction=SimpleNamespace(user=SimpleNamespace(id=1, mention="<@1>"), guild_id=10),
-    )
-    card = build_generation_card(
-        image,
-        positive=long_prompt,
-        negative="",
-        gen_time=1.0,
-        author_id=1,
-        guild_id=10,
-    )
-
-    toggle_btn = _find_button(card, SHOW_FULL_PROMPT_LABEL)
-    assert toggle_btn is not None
-    prompt_display = _sections(card)[0].children[0]
-    collapsed_text = prompt_display.content
-    assert collapsed_text.endswith("…")
-
-    async def scenario():
-        # A different user (not author_id=1) clicks Show full prompt.
-        first_click = _fake_interaction(user_id=777)
-        await toggle_btn.callback(first_click)
-        first_click.response.edit_message.assert_awaited_once()
-        first_kwargs = first_click.response.edit_message.await_args.kwargs
-        assert first_kwargs == {"view": card}
-        assert "attachments" not in first_kwargs
-        assert toggle_btn.label == SHOW_LESS_PROMPT_LABEL
-        assert prompt_display.content == f"> {long_prompt}"
-
-        # Click again to collapse back.
-        second_click = _fake_interaction(user_id=888)
-        await toggle_btn.callback(second_click)
-        second_click.response.edit_message.assert_awaited_once()
-        second_kwargs = second_click.response.edit_message.await_args.kwargs
-        assert second_kwargs == {"view": card}
-        assert "attachments" not in second_kwargs
-        assert toggle_btn.label == SHOW_FULL_PROMPT_LABEL
-        assert prompt_display.content == collapsed_text
-
-    _run(scenario())
 
 
 def test_tag_model_shows_hint_with_short_name_and_plain_model_does_not():
@@ -230,14 +225,14 @@ def test_tag_model_shows_hint_with_short_name_and_plain_model_does_not():
         wai, positive="1girl, solo", negative="", gen_time=1.0, author_id=1, guild_id=1
     )
     wai_texts = [td.content for td in _text_displays(wai_card)]
-    assert "-# 💡 WAI follows tags better than sentences. Tap **Tips** for examples." in wai_texts
+    assert "-# 💡 WAI follows tags better than sentences. Tap the 💡 button for examples." in wai_texts
 
     oo_ill = ImageCreation("1girl, solo", Models.ONE_OBSESSION_ILLUSTRIOUS)
     oo_card = build_generation_card(
         oo_ill, positive="1girl, solo", negative="", gen_time=1.0, author_id=1, guild_id=1
     )
     oo_texts = [td.content for td in _text_displays(oo_card)]
-    assert "-# 💡 OneObsession follows tags better than sentences. Tap **Tips** for examples." in oo_texts
+    assert "-# 💡 OneObsession follows tags better than sentences. Tap the 💡 button for examples." in oo_texts
 
     for plain_model in (
         Models.ONE_OBSESSION_ANIMA,
@@ -300,9 +295,11 @@ def test_two_image_result_files_gallery_and_halloweenify_hides_prompt():
     ]
 
     all_text = "\n".join(td.content for td in _text_displays(card))
-    assert "**Halloweenify** (Vampire) — <@7>" in all_text
+    assert "-# **Halloweenify** (Vampire) — Requested by <@7> · ⚪ Identity Edit" in all_text
     assert "secret internal halloween prompt" not in all_text
+    assert _containers(card) == []
     assert _sections(card) == []
+    assert isinstance(card.children[0], ui.MediaGallery)
     assert "seed 9001" not in all_text
 
 
@@ -410,23 +407,16 @@ def test_limits_hold_for_6000_char_prompt_and_long_content_prefix():
         content_prefix=huge_prefix,
     )
 
+    assert _containers(card) == []
+    assert _find_button(card, "Show full prompt") is None
     assert count_layout_components(card) <= DISCORD_V2_MAX_COMPONENTS
     assert total_text_display_chars(card) <= DISCORD_V2_MAX_TEXT_CHARS
-
-    toggle_btn = _find_button(card, SHOW_FULL_PROMPT_LABEL)
-    assert toggle_btn is not None
-
-    async def expand():
-        click = _fake_interaction(user_id=55)
-        await toggle_btn.callback(click)
-
-    _run(expand())
-    assert toggle_btn.label == SHOW_LESS_PROMPT_LABEL
-    assert count_layout_components(card) <= DISCORD_V2_MAX_COMPONENTS
-    assert total_text_display_chars(card) <= DISCORD_V2_MAX_TEXT_CHARS
+    texts = [td.content for td in _text_displays(card)]
+    assert texts[0] == "-# Requested by <@55> · 🟠 WAI Illustrious"
+    assert texts[1].startswith("-# Prefix heading")
 
 
-def test_on_timeout_disables_all_buttons_including_toggle_and_tips():
+def test_on_timeout_disables_all_five_icon_buttons_including_tips():
     long_prompt = "word " * 100
     image = ImageCreation(
         long_prompt,
@@ -441,7 +431,6 @@ def test_on_timeout_disables_all_buttons_including_toggle_and_tips():
         author_id=9,
         guild_id=10,
     )
-    assert _find_button(card, SHOW_FULL_PROMPT_LABEL) is not None
     card.message = SimpleNamespace(edit=AsyncMock())
 
     _run(card.on_timeout())
@@ -452,26 +441,26 @@ def test_on_timeout_disables_all_buttons_including_toggle_and_tips():
     assert len(tips_items) == 1
     assert tips_items[0].item.disabled is True
     assert tips_items[0].custom_id == f"imgtips:{Models.ANIME_WAI_ILLUSTRIOUS.value}"
-    # 4 action-row buttons + 1 Show full prompt button = 5 regular buttons, plus Tips.
-    assert len(regular_buttons) == 5
+    # 4 regular icon-only buttons + 1 ModelTipsButton = 5 total buttons.
+    assert len(regular_buttons) == 4
     assert all(btn.disabled is True for btn in regular_buttons)
 
     # Confirm the disabled flag and custom_id end up in serialized component JSON.
     serialized_buttons = []
     for comp in card.to_components():
-        for inner in comp.get("components", []):
-            if "accessory" in inner:
-                serialized_buttons.append(inner["accessory"])
-            if inner.get("type") == 1:
-                serialized_buttons.extend(inner.get("components", []))
-    assert len(serialized_buttons) == 6
+        if comp.get("type") == 1:
+            serialized_buttons.extend(comp.get("components", []))
+    assert len(serialized_buttons) == 5
     assert all(btn.get("disabled") is True for btn in serialized_buttons)
-    tips_json = [btn for btn in serialized_buttons if btn.get("label") == "Tips"]
+    tips_json = [
+        btn
+        for btn in serialized_buttons
+        if btn.get("custom_id") == f"imgtips:{Models.ANIME_WAI_ILLUSTRIOUS.value}"
+    ]
     assert len(tips_json) == 1
-    assert tips_json[0]["custom_id"] == f"imgtips:{Models.ANIME_WAI_ILLUSTRIOUS.value}"
 
 
-def test_tips_button_keeps_custom_id_template_and_short_label():
+def test_tips_button_keeps_custom_id_template_and_is_icon_only():
     for model in Models:
         card = build_generation_card(
             ImageCreation("a cat", model),
@@ -484,7 +473,7 @@ def test_tips_button_keeps_custom_id_template_and_short_label():
         tips = _find_button(card, "Tips")
         assert isinstance(tips, ModelTipsButton)
         assert tips.custom_id == f"imgtips:{model.value}"
-        assert tips.item.label == "Tips"
+        assert tips.item.label is None
         assert str(tips.item.emoji) == "💡"
         assert ModelTipsButton.__discord_ui_compiled_template__.fullmatch(tips.custom_id) is not None
 
@@ -529,11 +518,12 @@ def test_mts_and_slash_post_paths_send_view_and_file_without_content(monkeypatch
     assert [item.media.url for item in _galleries(mts_call["view"])[0].items] == [
         "attachment://generated.png"
     ]
-    mts_text = "\n".join(td.content for td in _text_displays(mts_call["view"]))
+    mts_texts = [td.content for td in _text_displays(mts_call["view"])]
+    mts_text = "\n".join(mts_texts)
     assert "Party Time" not in mts_text
     assert "Round 1" not in mts_text
-    assert "Requested by MTS Party Prompts" in mts_text
-    assert "**One Obsession Anima**" in mts_text
+    assert mts_texts[0] == "-# Requested by MTS Party Prompts · 🔵 One Obsession Anima"
+    assert mts_texts[1] == "-# a cozy lantern"
     assert "plain English" not in mts_text
     assert "seed 31415" not in mts_text
 
@@ -566,8 +556,10 @@ def test_mts_and_slash_post_paths_send_view_and_file_without_content(monkeypatch
     assert isinstance(slash_call["view"], PromptDetailButton)
     assert slash_call["view"].has_components_v2() is True
     assert slash_call["file"].filename == "generated.png"
-    slash_text = "\n".join(td.content for td in _text_displays(slash_call["view"]))
-    assert "<@42> 🟠 **WAI Illustrious**" in slash_text
+    slash_texts = [td.content for td in _text_displays(slash_call["view"])]
+    slash_text = "\n".join(slash_texts)
+    assert slash_texts[0] == "-# Requested by <@42> · 🟠 WAI Illustrious"
+    assert slash_texts[1] == "-# a mossy bridge"
     assert "· tags" not in slash_text
     assert "seed 271828" not in slash_text
 
@@ -673,9 +665,10 @@ def test_prompt_card_preview_chars_is_160_and_word_boundary():
         author_id=1,
         guild_id=1,
     )
-    sections = _sections(card)
-    assert len(sections) == 1
-    body = sections[0].children[0].content[2:]
+    assert _sections(card) == []
+    prompt_td = _text_displays(card)[1]
+    assert prompt_td.content.startswith("-# ")
+    body = prompt_td.content[3:]
     assert len(body) <= 160
     assert body.endswith("…")
     assert body[:-1].split()[-1] in words
@@ -700,7 +693,7 @@ def test_strip_prompt_boilerplate_case_insensitive_whole_tag_and_fallback():
     assert strip_prompt_boilerplate(only_boilerplate) == only_boilerplate
 
 
-def test_short_prompt_with_boilerplate_shows_toggle_and_expands_to_original():
+def test_boilerplate_stripped_in_preview_and_full_prompt_in_settings_embed():
     short_prompt = "masterpiece, best quality, 1girl, solo, cozy lantern in a forest"
     assert len(short_prompt) < PROMPT_CARD_PREVIEW_CHARS
     card = build_generation_card(
@@ -711,17 +704,11 @@ def test_short_prompt_with_boilerplate_shows_toggle_and_expands_to_original():
         author_id=1,
         guild_id=1,
     )
-    toggle_btn = _find_button(card, SHOW_FULL_PROMPT_LABEL)
-    assert toggle_btn is not None
-    prompt_display = _sections(card)[0].children[0]
-    assert prompt_display.content == "> cozy lantern in a forest"
+    assert _find_button(card, "Show full prompt") is None
+    assert _sections(card) == []
+    assert _text_displays(card)[1].content == "-# cozy lantern in a forest"
 
     async def scenario():
-        click_expand = _fake_interaction(user_id=11)
-        await toggle_btn.callback(click_expand)
-        assert prompt_display.content == f"> {short_prompt}"
-        assert toggle_btn.label == SHOW_LESS_PROMPT_LABEL
-
         click_settings = _fake_interaction(user_id=12)
         await _find_button(card, "Settings").callback(click_settings)
         embed = click_settings.response.send_message.await_args.kwargs["embed"]
@@ -731,10 +718,39 @@ def test_short_prompt_with_boilerplate_shows_toggle_and_expands_to_original():
     _run(scenario())
 
 
-def test_header_has_no_style_suffix():
+def test_header_requester_formatting_and_no_style_suffix():
     for model in Models:
         style = get_model_card_style(model)
         header = format_card_header(ImageCreation("a cat", model))
-        assert header.endswith(f"{style.emoji} **{style.display_name}**")
+        if model == Models.KREA2_IDENTITY_EDIT:
+            assert header == f"-# **Edit** · {style.emoji} {style.display_name}"
+        else:
+            assert header == f"-# {style.emoji} {style.display_name}"
         assert "· tags" not in header
         assert "· plain English" not in header
+
+    halloween_style = get_model_card_style(Models.KREA2_IDENTITY_EDIT)
+    halloween_header = format_card_header(
+        ImageCreation("a cat", Models.KREA2_IDENTITY_EDIT, retain_source=True)
+    )
+    assert (
+        halloween_header
+        == f"-# **Halloweenify** · {halloween_style.emoji} {halloween_style.display_name}"
+    )
+    assert "· tags" not in halloween_header
+    assert "· plain English" not in halloween_header
+
+    mts_header = format_card_header(
+        ImageCreation("a cat", Models.ONE_OBSESSION_ANIMA),
+        attribution="Requested by MTS Party Prompts",
+    )
+    assert mts_header == "-# Requested by MTS Party Prompts · 🔵 One Obsession Anima"
+
+    edit_header = format_card_header(
+        ImageCreation(
+            "add sunglasses",
+            Models.KREA2_IDENTITY_EDIT,
+            interaction=SimpleNamespace(user=SimpleNamespace(mention="<@9>")),
+        )
+    )
+    assert edit_header == "-# **Edit** — Requested by <@9> · ⚪ Identity Edit"

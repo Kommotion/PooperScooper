@@ -42,13 +42,23 @@ def _view(*, author_id: int = 7, guild_id: int = 10) -> PromptDetailButton:
     )
 
 
-def _button(view, label: str):
+_BUTTON_EMOJIS = {
+    "Regenerate": "🔁",
+    "Edit and Regenerate": "✏️",
+    "Settings": "⚙️",
+    "Tips": "💡",
+    "Delete": "🗑️",
+}
+
+
+def _button(view, name: str):
+    emoji = _BUTTON_EMOJIS[name]
     for child in view.walk_children():
-        if isinstance(child, ModelTipsButton) and child.item.label == label:
+        if isinstance(child, ModelTipsButton) and str(child.item.emoji) == emoji:
             return child
-        if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == label:
+        if isinstance(child, discord.ui.Button) and str(getattr(child, "emoji", "")) == emoji:
             return child
-    raise StopIteration(label)
+    raise StopIteration(name)
 
 
 def _click(*, user_id: int, roles=None, cog=None, send_message=None, defer=None, delete=None):

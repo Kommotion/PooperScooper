@@ -23,6 +23,7 @@ from cogs.imagediffusion import (
     post_generation_result,
 )
 from cogs.utils.config import PROJECT_ROOT, BotConfig, MtsImageJobsConfig
+from cogs.utils.image_result_card import PROMPT_CARD_PREVIEW_CHARS
 from cogs.utils.image_models import (
     ONE_OBSESSION_ANIMA_WORKFLOW_PATH,
     WAI_ILLUSTRIOUS_WORKFLOW_PATH,
@@ -96,13 +97,13 @@ def _tiny_png() -> bytes:
     return buffer.getvalue()
 
 
-def _button(view, label: str):
+def _button(view, emoji: str):
     for child in view.walk_children():
-        if isinstance(child, discord.ui.DynamicItem) and getattr(child.item, "label", None) == label:
+        if isinstance(child, discord.ui.DynamicItem) and str(getattr(child.item, "emoji", "")) == emoji:
             return child
-        if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == label:
+        if isinstance(child, discord.ui.Button) and str(getattr(child, "emoji", "")) == emoji:
             return child
-    raise StopIteration(label)
+    raise StopIteration(emoji)
 
 
 def _card_texts(view) -> list[str]:
@@ -555,7 +556,7 @@ def test_generate_uses_the_shared_queue_one_prompt_at_a_time(tmp_path):
         assert "Requested by MTS Party Prompts" in texts[0]
         assert "WAI Illustrious" in texts[0]
         assert "· tags" not in texts[0]
-        assert f"> {prompt}" in texts
+        assert f"-# {prompt}" in texts
     assert (tmp_path / "done" / "gen.json").is_file()
 
 
@@ -854,7 +855,7 @@ def test_generation_caption_uses_a_mention_or_plain_attribution():
         assert "<@42>" in texts[0]
         assert "WAI Illustrious" in texts[0]
         assert "· tags" not in texts[0]
-        assert "> a ceramic cup" in texts
+        assert "-# a ceramic cup" in texts
         assert call["allowed_mentions"] is mentions
         assert call["allowed_mentions"].users is True
         assert call["allowed_mentions"].replied_user is True
@@ -882,11 +883,17 @@ def test_generation_caption_uses_a_mention_or_plain_attribution():
         long_call = long_channel.calls[0]
         assert "content" not in long_call
         long_texts = _card_texts(long_call["view"])
-        assert long_texts[0] == "Title\nCaption"
-        assert "Requested by MTS Party Prompts" in long_texts[1]
-        assert "<@" not in long_texts[1]
-        assert "@" not in long_texts[1]
-        assert _button(long_call["view"], "Show full prompt") is not None
+        assert "Requested by MTS Party Prompts" in long_texts[0]
+        assert "<@" not in long_texts[0]
+        assert "@" not in long_texts[0]
+        assert long_texts[1] == "-# Title\n-# Caption"
+        assert long_texts[2].startswith("-# ")
+        assert long_texts[2].endswith("…")
+        assert len(long_texts[2][3:]) <= PROMPT_CARD_PREVIEW_CHARS
+        assert not any(
+            isinstance(child, discord.ui.Button) and child.label == "Show full prompt"
+            for child in long_call["view"].walk_children()
+        )
 
     asyncio.run(run())
 
@@ -916,7 +923,7 @@ def test_slash_generation_posts_through_the_shared_helper(monkeypatch):
         assert "<@42>" in texts[0]
         assert "WAI Illustrious" in texts[0]
         assert "· tags" not in texts[0]
-        assert "> a mountain" in texts
+        assert "-# a mountain" in texts
         assert call["file"].filename == "generated.png"
         assert call["view"].author_id == 42
         assert call["view"].guild_id == 77
@@ -930,16 +937,20 @@ def test_slash_generation_posts_through_the_shared_helper(monkeypatch):
             child for child in call["view"].walk_children() if isinstance(child, discord.ui.ActionRow)
         ]
         assert len(action_rows) == 1
-        labels = [
-            child.item.label if isinstance(child, discord.ui.DynamicItem) else child.label
+        buttons = [
+            (
+                child.item.label if isinstance(child, discord.ui.DynamicItem) else child.label,
+                str(child.item.emoji) if isinstance(child, discord.ui.DynamicItem) else str(child.emoji),
+                child.item.style if isinstance(child, discord.ui.DynamicItem) else child.style,
+            )
             for child in action_rows[0].children
         ]
-        assert labels == [
-            "Regenerate",
-            "Edit and Regenerate",
-            "Tips",
-            "Settings",
-            "Delete",
+        assert buttons == [
+            (None, "🔁", discord.ButtonStyle.green),
+            (None, "✏️", discord.ButtonStyle.blurple),
+            (None, "⚙️", discord.ButtonStyle.secondary),
+            (None, "💡", discord.ButtonStyle.secondary),
+            (None, "🗑️", discord.ButtonStyle.red),
         ]
 
     asyncio.run(run())
@@ -976,14 +987,18 @@ def test_generate_job_posts_the_five_prompt_buttons(tmp_path):
     action_rows = [child for child in view.walk_children() if isinstance(child, discord.ui.ActionRow)]
     assert len(action_rows) == 1
     assert [
-        child.item.label if isinstance(child, discord.ui.DynamicItem) else child.label
+        (
+            child.item.label if isinstance(child, discord.ui.DynamicItem) else child.label,
+            str(child.item.emoji) if isinstance(child, discord.ui.DynamicItem) else str(child.emoji),
+            child.item.style if isinstance(child, discord.ui.DynamicItem) else child.style,
+        )
         for child in action_rows[0].children
     ] == [
-        "Regenerate",
-        "Edit and Regenerate",
-        "Tips",
-        "Settings",
-        "Delete",
+        (None, "🔁", discord.ButtonStyle.green),
+        (None, "✏️", discord.ButtonStyle.blurple),
+        (None, "⚙️", discord.ButtonStyle.secondary),
+        (None, "💡", discord.ButtonStyle.secondary),
+        (None, "🗑️", discord.ButtonStyle.red),
     ]
     assert view.author_id == 0
     assert view.guild_id == 12345
@@ -996,7 +1011,7 @@ def test_generate_job_posts_the_five_prompt_buttons(tmp_path):
     assert "Requested by MTS Party Prompts" in texts[0]
     assert "WAI Illustrious" in texts[0]
     assert "· tags" not in texts[0]
-    assert "> a cup of tea" in texts
+    assert "-# a cup of tea" in texts
 
 
 def test_see_prompt_details_works_without_a_requesting_user(tmp_path):
@@ -1009,7 +1024,7 @@ def test_see_prompt_details_works_without_a_requesting_user(tmp_path):
             user=SimpleNamespace(id=88),
             response=SimpleNamespace(send_message=AsyncMock(), is_done=lambda: False),
         )
-        await _button(view, "Settings").callback(clicker)
+        await _button(view, "⚙️").callback(clicker)
         kwargs = clicker.response.send_message.await_args.kwargs
         assert kwargs["ephemeral"] is True
         embed = kwargs["embed"]
@@ -1048,7 +1063,7 @@ def test_delete_on_a_job_post_needs_the_moderator_role(monkeypatch, tmp_path):
             response=SimpleNamespace(send_message=AsyncMock()),
             message=SimpleNamespace(delete=denied_delete),
         )
-        await _button(view, "Delete").callback(stranger)
+        await _button(view, "🗑️").callback(stranger)
         denied_delete.assert_not_awaited()
         assert stranger.response.send_message.await_args.kwargs["ephemeral"] is True
         assert "permission" in stranger.response.send_message.await_args.args[0].lower()
@@ -1059,7 +1074,7 @@ def test_delete_on_a_job_post_needs_the_moderator_role(monkeypatch, tmp_path):
             response=SimpleNamespace(send_message=AsyncMock(), defer=AsyncMock()),
             message=SimpleNamespace(delete=allowed_delete),
         )
-        await _button(view, "Delete").callback(moderator)
+        await _button(view, "🗑️").callback(moderator)
         moderator.response.defer.assert_awaited()
         allowed_delete.assert_awaited()
         moderator.response.send_message.assert_not_awaited()
@@ -1086,7 +1101,7 @@ def test_job_post_buttons_use_the_clicker_not_an_inbox_user(tmp_path):
             client=SimpleNamespace(get_cog=lambda name: clicker_cog if name == "ImageDiffusion" else None),
             message=SimpleNamespace(delete=AsyncMock()),
         )
-        await _button(view, "Regenerate").callback(clicker)
+        await _button(view, "🔁").callback(clicker)
         assert len(enqueued) == 1
         entry, interaction, kwargs = enqueued[0]
         assert interaction is clicker
@@ -1101,7 +1116,7 @@ def test_job_post_buttons_use_the_clicker_not_an_inbox_user(tmp_path):
             response=SimpleNamespace(send_message=AsyncMock(), is_done=lambda: False),
             client=SimpleNamespace(get_cog=lambda name: editor_cog if name == "ImageDiffusion" else None),
         )
-        await _button(view, "Edit and Regenerate").callback(editor)
+        await _button(view, "✏️").callback(editor)
         opened = editor.response.send_message.await_args.kwargs
         assert opened["ephemeral"] is True
         assert isinstance(opened["view"], ImageGenPrefView)
@@ -1113,7 +1128,7 @@ def test_job_post_buttons_use_the_clicker_not_an_inbox_user(tmp_path):
             response=SimpleNamespace(send_message=AsyncMock(), is_done=lambda: False),
             client=SimpleNamespace(get_cog=lambda name: None),
         )
-        await _button(view, "Edit and Regenerate").callback(missing)
+        await _button(view, "✏️").callback(missing)
         assert missing.response.send_message.await_args.kwargs["ephemeral"] is True
         assert "unavailable" in missing.response.send_message.await_args.args[0].lower()
 
@@ -1122,7 +1137,7 @@ def test_job_post_buttons_use_the_clicker_not_an_inbox_user(tmp_path):
             response=SimpleNamespace(send_message=AsyncMock(), is_done=lambda: False),
             client=SimpleNamespace(get_cog=lambda name: None),
         )
-        await _button(view, "Regenerate").callback(regen_missing)
+        await _button(view, "🔁").callback(regen_missing)
         assert regen_missing.response.send_message.await_args.kwargs["ephemeral"] is True
         assert "unavailable" in regen_missing.response.send_message.await_args.args[0].lower()
         assert len(enqueued) == 1
@@ -1228,7 +1243,7 @@ def test_generate_posts_disable_mentions_when_the_text_pings_everyone(tmp_path):
     assert all("<@999> look" not in text for text in texts)
     assert "<@" not in texts[0]
     assert "@" not in texts[0]
-    assert "> a panda" in texts
+    assert "-# a panda" in texts
 
 
 def test_later_generate_failure_posts_nothing(tmp_path):

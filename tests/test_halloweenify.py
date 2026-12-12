@@ -907,7 +907,7 @@ def test_prompt_details_show_preset_and_details_and_regenerate_keeps_the_costume
         button = next(
             child
             for child in view.walk_children()
-            if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == "Settings"
+            if isinstance(child, discord.ui.Button) and str(getattr(child, "emoji", "")) == "⚙️"
         )
         await button.callback(details_interaction)
         embed = details_interaction.response.send_message.await_args.kwargs["embed"]
@@ -925,7 +925,7 @@ def test_prompt_details_show_preset_and_details_and_regenerate_keeps_the_costume
         regenerate = next(
             child
             for child in view.walk_children()
-            if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == "Regenerate"
+            if isinstance(child, discord.ui.Button) and str(getattr(child, "emoji", "")) == "🔁"
         )
         await regenerate.callback(regen)
         assert len(picks) == 1
@@ -1166,7 +1166,7 @@ def test_costume_with_frame_queues_and_keeps_the_queued_message():
         regenerate = next(
             child
             for child in view.walk_children()
-            if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == "Regenerate"
+            if isinstance(child, discord.ui.Button) and str(getattr(child, "emoji", "")) == "🔁"
         )
         await regenerate.callback(regen)
         assert cog.entries[1].halloween_frame == "pumpkin"
