@@ -4,6 +4,21 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.22 — 2026-12-11
+
+**PooperScooper v2.9.22 🐶💩**
+
+### Image generation
+- Image results now come as a card with the model name and a color stripe, and long prompts get a Show full prompt button that opens the whole prompt in place.
+- Every image card has a 💡 Tips button with short prompt tips written for that specific model.
+- The default model is now One Obsession Anima, which follows plain English prompts, instead of WAI Illustrious.
+- Model picker labels now say whether a model likes tags (tags) or plain English (plain English).
+- The bottom of each image card shows the seed, the image size, and how long it took.
+- See prompt details is now called Settings and shows the same details as before.
+
+### Background
+- Every generation now logs its full settings (seed, size, steps, CFG, sampler, scheduler, negative prompt) for admins.
+
 ## v2.9.21 — 2026-12-10
 
 **PooperScooper v2.9.21 🐶💩**
