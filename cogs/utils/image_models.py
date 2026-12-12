@@ -160,6 +160,7 @@ class ImageCreation:
         output_width: Optional[int] = None,
         output_height: Optional[int] = None,
         guild_id: Optional[int] = None,
+        generation_settings: Optional[dict] = None,
     ):
         self.interaction: discord.Interaction = interaction
         self.negative_prompt = negative_prompt
@@ -200,6 +201,10 @@ class ImageCreation:
         self.output_height: Optional[int] = None if output_height is None else int(output_height)
         # Inbox jobs have no Interaction. 0 and junk are the same as missing.
         self.guild_id: Optional[int] = _optional_guild_id(guild_id)
+        # Settings extracted from the exact workflow submitted to ComfyUI (seed, size, sampler, etc.).
+        self.generation_settings: Optional[dict] = (
+            dict(generation_settings) if isinstance(generation_settings, dict) else None
+        )
 
 
 class ComfyOutput:
@@ -385,6 +390,7 @@ class BaseComfyWorkflowModel:
 
         gen_start = time.time()
         settings = extract_generation_settings(workflow_api)
+        image.generation_settings = settings
         self.log.info(format_generation_log(self.name, positive_prompt, negative_prompt, settings))
         log.debug(f"Sending prompt to ComfyUI: {json.dumps(workflow_api, indent=1)}")
         result = comfy_client.post_prompt(
@@ -567,6 +573,7 @@ class ComfyKrea2TurboModel(BaseComfyWorkflowModel):
 
         gen_start = time.time()
         settings = extract_generation_settings(workflow_api)
+        image.generation_settings = settings
         self.log.info(format_generation_log(self.name, positive_prompt, negative_prompt, settings))
         log.debug(f"Sending prompt to ComfyUI: {json.dumps(workflow_api, indent=1)}")
         result = comfy_client.post_prompt(
@@ -821,6 +828,7 @@ class ComfyKrea2IdentityEditModel(BaseComfyWorkflowModel):
 
             gen_start = time.time()
             settings = extract_generation_settings(workflow_api)
+            image.generation_settings = settings
             self.log.info(format_generation_log(self.name, instruction, "", settings))
             self.log.info(
                 "Krea2 Identity Edit: instruction=%r size=%sx%s (upload ephemeral)",

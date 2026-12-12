@@ -97,7 +97,20 @@ def _tiny_png() -> bytes:
 
 
 def _button(view, label: str):
-    return next(child for child in view.children if getattr(child, "label", None) == label)
+    for child in view.walk_children():
+        if isinstance(child, discord.ui.DynamicItem) and getattr(child.item, "label", None) == label:
+            return child
+        if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == label:
+            return child
+    raise StopIteration(label)
+
+
+def _card_texts(view) -> list[str]:
+    return [
+        child.content
+        for child in view.walk_children()
+        if isinstance(child, discord.ui.TextDisplay)
+    ]
 
 
 def _bot(channel, image_cog=None):
@@ -535,10 +548,12 @@ def test_generate_uses_the_shared_queue_one_prompt_at_a_time(tmp_path):
         assert call["view"].guild_id == 5150
         assert call["view"].message is not None
         assert call["view"].llm_prompt_enhance is False
-        assert call["content"] == (
-            "Set\nqueued\n"
-            f"**{prompt} \u2014 `anime_wai_illustrious` \u2014 Requested by MTS Party Prompts**"
-        )
+        assert "content" not in call
+        texts = _card_texts(call["view"])
+        assert texts[0] == "Set\nqueued"
+        assert "Requested by MTS Party Prompts" in texts[1]
+        assert "WAI Illustrious · tags" in texts[1]
+        assert f"> {prompt}" in texts
     assert (tmp_path / "done" / "gen.json").is_file()
 
 
@@ -681,7 +696,8 @@ def test_generate_stays_in_the_inbox_until_comfy_is_ready(tmp_path):
     assert "files" not in channel.calls[0]
     assert channel.calls[0]["file"].filename == "generated.png"
     assert isinstance(channel.calls[0]["view"], PromptDetailButton)
-    assert "Requested by MTS Party Prompts" in channel.calls[0]["content"]
+    assert "content" not in channel.calls[0]
+    assert any("Requested by MTS Party Prompts" in text for text in _card_texts(channel.calls[0]["view"]))
 
 
 def test_enqueue_background_shares_the_image_queue():
@@ -831,7 +847,11 @@ def test_generation_caption_uses_a_mention_or_plain_attribution():
             allowed_mentions=mentions,
         )
         call = channel.calls[0]
-        assert call["content"] == "**a ceramic cup \u2014 `anime_wai_illustrious` \u2014 <@42>**"
+        assert "content" not in call
+        texts = _card_texts(call["view"])
+        assert "<@42>" in texts[0]
+        assert "WAI Illustrious · tags" in texts[0]
+        assert "> a ceramic cup" in texts
         assert call["allowed_mentions"] is mentions
         assert call["allowed_mentions"].users is True
         assert call["allowed_mentions"].replied_user is True
@@ -840,7 +860,7 @@ def test_generation_caption_uses_a_mention_or_plain_attribution():
         assert call["view"].guild_id == 9
         assert call["view"].message is not None
 
-        long_prompt = "p" * 161
+        long_prompt = "p" * 305
         long_image = ImageCreation(long_prompt, Models.ANIME_WAI_ILLUSTRIOUS, interaction=None)
         long_channel = Channel()
         await post_generation_result(
@@ -856,12 +876,14 @@ def test_generation_caption_uses_a_mention_or_plain_attribution():
             attribution=GENERATE_ATTRIBUTION,
             content_prefix="Title\nCaption",
         )
-        posted = long_channel.calls[0]["content"]
-        assert posted.startswith("Title\nCaption\n")
-        assert posted.endswith("-# Full prompt in **See prompt details**")
-        assert "Requested by MTS Party Prompts" in posted
-        assert "<@" not in posted
-        assert "@" not in posted.split("\n", 2)[-1]
+        long_call = long_channel.calls[0]
+        assert "content" not in long_call
+        long_texts = _card_texts(long_call["view"])
+        assert long_texts[0] == "Title\nCaption"
+        assert "Requested by MTS Party Prompts" in long_texts[1]
+        assert "<@" not in long_texts[1]
+        assert "@" not in long_texts[1]
+        assert _button(long_call["view"], "Show full prompt") is not None
 
     asyncio.run(run())
 
@@ -886,7 +908,11 @@ def test_slash_generation_posts_through_the_shared_helper(monkeypatch):
         cog.comfy_startup_error = None
         await ImageDiffusion._image_generation_interaction(cog, image)
         call = channel.calls[0]
-        assert call["content"] == "**a mountain \u2014 `anime_wai_illustrious` \u2014 <@42>**"
+        assert "content" not in call
+        texts = _card_texts(call["view"])
+        assert "<@42>" in texts[0]
+        assert "WAI Illustrious · tags" in texts[0]
+        assert "> a mountain" in texts
         assert call["file"].filename == "generated.png"
         assert call["view"].author_id == 42
         assert call["view"].guild_id == 77
@@ -896,16 +922,20 @@ def test_slash_generation_posts_through_the_shared_helper(monkeypatch):
         assert call["view"].message is not None
         assert call["allowed_mentions"].users is True
         assert call["allowed_mentions"].replied_user is True
+        action_rows = [
+            child for child in call["view"].walk_children() if isinstance(child, discord.ui.ActionRow)
+        ]
+        assert len(action_rows) == 1
         labels = [
             child.item.label if isinstance(child, discord.ui.DynamicItem) else child.label
-            for child in call["view"].children
+            for child in action_rows[0].children
         ]
         assert labels == [
-            "See prompt details",
-            "Edit and Regenerate",
             "Regenerate",
+            "Edit and Regenerate",
+            "Tips",
+            "Settings",
             "Delete",
-            "Tips for this model",
         ]
 
     asyncio.run(run())
@@ -939,24 +969,28 @@ def test_generate_job_posts_the_five_prompt_buttons(tmp_path):
     assert len(channel.calls) == 1
     view = channel.calls[0]["view"]
     assert isinstance(view, PromptDetailButton)
+    action_rows = [child for child in view.walk_children() if isinstance(child, discord.ui.ActionRow)]
+    assert len(action_rows) == 1
     assert [
         child.item.label if isinstance(child, discord.ui.DynamicItem) else child.label
-        for child in view.children
+        for child in action_rows[0].children
     ] == [
-        "See prompt details",
-        "Edit and Regenerate",
         "Regenerate",
+        "Edit and Regenerate",
+        "Tips",
+        "Settings",
         "Delete",
-        "Tips for this model",
     ]
     assert view.author_id == 0
     assert view.guild_id == 12345
     assert view.message is not None
     assert view.timeout == 900
-    assert channel.calls[0]["content"] == (
-        "Tea\nhot\n"
-        "**a cup of tea \u2014 `anime_wai_illustrious` \u2014 Requested by MTS Party Prompts**"
-    )
+    assert "content" not in channel.calls[0]
+    texts = _card_texts(view)
+    assert texts[0] == "Tea\nhot"
+    assert "Requested by MTS Party Prompts" in texts[1]
+    assert "WAI Illustrious · tags" in texts[1]
+    assert "> a cup of tea" in texts
 
 
 def test_see_prompt_details_works_without_a_requesting_user(tmp_path):
@@ -969,7 +1003,7 @@ def test_see_prompt_details_works_without_a_requesting_user(tmp_path):
             user=SimpleNamespace(id=88),
             response=SimpleNamespace(send_message=AsyncMock(), is_done=lambda: False),
         )
-        await _button(view, "See prompt details").callback(clicker)
+        await _button(view, "Settings").callback(clicker)
         kwargs = clicker.response.send_message.await_args.kwargs
         assert kwargs["ephemeral"] is True
         embed = kwargs["embed"]
@@ -1157,7 +1191,8 @@ def test_generate_posts_when_the_configured_channel_is_production(tmp_path):
     assert mentions.users is False
     assert mentions.roles is False
     assert mentions.replied_user is False
-    assert "Requested by MTS Party Prompts" in call["content"]
+    assert "content" not in call
+    assert any("Requested by MTS Party Prompts" in text for text in _card_texts(call["view"]))
     assert (tmp_path / "done" / "gen.json").is_file()
     assert not (tmp_path / "failed" / "gen.error.txt").exists()
     assert len(diffusion.created) == 1
@@ -1180,14 +1215,13 @@ def test_generate_posts_disable_mentions_when_the_text_pings_everyone(tmp_path):
     assert mentions.users is False
     assert mentions.roles is False
     assert mentions.replied_user is False
-    lines = call["content"].split("\n")
-    assert lines == [
-        "@everyone party",
-        "<@999> look",
-        "**a panda \u2014 `anime_wai_illustrious` \u2014 Requested by MTS Party Prompts**",
-    ]
-    assert "<@" not in lines[2]
-    assert "@" not in lines[2]
+    assert "content" not in call
+    texts = _card_texts(call["view"])
+    assert texts[0] == "@everyone party\n<@999> look"
+    assert "Requested by MTS Party Prompts" in texts[1]
+    assert "<@" not in texts[1]
+    assert "@" not in texts[1]
+    assert "> a panda" in texts
 
 
 def test_later_generate_failure_posts_nothing(tmp_path):

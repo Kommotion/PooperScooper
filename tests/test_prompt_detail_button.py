@@ -43,7 +43,12 @@ def _view(*, author_id: int = 7, guild_id: int = 10) -> PromptDetailButton:
 
 
 def _button(view, label: str):
-    return next(child for child in view.children if getattr(child, "label", None) == label)
+    for child in view.walk_children():
+        if isinstance(child, ModelTipsButton) and child.item.label == label:
+            return child
+        if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == label:
+            return child
+    raise StopIteration(label)
 
 
 def _click(*, user_id: int, roles=None, cog=None, send_message=None, defer=None, delete=None):
@@ -70,8 +75,8 @@ def _mod_role(monkeypatch, role_id: int = 42):
 
 def _assert_disabled(view) -> None:
     assert view.children
-    tips = [child for child in view.children if isinstance(child, ModelTipsButton)]
-    buttons = [child for child in view.children if not isinstance(child, ModelTipsButton)]
+    tips = [child for child in view.walk_children() if isinstance(child, ModelTipsButton)]
+    buttons = [child for child in view.walk_children() if isinstance(child, discord.ui.Button)]
     assert len(tips) == 1
     assert len(buttons) == 4
     assert all(child.disabled for child in buttons)
@@ -87,10 +92,10 @@ def test_on_timeout_ignores_unknown_message(caplog):
 
     async def run():
         view = _view()
-        for child in view.children:
+        for child in view.walk_children():
             if isinstance(child, ModelTipsButton):
                 assert child.item.disabled is False
-            else:
+            elif isinstance(child, discord.ui.Button):
                 assert not child.disabled
         view.message = SimpleNamespace(edit=edit)
         with caplog.at_level(logging.DEBUG, logger="cogs.imagediffusion"):
@@ -142,12 +147,12 @@ def test_on_timeout_disables_buttons_on_the_message_that_is_still_there():
             seen["view"] = kwargs["view"]
             seen["disabled"] = [
                 child.disabled
-                for child in kwargs["view"].children
-                if not isinstance(child, ModelTipsButton)
+                for child in kwargs["view"].walk_children()
+                if isinstance(child, discord.ui.Button)
             ]
             seen["tips_disabled"] = [
                 child.item.disabled
-                for child in kwargs["view"].children
+                for child in kwargs["view"].walk_children()
                 if isinstance(child, ModelTipsButton)
             ]
 
@@ -164,7 +169,7 @@ def test_prompt_details_still_send_the_ephemeral_embed():
     async def run():
         view = _view()
         interaction = _click(user_id=8)
-        await _button(view, "See prompt details").callback(interaction)
+        await _button(view, "Settings").callback(interaction)
         kwargs = interaction.response.send_message.await_args.kwargs
         assert kwargs["ephemeral"] is True
         embed = kwargs["embed"]
@@ -190,7 +195,7 @@ def test_prompt_details_ignore_unknown_interaction(caplog):
         view = _view()
         interaction = _click(user_id=8, send_message=send_message)
         with caplog.at_level(logging.DEBUG, logger="cogs.imagediffusion"):
-            await _button(view, "See prompt details").callback(interaction)
+            await _button(view, "Settings").callback(interaction)
 
     _run(run())
     assert "interaction expired" in caplog.text

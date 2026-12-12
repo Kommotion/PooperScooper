@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 import asyncio
+import re
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
+
+import discord
 
 from cogs.imagediffusion import (
     ImageDiffusion,
@@ -13,13 +16,18 @@ from cogs.imagediffusion import (
     PromptDetailButton,
 )
 from cogs.utils.image_model_tips import (
+    DEFAULT_MODEL_CARD_STYLE,
+    MODEL_CARD_STYLES,
     MODEL_STYLE,
     MODEL_TIPS,
     PICKER_MODELS,
     PLAIN,
     TAGS,
     TIPS_FALLBACK,
+    get_model_card_style,
     get_model_tips,
+    is_tag_style_model,
+    model_style_label,
     picker_description,
     picker_label,
 )
@@ -55,23 +63,82 @@ def test_default_model_is_one_obsession_anima_and_first_in_picker_and_choices():
 
 
 def test_every_picker_model_has_style_and_tips():
-    for model, _, _ in PICKER_MODELS:
+    seen_tips: set[str] = set()
+    seen_bodies: set[str] = set()
+    seen_colors: set[int] = set()
+
+    for model in Models:
         assert model in MODEL_STYLE
         assert MODEL_STYLE[model] in {TAGS, PLAIN}
+        assert model in MODEL_CARD_STYLES
+        card_style = get_model_card_style(model)
+        assert isinstance(card_style.accent_color, int)
+        assert card_style.accent_color not in seen_colors
+        seen_colors.add(card_style.accent_color)
+        assert card_style.emoji
+        assert card_style.display_name
+        assert card_style.short_name
+
         assert model.value in MODEL_TIPS
         tips = get_model_tips(model)
         assert tips != TIPS_FALLBACK
         assert 0 < len(tips) < 1500
+        assert tips not in seen_tips
+        seen_tips.add(tips)
+
+        # Strip the model header line so distinctness proves no shared generic template.
+        body = "\n".join(tips.splitlines()[1:]).strip()
+        assert body not in seen_bodies
+        seen_bodies.add(body)
+
+        # Mobile-friendly: examples are quoted lines and inline code stays short.
+        assert any(line.startswith("> ") for line in tips.splitlines())
+        for code_span in re.findall(r"`([^`]+)`", tips):
+            assert len(code_span) <= 25
+
+    for model, _, _ in PICKER_MODELS:
+        assert model in MODEL_STYLE
+        assert model.value in MODEL_TIPS
+
+    assert get_model_card_style(Models.ANIME_WAI_ILLUSTRIOUS).accent_color == 0xF28C28
+    assert get_model_card_style(Models.ANIME_WAI_ILLUSTRIOUS).emoji == "🟠"
+    assert get_model_card_style(None) == DEFAULT_MODEL_CARD_STYLE
+    assert is_tag_style_model(Models.ANIME_WAI_ILLUSTRIOUS) is True
+    assert is_tag_style_model(Models.ONE_OBSESSION_ILLUSTRIOUS) is True
+    assert is_tag_style_model(Models.ONE_OBSESSION_ANIMA) is False
+    assert model_style_label(Models.ANIME_WAI_ILLUSTRIOUS) == "tags"
+    assert model_style_label(Models.ONE_OBSESSION_ANIMA) == "plain English"
 
 
 def test_wai_and_anima_tips_content_and_fallback():
     wai_tips = get_model_tips(Models.ANIME_WAI_ILLUSTRIOUS)
-    assert "2girls" in wai_tips
-    assert "2 anime girls in hip hop outfits at a rap battle in a grunge restroom" in wai_tips
-    assert "2girls, multiple girls, hip hop fashion, rap battle, grunge, restroom" in wai_tips
+    assert "`2girls`" in wai_tips
+    assert "> 2 anime girls in hip hop outfits at a rap battle in a grunge restroom" in wai_tips
+    assert "> 2girls, multiple girls, hip hop fashion, rap battle, grunge, restroom" in wai_tips
 
     anima_tips = get_model_tips(Models.ONE_OBSESSION_ANIMA)
     assert "plain english" in anima_tips.lower()
+    assert "booru tags" in anima_tips.lower()
+
+    for cfg1_model in (
+        Models.KREA2_TURBO,
+        Models.FLUX3_KLEIN_INT8,
+        Models.REDCRAFT,
+        Models.QWEN_IMAGE_21,
+        Models.LUSTIFY,
+        Models.KREA2_IDENTITY_EDIT,
+    ):
+        cfg1_tips = get_model_tips(cfg1_model).lower()
+        assert "cfg 1" in cfg1_tips
+        assert "negative" in cfg1_tips
+
+    qwen_tips = get_model_tips(Models.QWEN_IMAGE_21).lower()
+    assert "text" in qwen_tips
+    assert "quotes" in qwen_tips
+
+    edit_tips = get_model_tips(Models.KREA2_IDENTITY_EDIT).lower()
+    assert "uploaded image" in edit_tips
+    assert "instruction" in edit_tips
 
     assert get_model_tips("unknown_model_key") == TIPS_FALLBACK
     assert get_model_tips("") == TIPS_FALLBACK
@@ -118,24 +185,29 @@ def test_prompt_detail_button_has_five_buttons_and_tips_survives_timeout():
             gen_time=1.5,
             guild_id=456,
         )
+        assert isinstance(view, discord.ui.LayoutView)
+        assert view.has_components_v2() is True
+        action_rows = [child for child in view.walk_children() if isinstance(child, discord.ui.ActionRow)]
+        assert len(action_rows) == 1
         labels = [
             child.item.label if isinstance(child, ModelTipsButton) else child.label
-            for child in view.children
+            for child in action_rows[0].children
         ]
         assert labels == [
-            "See prompt details",
-            "Edit and Regenerate",
             "Regenerate",
+            "Edit and Regenerate",
+            "Tips",
+            "Settings",
             "Delete",
-            "Tips for this model",
         ]
 
         await view.on_timeout()
-        tips_children = [child for child in view.children if isinstance(child, ModelTipsButton)]
-        other_children = [child for child in view.children if not isinstance(child, ModelTipsButton)]
+        tips_children = [child for child in view.walk_children() if isinstance(child, ModelTipsButton)]
+        other_buttons = [child for child in view.walk_children() if isinstance(child, discord.ui.Button)]
         assert len(tips_children) == 1
         assert tips_children[0].item.disabled is False
-        assert all(child.disabled is True for child in other_children)
+        assert len(other_buttons) == 4
+        assert all(child.disabled is True for child in other_buttons)
 
     asyncio.run(scenario())
 

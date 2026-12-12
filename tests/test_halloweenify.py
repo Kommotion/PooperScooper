@@ -904,7 +904,11 @@ def test_prompt_details_show_preset_and_details_and_regenerate_keeps_the_costume
             user=SimpleNamespace(id=8),
             response=SimpleNamespace(send_message=AsyncMock(), is_done=lambda: False),
         )
-        button = next(child for child in view.children if getattr(child, "label", None) == "See prompt details")
+        button = next(
+            child
+            for child in view.walk_children()
+            if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == "Settings"
+        )
         await button.callback(details_interaction)
         embed = details_interaction.response.send_message.await_args.kwargs["embed"]
         fields = {field.name: field.value for field in embed.fields}
@@ -918,7 +922,11 @@ def test_prompt_details_show_preset_and_details_and_regenerate_keeps_the_costume
             response=SimpleNamespace(send_message=AsyncMock()),
             client=SimpleNamespace(get_cog=lambda name: cog),
         )
-        regenerate = next(child for child in view.children if getattr(child, "label", None) == "Regenerate")
+        regenerate = next(
+            child
+            for child in view.walk_children()
+            if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == "Regenerate"
+        )
         await regenerate.callback(regen)
         assert len(picks) == 1
         again = cog.entries[1]
@@ -1155,7 +1163,11 @@ def test_costume_with_frame_queues_and_keeps_the_queued_message():
             response=SimpleNamespace(send_message=AsyncMock()),
             client=SimpleNamespace(get_cog=lambda name: cog),
         )
-        regenerate = next(child for child in view.children if getattr(child, "label", None) == "Regenerate")
+        regenerate = next(
+            child
+            for child in view.walk_children()
+            if isinstance(child, discord.ui.Button) and getattr(child, "label", None) == "Regenerate"
+        )
         await regenerate.callback(regen)
         assert cog.entries[1].halloween_frame == "pumpkin"
         assert cog.entries[1].prompt == entry.prompt

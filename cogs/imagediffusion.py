@@ -43,9 +43,20 @@ from cogs.utils.image_models import (
 )
 from cogs.utils.image_model_tips import (
     PICKER_MODELS,
+    get_model_card_style,
     get_model_tips,
     picker_description,
     picker_label,
+)
+from cogs.utils.image_result_card import (
+    PROMPT_CARD_PREVIEW_CHARS,
+    SHOW_FULL_PROMPT_LABEL,
+    SHOW_LESS_PROMPT_LABEL,
+    assert_card_within_limits,
+    build_card_container,
+    extract_real_seed,
+    prepare_card_texts,
+    resolve_image_dimensions,
 )
 from PIL import Image as PILImage
 from cogs.utils import comfy_client
@@ -61,7 +72,7 @@ GENERATION_TIMEOUT_LLM_ENHANCE_SEC = 1800  # 30 min — enhance + sample
 # above, then interrupts the prompt and deletes files. This grace lets that
 # cleanup finish before the outer wait cancels the worker.
 GENERATION_CANCEL_GRACE_SEC = 60
-# Max chars of the user prompt shown above the image (full text is in "See prompt details").
+# Max chars for short prompt previews in queued/error messages.
 PROMPT_PREVIEW_MAX_CHARS = 160
 # Discord embed field value limit.
 DISCORD_EMBED_FIELD_MAX = 1024
@@ -286,44 +297,6 @@ def generation_caption(image: ImageCreation, preview: str, attribution: str | No
     return f"**{preview} — `{image.model}` — {who}**"
 
 
-def _with_content_prefix(body: str, content_prefix: str) -> str:
-    """Put ``content_prefix`` on its own lines above ``body``, within 2000 chars.
-
-    The body (the /imagegen line) is kept intact. Only the prefix is trimmed
-    when the sum would exceed Discord's content limit.
-    """
-    prefix = content_prefix or ""
-    if not prefix:
-        return body
-    combined = f"{prefix}\n{body}"
-    if len(combined) <= 2000:
-        return combined
-    room = 2000 - len(body) - 1
-    if room <= 0:
-        return body[:2000]
-    if room <= 3:
-        trimmed = prefix[:room]
-    else:
-        trimmed = prefix[: room - 3] + "..."
-    return f"{trimmed}\n{body}"
-
-
-def generation_message(
-    image: ImageCreation,
-    attribution: str | None = None,
-    content_prefix: str = "",
-) -> str:
-    """Caption plus the long-prompt note, with an optional title block above it."""
-    raw_prompt = (image.prompt or "").strip()
-    preview = _preview_prompt(raw_prompt)
-    content = generation_caption(image, preview, attribution)
-    if len(raw_prompt) > PROMPT_PREVIEW_MAX_CHARS and not (
-        image.model == Models.KREA2_IDENTITY_EDIT and image.retain_source
-    ):
-        content += "\n-# Full prompt in **See prompt details**"
-    return _with_content_prefix(content, content_prefix)
-
-
 def _image_diffusion_from(interaction):
     """The ImageDiffusion cog on this interaction's client, or None."""
     client = getattr(interaction, "client", None)
@@ -454,6 +427,46 @@ def _record_image_result(bot, image, *, seconds, success: bool) -> None:
     )
 
 
+def build_generation_card(
+    image: ImageCreation,
+    *,
+    positive: str,
+    negative: str,
+    gen_time: float,
+    author_id: int,
+    guild_id: int | None,
+    attribution: str | None = None,
+    content_prefix: str = "",
+    media_filenames: typing.Sequence[str] = ("generated.png",),
+    result_image: PILImage.Image | None = None,
+    png_bytes: bytes | None = None,
+) -> "PromptDetailButton":
+    """Build the Components V2 LayoutView card for one generation result."""
+    settings = getattr(image, "generation_settings", None)
+    seed = extract_real_seed(image)
+    width, height = resolve_image_dimensions(
+        result_image=result_image,
+        png_bytes=png_bytes,
+        settings=settings,
+    )
+    return PromptDetailButton(
+        user_prompt=image.prompt,
+        user_negative=image.negative_prompt,
+        positive=positive,
+        negative=negative,
+        image=image,
+        author_id=author_id,
+        gen_time=gen_time,
+        guild_id=guild_id,
+        attribution=attribution,
+        content_prefix=content_prefix,
+        media_filenames=tuple(media_filenames),
+        image_width=width,
+        image_height=height,
+        seed=seed,
+    )
+
+
 async def post_generation_result(
     channel,
     image: ImageCreation,
@@ -469,14 +482,13 @@ async def post_generation_result(
     attribution: str | None = None,
     content_prefix: str = "",
 ):
-    """Post one /imagegen result: caption, PNG, and PromptDetailButton.
+    """Post one /imagegen result as a Components V2 card with PNG attachment(s).
 
-    Slash commands pass the interaction user's mention via ``generation_caption``
-    (leave ``attribution`` empty) and their allowed mentions. Inbox generate
-    jobs pass a plain-text ``attribution``, ``author_id`` 0, and mentions none.
-    ``content_prefix`` is the job title and caption, on their own lines above
-    the /imagegen line. ``view.message`` is set so the button timeout can
-    disable the controls.
+    Slash commands leave ``attribution`` empty so the card header mentions the
+    requester with their allowed mentions. Inbox generate jobs pass plain-text
+    ``attribution``, ``author_id`` 0, and mentions none. ``content_prefix`` is
+    placed first inside the card container when present. ``view.message`` is set
+    so the button timeout can disable the controls.
     """
     # Drop Identity Edit uploads once the result exists. Halloweenify sets
     # retain_source so Regenerate can still reuse the caller's avatar.
@@ -493,38 +505,43 @@ async def post_generation_result(
                 result_image,
                 getattr(image, "halloween_frame", "") or None,
             )
+            media_filenames = tuple(item.filename for item in result_files)
         elif png_bytes is not None:
             single_buffer = BytesIO(png_bytes)
             single_file = discord.File(single_buffer, filename="generated.png")
+            media_filenames = ("generated.png",)
         elif result_image is not None:
             single_buffer = BytesIO()
             result_image.save(single_buffer, format="PNG")
             single_buffer.seek(0)
             single_file = discord.File(single_buffer, filename="generated.png")
+            media_filenames = ("generated.png",)
         else:
             raise ValueError("post_generation_result needs png bytes or a PIL image")
 
-        prompt_details = PromptDetailButton(
-            user_prompt=image.prompt,
-            user_negative=image.negative_prompt,
+        card_view = build_generation_card(
+            image,
             positive=positive,
             negative=negative,
-            image=image,
-            author_id=author_id,
             gen_time=gen_time,
+            author_id=author_id,
             guild_id=guild_id,
+            attribution=attribution,
+            content_prefix=content_prefix,
+            media_filenames=media_filenames,
+            result_image=result_image,
+            png_bytes=png_bytes,
         )
         send_kwargs = {
-            "content": generation_message(image, attribution, content_prefix),
-            "view": prompt_details,
+            "view": card_view,
             "allowed_mentions": allowed_mentions,
         }
         if result_files:
             send_kwargs["files"] = result_files
         else:
             send_kwargs["file"] = single_file
-        prompt_details.message = await channel.send(**send_kwargs)
-        return prompt_details.message
+        card_view.message = await channel.send(**send_kwargs)
+        return card_view.message
     finally:
         for item in result_files:
             try:
@@ -841,7 +858,7 @@ class ModelTipsButton(
         self.model = model_key
         super().__init__(
             ui.Button(
-                label="Tips for this model",
+                label="Tips",
                 style=discord.ButtonStyle.secondary,
                 emoji="💡",
                 custom_id=f"imgtips:{model_key}",
@@ -865,9 +882,25 @@ class ModelTipsButton(
         )
 
 
-class PromptDetailButton(ui.View):
-    def __init__(self, user_prompt: str, user_negative: str, positive: str, negative: str,
-                 image: ImageCreation, author_id: int, gen_time: float, guild_id: int):
+class PromptDetailButton(ui.LayoutView):
+    def __init__(
+        self,
+        user_prompt: str,
+        user_negative: str,
+        positive: str,
+        negative: str,
+        image: ImageCreation,
+        author_id: int,
+        gen_time: float,
+        guild_id: int | None,
+        *,
+        attribution: str | None = None,
+        content_prefix: str = "",
+        media_filenames: typing.Sequence[str] = ("generated.png",),
+        image_width: int | None = None,
+        image_height: int | None = None,
+        seed: int | None = None,
+    ):
         super().__init__(timeout=900)
 
         self.user_prompt = user_prompt
@@ -896,13 +929,90 @@ class PromptDetailButton(ui.View):
         self.already_clicked_prompt_details = set()
         self._cooldown = {}
         self._cooldown_seconds = 30
-        self.add_item(ModelTipsButton(image.model.value))
+
+        settings = getattr(image, "generation_settings", None)
+        resolved_seed = seed if seed is not None else extract_real_seed(image)
+        if image_width is None or image_height is None:
+            fallback_w, fallback_h = resolve_image_dimensions(settings=settings)
+            image_width = image_width if image_width is not None else fallback_w
+            image_height = image_height if image_height is not None else fallback_h
+
+        self.seed = resolved_seed
+        self.image_width = image_width
+        self.image_height = image_height
+        self._prompt_expanded = False
+        self._texts = prepare_card_texts(
+            image=image,
+            user_prompt=user_prompt,
+            attribution=attribution,
+            content_prefix=content_prefix,
+            seed=resolved_seed,
+            width=image_width,
+            height=image_height,
+            gen_time=gen_time,
+        )
+
+        self._prompt_toggle_button: ui.Button | None = None
+        if self._texts.has_prompt_toggle:
+            toggle_btn = ui.Button(
+                label=SHOW_FULL_PROMPT_LABEL,
+                style=discord.ButtonStyle.secondary,
+            )
+
+            async def _toggle_cb(interaction: discord.Interaction, _btn=toggle_btn):
+                await self.toggle_prompt_button(interaction, _btn)
+
+            toggle_btn.callback = _toggle_cb
+            self._prompt_toggle_button = toggle_btn
+
+        regen_btn = ui.Button(label="Regenerate", style=discord.ButtonStyle.green)
+
+        async def _regen_cb(interaction: discord.Interaction, _btn=regen_btn):
+            await self.regenerate_button(interaction, _btn)
+
+        regen_btn.callback = _regen_cb
+
+        edit_btn = ui.Button(label="Edit and Regenerate", style=discord.ButtonStyle.blurple)
+
+        async def _edit_cb(interaction: discord.Interaction, _btn=edit_btn):
+            await self.edit_regenerate_button(interaction, _btn)
+
+        edit_btn.callback = _edit_cb
+
+        tips_btn = ModelTipsButton(image.model.value)
+
+        settings_btn = ui.Button(label="Settings", style=discord.ButtonStyle.secondary)
+
+        async def _settings_cb(interaction: discord.Interaction, _btn=settings_btn):
+            await self.show_prompts(interaction, _btn)
+
+        settings_btn.callback = _settings_cb
+
+        delete_btn = ui.Button(label="Delete", style=discord.ButtonStyle.red)
+
+        async def _delete_cb(interaction: discord.Interaction, _btn=delete_btn):
+            await self.delete_button(interaction, _btn)
+
+        delete_btn.callback = _delete_cb
+
+        self.action_row = ui.ActionRow(regen_btn, edit_btn, tips_btn, settings_btn, delete_btn)
+        style = get_model_card_style(image.model)
+        self.container, self._prompt_display = build_card_container(
+            style=style,
+            texts=self._texts,
+            media_filenames=tuple(media_filenames),
+            action_row=self.action_row,
+            prompt_toggle_button=self._prompt_toggle_button,
+        )
+        self.add_item(self.container)
+        assert_card_within_limits(self)
 
     async def on_timeout(self) -> None:
-        for item in self.children:
+        for item in self.walk_children():
             if isinstance(item, ModelTipsButton):
                 continue
-            item.disabled = True
+            if isinstance(item, ui.Button):
+                item.disabled = True
         message = getattr(self, "message", None)
         if message is None:
             return
@@ -913,7 +1023,23 @@ class PromptDetailButton(ui.View):
             expired_debug=True,
         )
 
-    @ui.button(label="See prompt details", style=discord.ButtonStyle.blurple)
+    async def toggle_prompt_button(self, interaction: discord.Interaction, button: ui.Button):
+        if self._prompt_display is None:
+            return
+        self._prompt_expanded = not self._prompt_expanded
+        if self._prompt_expanded:
+            self._prompt_display.content = self._texts.expanded_prompt
+            button.label = SHOW_LESS_PROMPT_LABEL
+        else:
+            self._prompt_display.content = self._texts.collapsed_prompt
+            button.label = SHOW_FULL_PROMPT_LABEL
+        assert_card_within_limits(self)
+        await _ignore_discord_http(
+            interaction.response.edit_message(view=self),
+            expired="Prompt toggle interaction expired",
+            failed="Prompt toggle edit failed",
+        )
+
     async def show_prompts(self, interaction: discord.Interaction, button: ui.Button):
         if interaction.user.id in self.already_clicked_prompt_details:
             response = getattr(interaction, "response", None)
@@ -947,7 +1073,6 @@ class PromptDetailButton(ui.View):
         self.already_clicked_prompt_details.add(interaction.user.id)
         await _respond_quietly(interaction, embed=embed, ephemeral=True)
 
-    @ui.button(label="Edit and Regenerate", style=discord.ButtonStyle.green)
     async def edit_regenerate_button(self, interaction: discord.Interaction, button: ui.Button):
         """Opens the same editor as before to tweak prompts/settings before regenerating."""
         now = time.time()
@@ -1001,7 +1126,6 @@ class PromptDetailButton(ui.View):
             ephemeral=True,
         )
 
-    @ui.button(label="Regenerate", style=discord.ButtonStyle.gray)
     async def regenerate_button(self, interaction: discord.Interaction, button: ui.Button):
         """Regenerates the image with the exact same settings (no editing)."""
         now = time.time()
@@ -1073,7 +1197,6 @@ class PromptDetailButton(ui.View):
             failed="Regenerate response failed",
         )
 
-    @ui.button(label="Delete", style=discord.ButtonStyle.red)
     async def delete_button(self, interaction: discord.Interaction, button: ui.Button):
         is_author = interaction.user.id == self.author_id
         moderator_role_id = None
