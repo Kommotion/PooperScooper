@@ -41,6 +41,7 @@ initial_extensions = [
     'cogs.random',
     'cogs.music',
     'cogs.grok',
+    'cogs.mention_replies',
     'cogs.candyhunt',
     'cogs.costume',
     'cogs.malfoyd',
