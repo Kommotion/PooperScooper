@@ -4,6 +4,15 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.28 — 2026-12-12
+
+**PooperScooper v2.9.28 🐶💩**
+
+### Changes
+- PooperScooper's @mention replies are less angry and mix in playful, smug, goofy and happy-drunk moods.
+- Hand him a drink and he loves it.
+- Replies now vary between 1 and 3 sentences.
+
 ## v2.9.27 — 2026-12-12
 
 **PooperScooper v2.9.27 🐶💩**
