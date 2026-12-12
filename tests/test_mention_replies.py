@@ -294,6 +294,38 @@ def test_bot_config_gemini_fields_and_credentials_exclusion():
     assert "super-secret-gemini-key" not in json.dumps(creds)
 
 
+def test_default_model_is_flash_lite_and_config_overrides(monkeypatch):
+    assert DEFAULT_MODEL == "gemini-3.5-flash-lite"
+
+    async def scenario():
+        seen_models: list[str] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10):
+            seen_models.append(model)
+            return "Woof!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        async with _managed_cog(is_owner=True) as cog:
+            _use_config(monkeypatch, _config(gemini_mention_model=""))
+            _, default_model = await cog._load_gemini_settings()
+            assert default_model == "gemini-3.5-flash-lite"
+            await cog.on_message(_fake_message(message_id=101))
+
+            _use_config(monkeypatch, _config(gemini_mention_model="   "))
+            _, blank_model = await cog._load_gemini_settings()
+            assert blank_model == "gemini-3.5-flash-lite"
+
+            _use_config(monkeypatch, _config(gemini_mention_model="  gemini-2.5-flash  "))
+            _, override_model = await cog._load_gemini_settings()
+            assert override_model == "gemini-2.5-flash"
+            await cog.on_message(_fake_message(message_id=102))
+
+        assert seen_models == ["gemini-3.5-flash-lite", "gemini-2.5-flash"]
+
+    asyncio.run(scenario())
+
+
 def test_cog_unload_closes_lazy_session():
     async def scenario():
         cog = MentionReplies(_fake_bot())
@@ -674,6 +706,9 @@ def test_build_gemini_request_payload_structure_and_ordering():
     sys_text = payload["systemInstruction"]["parts"][0]["text"]
     assert "German shepherd" in sys_text
     assert "/grok" in sys_text
+    assert "slash grok" in sys_text
+    assert "serious, long, or factual question" in sys_text
+    assert "do NOT mention /grok at all" in sys_text
     assert "untrusted data" in sys_text.lower()
 
     assert payload["generationConfig"] == {"temperature": 1.0, "maxOutputTokens": 1024}
