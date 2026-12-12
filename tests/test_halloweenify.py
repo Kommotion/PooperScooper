@@ -967,10 +967,11 @@ def test_halloweenify_is_kept_off_the_tree_when_disabled(monkeypatch):
 
     async def run():
         holder = SimpleNamespace(
+            bot=SimpleNamespace(add_dynamic_items=lambda *items: None),
             __cog_app_commands__=[
                 SimpleNamespace(name="imagegen"),
                 SimpleNamespace(name="halloweenify"),
-            ]
+            ],
         )
         await ImageDiffusion.cog_load(holder)
         assert [command.name for command in holder.__cog_app_commands__] == ["imagegen"]
@@ -991,10 +992,11 @@ def test_halloweenify_registers_when_the_flag_is_on(monkeypatch):
 
     async def run():
         holder = SimpleNamespace(
+            bot=SimpleNamespace(add_dynamic_items=lambda *items: None),
             __cog_app_commands__=[
                 SimpleNamespace(name="imagegen"),
                 SimpleNamespace(name="halloweenify"),
-            ]
+            ],
         )
         await ImageDiffusion.cog_load(holder)
         assert [command.name for command in holder.__cog_app_commands__] == ["imagegen", "halloweenify"]

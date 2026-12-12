@@ -122,8 +122,11 @@ class Models(StrEnum):
         # Back-compat: Z-Image Turbo was removed from /imagegen. Remembered slash
         # values and the old member name both land on the generate default.
         if lowered == "z_image_turbo_fp8":
-            return cls.ANIME_WAI_ILLUSTRIOUS
+            return DEFAULT_IMAGE_MODEL
         raise ValueError(f"{value} is not a valid {cls.__name__}")
+
+
+DEFAULT_IMAGE_MODEL = Models.ONE_OBSESSION_ANIMA
 
 
 def _optional_guild_id(value) -> Optional[int]:
@@ -381,6 +384,8 @@ class BaseComfyWorkflowModel:
         )
 
         gen_start = time.time()
+        settings = extract_generation_settings(workflow_api)
+        self.log.info(format_generation_log(self.name, positive_prompt, negative_prompt, settings))
         log.debug(f"Sending prompt to ComfyUI: {json.dumps(workflow_api, indent=1)}")
         result = comfy_client.post_prompt(
             prompt=workflow_api,
@@ -561,6 +566,8 @@ class ComfyKrea2TurboModel(BaseComfyWorkflowModel):
         )
 
         gen_start = time.time()
+        settings = extract_generation_settings(workflow_api)
+        self.log.info(format_generation_log(self.name, positive_prompt, negative_prompt, settings))
         log.debug(f"Sending prompt to ComfyUI: {json.dumps(workflow_api, indent=1)}")
         result = comfy_client.post_prompt(
             prompt=workflow_api,
@@ -813,6 +820,8 @@ class ComfyKrea2IdentityEditModel(BaseComfyWorkflowModel):
                 workflow_api["72"]["inputs"]["image"] = load_name
 
             gen_start = time.time()
+            settings = extract_generation_settings(workflow_api)
+            self.log.info(format_generation_log(self.name, instruction, "", settings))
             self.log.info(
                 "Krea2 Identity Edit: instruction=%r size=%sx%s (upload ephemeral)",
                 instruction[:120],
@@ -1027,3 +1036,152 @@ def sample_facts_for_image(image) -> tuple[int | None, str | None, tuple[str, ..
     with open(_resolve_workflow_path(path), "r", encoding="utf-8") as handle:
         workflow = json.load(handle)
     return workflow_sample_facts(workflow)
+
+
+def _numeric_cfg(value) -> float | None:
+    if isinstance(value, bool) or value is None or isinstance(value, list):
+        return None
+    if isinstance(value, (int, float)):
+        return float(value)
+    if isinstance(value, str):
+        try:
+            return float(value.strip())
+        except ValueError:
+            return None
+    return None
+
+
+def _plain_int(value) -> int | None:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    return None
+
+
+def _link_target_id(value) -> str | None:
+    if isinstance(value, (list, tuple)) and value:
+        target = value[0]
+        if isinstance(target, (str, int)) and not isinstance(target, bool):
+            return str(target)
+    return None
+
+
+def _latent_size_from_sampler(
+    workflow_api: dict,
+    sampler_node: dict,
+) -> tuple[int, int] | tuple[None, None]:
+    nodes_by_id = {
+        str(node_id): node
+        for node_id, node in workflow_api.items()
+        if isinstance(node, dict)
+    }
+    target_id = _link_target_id(_node_inputs(sampler_node).get("latent_image"))
+    visited: set[str] = set()
+    for _ in range(3):
+        if target_id is None or target_id in visited:
+            break
+        visited.add(target_id)
+        node = nodes_by_id.get(target_id)
+        if not isinstance(node, dict):
+            break
+        inputs = _node_inputs(node)
+        width = _plain_int(inputs.get("width"))
+        height = _plain_int(inputs.get("height"))
+        if width is not None and height is not None:
+            return width, height
+        next_id = _link_target_id(inputs.get("latent_image"))
+        if next_id is None:
+            next_id = _link_target_id(inputs.get("samples"))
+        target_id = next_id
+    return None, None
+
+
+def extract_generation_settings(workflow_api: dict) -> dict:
+    """Extract seed, size, steps, cfg, sampler, and scheduler from a patched workflow."""
+    empty = {
+        "seed": None,
+        "width": None,
+        "height": None,
+        "steps": None,
+        "cfg": None,
+        "sampler": None,
+        "scheduler": None,
+    }
+    if not isinstance(workflow_api, dict):
+        return empty
+
+    primary_sampler = None
+    seeds: list = []
+    steps_list: list = []
+    cfgs: list = []
+    samplers: list = []
+    schedulers: list = []
+    extra_samplers: list = []
+    extra_steps: list = []
+    extra_schedulers: list = []
+    widths: list = []
+    heights: list = []
+
+    for node in _workflow_nodes(workflow_api):
+        if _node_bypassed(node):
+            continue
+        kind = _node_class(node)
+        inputs = _node_inputs(node)
+        if kind in _PRIMARY_SAMPLER_TYPES:
+            if primary_sampler is None:
+                primary_sampler = node
+            raw_seed = inputs["seed"] if "seed" in inputs else inputs.get("noise_seed")
+            seeds.append(_step_count(raw_seed))
+            steps_list.append(_step_count(inputs.get("steps")))
+            cfgs.append(_numeric_cfg(inputs.get("cfg")))
+            samplers.append(_sampler_name(inputs.get("sampler_name")))
+            schedulers.append(_sampler_name(inputs.get("scheduler")))
+        elif kind in _SAMPLER_SELECT_TYPES:
+            extra_samplers.append(_sampler_name(inputs.get("sampler_name")))
+        elif kind in _STEP_SOURCE_TYPES:
+            extra_steps.append(_step_count(inputs.get("steps")))
+            extra_schedulers.append(_sampler_name(inputs.get("scheduler")))
+        elif kind in _STANDARD_LATENT_CLASS_TYPES:
+            widths.append(_step_count(inputs.get("width")))
+            heights.append(_step_count(inputs.get("height")))
+
+    width, height = (
+        _latent_size_from_sampler(workflow_api, primary_sampler)
+        if primary_sampler is not None
+        else (None, None)
+    )
+    if width is None or height is None:
+        width = _unanimous(widths)
+        height = _unanimous(heights)
+
+    return {
+        "seed": _unanimous(seeds),
+        "width": width,
+        "height": height,
+        "steps": _unanimous(steps_list) if steps_list else (_unanimous(extra_steps) if extra_steps else None),
+        "cfg": _unanimous(cfgs),
+        "sampler": _unanimous(samplers) if samplers else (_unanimous(extra_samplers) if extra_samplers else None),
+        "scheduler": _unanimous(schedulers) if schedulers else (_unanimous(extra_schedulers) if extra_schedulers else None),
+    }
+
+
+def format_generation_log(
+    model_key: str,
+    positive: str,
+    negative: str,
+    settings: dict,
+) -> str:
+    """Format a single-line INFO summary of the ComfyUI generation settings."""
+    model_str = getattr(model_key, "value", model_key) or "?"
+    settings = settings or {}
+    return (
+        f"ComfyUI generation settings: model={model_str} "
+        f"seed={settings.get('seed')} "
+        f"width={settings.get('width')} "
+        f"height={settings.get('height')} "
+        f"steps={settings.get('steps')} "
+        f"cfg={settings.get('cfg')} "
+        f"sampler={settings.get('sampler')} "
+        f"scheduler={settings.get('scheduler')} "
+        f"positive={repr(positive or '')} "
+        f"negative={repr(negative or '')}"
+    )

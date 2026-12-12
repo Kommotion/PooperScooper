@@ -81,10 +81,11 @@ def test_switch_off_filters_halloweenify(monkeypatch):
 
     async def run():
         holder = SimpleNamespace(
+            bot=SimpleNamespace(add_dynamic_items=lambda *items: None),
             __cog_app_commands__=[
                 SimpleNamespace(name="imagegen"),
                 SimpleNamespace(name="halloweenify"),
-            ]
+            ],
         )
         await ImageDiffusion.cog_load(holder)
         assert [command.name for command in holder.__cog_app_commands__] == ["imagegen"]
@@ -99,10 +100,11 @@ def test_switch_on_enables_halloweenify(monkeypatch):
 
     async def run():
         holder = SimpleNamespace(
+            bot=SimpleNamespace(add_dynamic_items=lambda *items: None),
             __cog_app_commands__=[
                 SimpleNamespace(name="imagegen"),
                 SimpleNamespace(name="halloweenify"),
-            ]
+            ],
         )
         await ImageDiffusion.cog_load(holder)
         assert [command.name for command in holder.__cog_app_commands__] == [

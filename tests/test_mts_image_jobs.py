@@ -896,8 +896,17 @@ def test_slash_generation_posts_through_the_shared_helper(monkeypatch):
         assert call["view"].message is not None
         assert call["allowed_mentions"].users is True
         assert call["allowed_mentions"].replied_user is True
-        labels = [child.label for child in call["view"].children]
-        assert labels == ["See prompt details", "Edit and Regenerate", "Regenerate", "Delete"]
+        labels = [
+            child.item.label if isinstance(child, discord.ui.DynamicItem) else child.label
+            for child in call["view"].children
+        ]
+        assert labels == [
+            "See prompt details",
+            "Edit and Regenerate",
+            "Regenerate",
+            "Delete",
+            "Tips for this model",
+        ]
 
     asyncio.run(run())
 
@@ -921,7 +930,7 @@ def _one_generate(tmp_path: Path, payload: dict, *, guild_id: int | None = None)
     return channel
 
 
-def test_generate_job_posts_the_four_prompt_buttons(tmp_path):
+def test_generate_job_posts_the_five_prompt_buttons(tmp_path):
     channel = _one_generate(
         tmp_path,
         {"type": "generate", "prompts": ["a cup of tea"], "title": "Tea", "caption": "hot"},
@@ -930,11 +939,15 @@ def test_generate_job_posts_the_four_prompt_buttons(tmp_path):
     assert len(channel.calls) == 1
     view = channel.calls[0]["view"]
     assert isinstance(view, PromptDetailButton)
-    assert [child.label for child in view.children] == [
+    assert [
+        child.item.label if isinstance(child, discord.ui.DynamicItem) else child.label
+        for child in view.children
+    ] == [
         "See prompt details",
         "Edit and Regenerate",
         "Regenerate",
         "Delete",
+        "Tips for this model",
     ]
     assert view.author_id == 0
     assert view.guild_id == 12345

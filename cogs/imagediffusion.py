@@ -23,6 +23,7 @@ from cogs.utils.identity_edit import (
     static_png_avatar,
 )
 from cogs.utils.image_models import (
+    DEFAULT_IMAGE_MODEL,
     Models,
     NsfwLevel,
     ImageCreation,
@@ -39,6 +40,12 @@ from cogs.utils.image_models import (
     ComfyKrea2IdentityEditModel,
     sample_facts_for_image,
     _optional_guild_id,
+)
+from cogs.utils.image_model_tips import (
+    PICKER_MODELS,
+    get_model_tips,
+    picker_description,
+    picker_label,
 )
 from PIL import Image as PILImage
 from cogs.utils import comfy_client
@@ -639,19 +646,9 @@ class ImageGenPrefView(ui.View):
         # Generate dropdown only. A retired or non-generate default (Identity Edit,
         # or any value Models did not map onto one of these options) must not mark
         # a missing option or leave the view on a model the dropdown cannot show.
-        generate_models = {
-            Models.ANIME_WAI_ILLUSTRIOUS,
-            Models.ANIMA_AESTHETIC,
-            Models.ONE_OBSESSION_ILLUSTRIOUS,
-            Models.ONE_OBSESSION_ANIMA,
-            Models.KREA2_TURBO,
-            Models.FLUX3_KLEIN_INT8,
-            Models.REDCRAFT,
-            Models.QWEN_IMAGE_21,
-            Models.LUSTIFY,
-        }
+        generate_models = {model for model, _, _ in PICKER_MODELS}
         if default_model not in generate_models:
-            default_model = Models.ANIME_WAI_ILLUSTRIOUS
+            default_model = DEFAULT_IMAGE_MODEL
 
         self.model = default_model
         self.default_pos = default_pos
@@ -665,60 +662,13 @@ class ImageGenPrefView(ui.View):
             placeholder="Select a model (required)",
             options=[
                 discord.SelectOption(
-                    label="[Anime][NSFW] WAI Illustrious",
-                    value=Models.ANIME_WAI_ILLUSTRIOUS,
-                    description="WAI Illustrious SDXL anime",
-                    default=(default_model == Models.ANIME_WAI_ILLUSTRIOUS),
-                ),
-                discord.SelectOption(
-                    label="[Anime][NSFW] Anima Aesthetic",
-                    value=Models.ANIMA_AESTHETIC,
-                    description="Base Anima aesthetic v1.1",
-                    default=(default_model == Models.ANIMA_AESTHETIC),
-                ),
-                discord.SelectOption(
-                    label="[Anime][NSFW] One Obsession Illustrious",
-                    value=Models.ONE_OBSESSION_ILLUSTRIOUS,
-                    description="One Obsession v24 Illustrious",
-                    default=(default_model == Models.ONE_OBSESSION_ILLUSTRIOUS),
-                ),
-                discord.SelectOption(
-                    label="[Anime][NSFW] One Obsession Anima",
-                    value=Models.ONE_OBSESSION_ANIMA,
-                    description="One Obsession Anima v5.0",
-                    default=(default_model == Models.ONE_OBSESSION_ANIMA),
-                ),
-                discord.SelectOption(
-                    label="[Realism][SFW] Krea 2 Turbo",
-                    value=Models.KREA2_TURBO,
-                    description="Krea 2 Turbo INT8 (~8 steps)",
-                    default=(default_model == Models.KREA2_TURBO),
-                ),
-                discord.SelectOption(
-                    label="[Realism][SFW] FLUX 3 Klein INT8",
-                    value=Models.FLUX3_KLEIN_INT8,
-                    description="FLUX 3 Klein distilled INT8 (16 steps)",
-                    default=(default_model == Models.FLUX3_KLEIN_INT8),
-                ),
-                discord.SelectOption(
-                    label="[Realism][SFW] RedCraft",
-                    value=Models.REDCRAFT,
-                    description="RedCraft 2.3 Krea2 INT8/INT4/FP8",
-                    default=(default_model == Models.REDCRAFT),
-                ),
-                discord.SelectOption(
-                    label="[Realism][SFW] Qwen-Image 2.1",
-                    value=Models.QWEN_IMAGE_21,
-                    description="Qwen-Image 2.1 turbo INT8 (8 steps)",
-                    default=(default_model == Models.QWEN_IMAGE_21),
-                ),
-                discord.SelectOption(
-                    label="[Realism][NSFW] LUSTIFY",
-                    value=Models.LUSTIFY,
-                    description="LUSTIFY v10 Krea 2 Turbo INT8 (8 steps)",
-                    default=(default_model == Models.LUSTIFY),
-                ),
-            ]
+                    label=picker_label(model),
+                    value=model,
+                    description=picker_description(model),
+                    default=(default_model == model),
+                )
+                for model, _, _ in PICKER_MODELS
+            ],
         )
         self.model_select.callback = self.model_callback
         self.add_item(self.model_select)
@@ -880,6 +830,41 @@ class ImageGenPromptModal(ui.Modal, title="🖼️ Enter Prompt for Image Genera
         )
 
 
+class ModelTipsButton(
+    ui.DynamicItem[ui.Button],
+    template=r"imgtips:(?P<model>[a-z0-9_]+)",
+):
+    """Persistent button showing prompt tips for the post's generation model."""
+
+    def __init__(self, model: Models | str) -> None:
+        model_key = getattr(model, "value", str(model or "")).strip().lower()
+        self.model = model_key
+        super().__init__(
+            ui.Button(
+                label="Tips for this model",
+                style=discord.ButtonStyle.secondary,
+                emoji="💡",
+                custom_id=f"imgtips:{model_key}",
+            )
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: ui.Button,
+        match: re.Match[str],
+    ) -> "ModelTipsButton":
+        return cls(match.group("model"))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await _respond_quietly(
+            interaction,
+            get_model_tips(self.model),
+            ephemeral=True,
+        )
+
+
 class PromptDetailButton(ui.View):
     def __init__(self, user_prompt: str, user_negative: str, positive: str, negative: str,
                  image: ImageCreation, author_id: int, gen_time: float, guild_id: int):
@@ -911,9 +896,12 @@ class PromptDetailButton(ui.View):
         self.already_clicked_prompt_details = set()
         self._cooldown = {}
         self._cooldown_seconds = 30
+        self.add_item(ModelTipsButton(image.model.value))
 
     async def on_timeout(self) -> None:
         for item in self.children:
+            if isinstance(item, ModelTipsButton):
+                continue
             item.disabled = True
         message = getattr(self, "message", None)
         if message is None:
@@ -1230,7 +1218,7 @@ class ImageDiffusion(Cog):
     @imagegen_group.command(name="generate", description='Generate an image using text to image model.')
     @app_commands.describe(
         model='Choose the generation model.',
-        prompt='Prompt to generate the image.',
+        prompt='Describe your image. WAI/Illustrious models want tags (2girls, ...). Tap Tips on results.',
         negative_prompt="(Optional) Avoid these elements in the image.",
         add_default_negative="(Optional) Whether to include the default negative prompt (default: Yes).",
         add_default_positive="(Optional) Whether to include the default positive prompt (default: Yes).",
@@ -1238,15 +1226,8 @@ class ImageDiffusion(Cog):
         llm_prompt_enhance='(Optional) Expand prompt with LLM first — Krea family only (default: No).',
     )
     @app_commands.choices(model=[
-        app_commands.Choice(name="[Anime][NSFW] WAI Illustrious", value=Models.ANIME_WAI_ILLUSTRIOUS.value),
-        app_commands.Choice(name="[Anime][NSFW] Anima Aesthetic", value=Models.ANIMA_AESTHETIC.value),
-        app_commands.Choice(name="[Anime][NSFW] One Obsession Illustrious", value=Models.ONE_OBSESSION_ILLUSTRIOUS.value),
-        app_commands.Choice(name="[Anime][NSFW] One Obsession Anima", value=Models.ONE_OBSESSION_ANIMA.value),
-        app_commands.Choice(name="[Realism][SFW] Krea 2 Turbo", value=Models.KREA2_TURBO.value),
-        app_commands.Choice(name="[Realism][SFW] FLUX 3 Klein INT8", value=Models.FLUX3_KLEIN_INT8.value),
-        app_commands.Choice(name="[Realism][SFW] RedCraft", value=Models.REDCRAFT.value),
-        app_commands.Choice(name="[Realism][SFW] Qwen-Image 2.1", value=Models.QWEN_IMAGE_21.value),
-        app_commands.Choice(name="[Realism][NSFW] LUSTIFY", value=Models.LUSTIFY.value),
+        app_commands.Choice(name=picker_label(model), value=model.value)
+        for model, _, _ in PICKER_MODELS
     ])
     @app_commands.guild_only()
     async def generate(self, interaction: discord.Interaction,
@@ -1776,8 +1757,12 @@ class ImageDiffusion(Cog):
 
     async def cog_load(self) -> None:
         self.__cog_app_commands__ = app_commands_for_tree(self.__cog_app_commands__)
+        self.bot.add_dynamic_items(ModelTipsButton)
 
     def cog_unload(self):
+        remove_dynamic_items = getattr(self.bot, "remove_dynamic_items", None)
+        if callable(remove_dynamic_items):
+            remove_dynamic_items(ModelTipsButton)
         self.image_generation.cancel()
         self.comfy_health_watcher.cancel()
         comfy_client.shutdown_if_bot_started()

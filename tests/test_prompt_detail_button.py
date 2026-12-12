@@ -9,7 +9,7 @@ from unittest.mock import AsyncMock
 
 import discord
 
-from cogs.imagediffusion import ImageGenPrefView, PromptDetailButton
+from cogs.imagediffusion import ImageGenPrefView, ModelTipsButton, PromptDetailButton
 from cogs.utils.image_models import ImageCreation, Models
 
 
@@ -70,7 +70,12 @@ def _mod_role(monkeypatch, role_id: int = 42):
 
 def _assert_disabled(view) -> None:
     assert view.children
-    assert all(child.disabled for child in view.children)
+    tips = [child for child in view.children if isinstance(child, ModelTipsButton)]
+    buttons = [child for child in view.children if not isinstance(child, ModelTipsButton)]
+    assert len(tips) == 1
+    assert len(buttons) == 4
+    assert all(child.disabled for child in buttons)
+    assert tips[0].item.disabled is False
 
 
 def test_on_timeout_ignores_unknown_message(caplog):
@@ -82,7 +87,11 @@ def test_on_timeout_ignores_unknown_message(caplog):
 
     async def run():
         view = _view()
-        assert all(not child.disabled for child in view.children)
+        for child in view.children:
+            if isinstance(child, ModelTipsButton):
+                assert child.item.disabled is False
+            else:
+                assert not child.disabled
         view.message = SimpleNamespace(edit=edit)
         with caplog.at_level(logging.DEBUG, logger="cogs.imagediffusion"):
             await view.on_timeout()
@@ -131,12 +140,22 @@ def test_on_timeout_disables_buttons_on_the_message_that_is_still_there():
 
         async def edit(**kwargs):
             seen["view"] = kwargs["view"]
-            seen["disabled"] = [child.disabled for child in kwargs["view"].children]
+            seen["disabled"] = [
+                child.disabled
+                for child in kwargs["view"].children
+                if not isinstance(child, ModelTipsButton)
+            ]
+            seen["tips_disabled"] = [
+                child.item.disabled
+                for child in kwargs["view"].children
+                if isinstance(child, ModelTipsButton)
+            ]
 
         view.message = SimpleNamespace(edit=edit)
         await view.on_timeout()
         assert seen["view"] is view
         assert seen["disabled"] == [True, True, True, True]
+        assert seen["tips_disabled"] == [False]
 
     _run(run())
 

@@ -9,7 +9,9 @@ from pathlib import Path
 import pytest
 
 from cogs.imagediffusion import IMAGE_QUEUE_MAXSIZE, ImageDiffusion, ImageGenPrefView
+from cogs.utils.image_model_tips import picker_label
 from cogs.utils.image_models import (
+    DEFAULT_IMAGE_MODEL,
     KLEIN_WORKFLOW_PATH,
     LUSTIFY_KREA2_WORKFLOW_PATH,
     NO_DEFAULT_NEGATIVE,
@@ -39,29 +41,19 @@ _EXISTING_MODEL_VALUES = (
     "lustify",
 )
 
-_GENERATE_LABELS = (
-    "[Anime][NSFW] WAI Illustrious",
-    "[Anime][NSFW] Anima Aesthetic",
-    "[Anime][NSFW] One Obsession Illustrious",
-    "[Anime][NSFW] One Obsession Anima",
-    "[Realism][SFW] Krea 2 Turbo",
-    "[Realism][SFW] FLUX 3 Klein INT8",
-    "[Realism][SFW] RedCraft",
-    "[Realism][SFW] Qwen-Image 2.1",
-    "[Realism][NSFW] LUSTIFY",
-)
-
 _GENERATE_VALUES = (
+    Models.ONE_OBSESSION_ANIMA,
     Models.ANIME_WAI_ILLUSTRIOUS,
     Models.ANIMA_AESTHETIC,
     Models.ONE_OBSESSION_ILLUSTRIOUS,
-    Models.ONE_OBSESSION_ANIMA,
     Models.KREA2_TURBO,
     Models.FLUX3_KLEIN_INT8,
     Models.REDCRAFT,
     Models.QWEN_IMAGE_21,
     Models.LUSTIFY,
 )
+
+_GENERATE_LABELS = tuple(picker_label(model) for model in _GENERATE_VALUES)
 
 
 def test_models_enum_keeps_existing_values_and_adds_klein():
@@ -94,15 +86,15 @@ def test_models_enum_keeps_existing_values_and_adds_klein():
         Models("not_a_real_model")
 
 
-def test_retired_z_image_turbo_maps_to_wai_illustrious():
+def test_retired_z_image_turbo_maps_to_default_image_model():
     assert not hasattr(Models, "Z_IMAGE_TURBO_FP8")
     assert "Z_IMAGE_TURBO_FP8" not in Models.__members__
     with pytest.raises(KeyError):
         Models["Z_IMAGE_TURBO_FP8"]
 
-    assert Models("z_image_turbo_fp8") is Models.ANIME_WAI_ILLUSTRIOUS
-    assert Models("Z_IMAGE_TURBO_FP8") is Models.ANIME_WAI_ILLUSTRIOUS
-    assert Models("Z_Image_Turbo_FP8") is Models.ANIME_WAI_ILLUSTRIOUS
+    assert Models("z_image_turbo_fp8") is DEFAULT_IMAGE_MODEL
+    assert Models("Z_IMAGE_TURBO_FP8") is DEFAULT_IMAGE_MODEL
+    assert Models("Z_Image_Turbo_FP8") is DEFAULT_IMAGE_MODEL
 
 
 def test_one_obsession_anima_docs_say_v5_and_tags_stay_untagged():
@@ -352,24 +344,24 @@ def test_generate_choices_and_pref_view_list_anime_then_realism():
     choice_values = [choice.value for choice in choices]
     assert choice_names == list(_GENERATE_LABELS)
     assert choice_values == [model.value for model in _GENERATE_VALUES]
-    assert choice_names[choice_names.index("[Realism][SFW] Krea 2 Turbo") + 1] == (
-        "[Realism][SFW] FLUX 3 Klein INT8"
+    assert choice_names[choice_names.index(picker_label(Models.KREA2_TURBO)) + 1] == (
+        picker_label(Models.FLUX3_KLEIN_INT8)
     )
-    assert choice_names[choice_names.index("[Realism][SFW] FLUX 3 Klein INT8") + 1] == (
-        "[Realism][SFW] RedCraft"
+    assert choice_names[choice_names.index(picker_label(Models.FLUX3_KLEIN_INT8)) + 1] == (
+        picker_label(Models.REDCRAFT)
     )
-    qwen_index = choice_names.index("[Realism][SFW] Qwen-Image 2.1")
-    assert choice_names[qwen_index + 1] == "[Realism][NSFW] LUSTIFY"
-    assert choice_names[-1] == "[Realism][NSFW] LUSTIFY"
+    qwen_index = choice_names.index(picker_label(Models.QWEN_IMAGE_21))
+    assert choice_names[qwen_index + 1] == picker_label(Models.LUSTIFY)
+    assert choice_names[-1] == picker_label(Models.LUSTIFY)
     assert choice_values[-1] == Models.LUSTIFY.value == "lustify"
     klein_choice = next(
-        choice for choice in choices if choice.name == "[Realism][SFW] FLUX 3 Klein INT8"
+        choice for choice in choices if choice.name == picker_label(Models.FLUX3_KLEIN_INT8)
     )
     assert klein_choice.value == Models.FLUX3_KLEIN_INT8.value
     anima_choice = next(
         choice for choice in choices if choice.value == Models.ONE_OBSESSION_ANIMA.value
     )
-    assert anima_choice.name == "[Anime][NSFW] One Obsession Anima"
+    assert anima_choice.name == picker_label(Models.ONE_OBSESSION_ANIMA)
     assert "v2.0" not in anima_choice.name
     assert all(choice.value != Models.KREA2_IDENTITY_EDIT.value for choice in choices)
 
@@ -378,42 +370,42 @@ def test_generate_choices_and_pref_view_list_anime_then_realism():
     labels = [option.label for option in options]
     assert labels == list(_GENERATE_LABELS)
     assert [option.value for option in options] == list(_GENERATE_VALUES)
-    last_anime = labels.index("[Anime][NSFW] One Obsession Anima")
+    last_anime = labels.index(picker_label(Models.ONE_OBSESSION_ILLUSTRIOUS))
     assert labels[last_anime + 1:last_anime + 6] == [
-        "[Realism][SFW] Krea 2 Turbo",
-        "[Realism][SFW] FLUX 3 Klein INT8",
-        "[Realism][SFW] RedCraft",
-        "[Realism][SFW] Qwen-Image 2.1",
-        "[Realism][NSFW] LUSTIFY",
+        picker_label(Models.KREA2_TURBO),
+        picker_label(Models.FLUX3_KLEIN_INT8),
+        picker_label(Models.REDCRAFT),
+        picker_label(Models.QWEN_IMAGE_21),
+        picker_label(Models.LUSTIFY),
     ]
-    klein = next(option for option in options if option.label == "[Realism][SFW] FLUX 3 Klein INT8")
+    klein = next(option for option in options if option.label == picker_label(Models.FLUX3_KLEIN_INT8))
     assert klein.value == Models.FLUX3_KLEIN_INT8
     assert klein.description == "FLUX 3 Klein distilled INT8 (16 steps)"
     anima = next(option for option in options if option.value == Models.ONE_OBSESSION_ANIMA)
-    assert anima.label == "[Anime][NSFW] One Obsession Anima"
+    assert anima.label == picker_label(Models.ONE_OBSESSION_ANIMA)
     assert anima.description == "One Obsession Anima v5.0"
     assert "v2.0" not in anima.description
     qwen = next(option for option in options if option.value == Models.QWEN_IMAGE_21)
     assert qwen.description == "Qwen-Image 2.1 turbo INT8 (8 steps)"
     lustify = next(option for option in options if option.value == Models.LUSTIFY)
-    assert lustify.label == "[Realism][NSFW] LUSTIFY"
+    assert lustify.label == picker_label(Models.LUSTIFY)
     assert lustify.description == "LUSTIFY v10 Krea 2 Turbo INT8 (8 steps)"
-    assert labels[labels.index("[Realism][SFW] Qwen-Image 2.1") + 1] == lustify.label
+    assert labels[labels.index(picker_label(Models.QWEN_IMAGE_21)) + 1] == lustify.label
     assert labels[-1] == lustify.label
     assert all(option.value != Models.KREA2_IDENTITY_EDIT for option in options)
 
     stale = ImageGenPrefView(None, default_model=Models("z_image_turbo_fp8"))
-    assert stale.model is Models.ANIME_WAI_ILLUSTRIOUS
+    assert stale.model is DEFAULT_IMAGE_MODEL
     marked = [option for option in stale.model_select.options if option.default]
     assert len(marked) == 1
-    assert marked[0].label == "[Anime][NSFW] WAI Illustrious"
-    assert marked[0].value == Models.ANIME_WAI_ILLUSTRIOUS
+    assert marked[0].label == picker_label(DEFAULT_IMAGE_MODEL)
+    assert marked[0].value == DEFAULT_IMAGE_MODEL
 
     edit_only = ImageGenPrefView(None, default_model=Models.KREA2_IDENTITY_EDIT)
-    assert edit_only.model is Models.ANIME_WAI_ILLUSTRIOUS
+    assert edit_only.model is DEFAULT_IMAGE_MODEL
     edit_marked = [option for option in edit_only.model_select.options if option.default]
     assert len(edit_marked) == 1
-    assert edit_marked[0].value == Models.ANIME_WAI_ILLUSTRIOUS
+    assert edit_marked[0].value == DEFAULT_IMAGE_MODEL
 
 
 def test_boot_registry_orders_realism_then_identity_edit_outside_krea_enhance():
