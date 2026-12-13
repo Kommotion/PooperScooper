@@ -4,6 +4,16 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.29 — 2026-12-13
+
+**PooperScooper v2.9.29 🐶💩**
+
+### Changes
+- PooperScooper's @mention replies now know the MTS crew and server lore, so roasts land on real running jokes instead of generic ones.
+
+### Background
+- The bot now tracks daily token usage for mention replies.
+
 ## v2.9.28 — 2026-12-12
 
 **PooperScooper v2.9.28 🐶💩**
