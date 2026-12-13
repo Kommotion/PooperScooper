@@ -37,9 +37,11 @@ from cogs.mention_replies import (
     find_history_keywords,
     format_reply_text,
     has_typed_mention,
+    is_mention_reply_id,
     pick_exhausted_line,
     pick_reply_length,
     pool_uses_today,
+    record_mention_reply_id,
     record_pool_use,
     strip_bot_mention,
     today_in_la,
@@ -54,8 +56,10 @@ LA_TZ = ZoneInfo("America/Los_Angeles")
 
 @pytest.fixture(autouse=True)
 def _isolate_mention_usage(tmp_path, monkeypatch):
-    """Keep all mention usage file writes out of real data/."""
+    """Keep all mention usage, token, and reply-id file writes out of real data/."""
     monkeypatch.setattr("cogs.mention_replies.MENTION_USAGE_PATH", tmp_path / "mention_usage.json")
+    monkeypatch.setattr("cogs.mention_replies.MENTION_REPLY_IDS_PATH", tmp_path / "mention_reply_ids.json")
+    monkeypatch.setattr("cogs.mention_replies.MENTION_TOKENS_PATH", tmp_path / "mention_tokens.json")
 
 
 def _config(**overrides) -> BotConfig:
@@ -1390,3 +1394,286 @@ def test_call_gemini_error_cases_return_none_without_leaking_key(caplog):
             assert TEST_GEMINI_KEY not in record.getMessage()
 
     asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Reply-to-mention-reply triggering & persisted reply ids
+# ---------------------------------------------------------------------------
+
+
+def _bot_reply_target(
+    *,
+    message_id: int = 5001,
+    content: str = "Woof! Go chew a shoe.",
+    author_id: int = BOT_ID,
+    bot: bool = True,
+):
+    return SimpleNamespace(
+        id=message_id,
+        content=content,
+        author=_fake_author(
+            user_id=author_id,
+            display_name="PooperScooper" if author_id == BOT_ID else "Human",
+            name="pooperscooper" if author_id == BOT_ID else "human",
+            bot=bot,
+        ),
+        mentions=[],
+    )
+
+
+def _reply_reference(
+    *,
+    message_id: int = 5001,
+    resolved=None,
+    channel_id: int = 222,
+    ref_type=discord.MessageReferenceType.default,
+):
+    return SimpleNamespace(
+        message_id=message_id,
+        resolved=resolved,
+        channel_id=channel_id,
+        type=ref_type,
+    )
+
+
+def test_reply_to_recorded_mention_reply_with_ping_on_triggers_once(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        record_mention_reply_id(5001)
+        gemini_mock = AsyncMock(return_value="Single bark!")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        bot = _fake_bot(is_owner=True)
+        async with _managed_cog(bot) as cog:
+            target = _bot_reply_target(message_id=5001)
+            msg = _fake_message(
+                content=f"<@{BOT_ID}> say that again",
+                mentions=[bot.user],
+                reference=_reply_reference(message_id=5001, resolved=target),
+            )
+            msg.reply = AsyncMock(return_value=_fake_message(message_id=9100))
+
+            await cog.on_message(msg)
+
+            gemini_mock.assert_awaited_once()
+            msg.reply.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_reply_to_recorded_mention_reply_with_ping_off_triggers_and_includes_context(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        record_mention_reply_id(5001)
+        captured_payloads: list[dict] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10, on_usage=None):
+            captured_payloads.append(payload)
+            if on_usage is not None:
+                on_usage({"prompt": 120, "output": 25, "total": 145})
+            return "Second bark!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        bot = _fake_bot(is_owner=False)
+        async with _managed_cog(bot) as cog:
+            target = _bot_reply_target(message_id=5001, content="You owe me a treat.")
+            msg = _fake_message(
+                content="no I do not",
+                mentions=[],
+                reference=_reply_reference(message_id=5001, resolved=target),
+            )
+            sent_msg = _fake_message(message_id=9101)
+            msg.reply = AsyncMock(return_value=sent_msg)
+
+            await cog.on_message(msg)
+
+            assert len(captured_payloads) == 1
+            prompt_text = captured_payloads[0]["contents"][0]["parts"][0]["text"]
+            assert "You owe me a treat." in prompt_text
+            msg.reply.assert_awaited_once()
+            assert is_mention_reply_id(9101)
+            tokens_data = json.loads(mr.MENTION_TOKENS_PATH.read_text(encoding="utf-8"))
+            assert len(tokens_data["days"]) == 1
+            day_entry = next(iter(tokens_data["days"].values()))
+            assert day_entry["count"] == 1
+            assert day_entry["total_sum"] == 145
+
+    asyncio.run(scenario())
+
+
+def test_reply_ping_off_to_unrecorded_bot_message_or_human_is_ignored(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        record_mention_reply_id(5001)
+        gemini_mock = AsyncMock(return_value="should not run")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        bot = _fake_bot(is_owner=True)
+        async with _managed_cog(bot) as cog:
+            # Unrecorded bot post (e.g., stats card or command output).
+            other_bot_post = _bot_reply_target(message_id=6002, content="Server Stats")
+            msg_to_bot = _fake_message(
+                content="nice stats",
+                reference=_reply_reference(message_id=6002, resolved=other_bot_post),
+            )
+            # Human message.
+            human_post = _bot_reply_target(message_id=6003, content="hey everyone", author_id=777, bot=False)
+            msg_to_human = _fake_message(
+                content="hey!",
+                reference=_reply_reference(message_id=6003, resolved=human_post),
+            )
+
+            await cog.on_message(msg_to_bot)
+            await cog.on_message(msg_to_human)
+
+            gemini_mock.assert_not_awaited()
+            msg_to_bot.reply.assert_not_awaited()
+            msg_to_bot.add_reaction.assert_not_awaited()
+            msg_to_human.reply.assert_not_awaited()
+            msg_to_human.add_reaction.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_sent_mention_reply_is_recorded_and_persists_across_new_cog(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        gemini_mock = AsyncMock(return_value="First comeback!")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        bot1 = _fake_bot(is_owner=True)
+        async with _managed_cog(bot1) as cog1:
+            initial_msg = _fake_message(content=f"<@{BOT_ID}> hi")
+            bot_sent = _bot_reply_target(message_id=7777, content="First comeback!")
+            initial_msg.reply = AsyncMock(return_value=bot_sent)
+            await cog1.on_message(initial_msg)
+
+        assert is_mention_reply_id(7777)
+
+        # Simulate restart with a fresh cog instance and no in-memory state.
+        bot2 = _fake_bot(is_owner=True)
+        async with _managed_cog(bot2) as cog2:
+            followup = _fake_message(
+                content="oh yeah?",
+                reference=_reply_reference(message_id=7777, resolved=bot_sent),
+            )
+            followup.reply = AsyncMock(return_value=_bot_reply_target(message_id=7778, content="Yeah!"))
+            await cog2.on_message(followup)
+
+            assert gemini_mock.await_count == 2
+            followup.reply.assert_awaited_once()
+            assert is_mention_reply_id(7778)
+
+    asyncio.run(scenario())
+
+
+def test_reply_trigger_gating_and_ignores_bots_webhooks_forwards_cross_channel(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        record_mention_reply_id(5001)
+        gemini_mock = AsyncMock(return_value="nope")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        target = _bot_reply_target(message_id=5001)
+        bot = _fake_bot(is_owner=False)
+        async with _managed_cog(bot) as cog:
+            # Non-owner without Menace role in MTS -> denied reaction, no Gemini call.
+            no_role_msg = _fake_message(
+                content="replying",
+                author=_fake_author(user_id=888, roles=[]),
+                reference=_reply_reference(message_id=5001, resolved=target),
+            )
+            await cog.on_message(no_role_msg)
+            no_role_msg.add_reaction.assert_awaited_once_with(EMOJI_DENIED)
+
+            # Bot author and webhook replying to recorded mention reply -> ignored.
+            bot_reply = _fake_message(
+                content="bot replying",
+                author=_fake_author(user_id=999, bot=True),
+                reference=_reply_reference(message_id=5001, resolved=target),
+            )
+            webhook_reply = _fake_message(
+                content="webhook replying",
+                webhook_id=444,
+                reference=_reply_reference(message_id=5001, resolved=target),
+            )
+            # Forwarded message and cross-channel reference -> ignored.
+            forward_msg = _fake_message(
+                content="forwarded",
+                reference=_reply_reference(
+                    message_id=5001,
+                    resolved=target,
+                    ref_type=discord.MessageReferenceType.forward,
+                ),
+            )
+            cross_channel_msg = _fake_message(
+                content="cross channel",
+                reference=_reply_reference(message_id=5001, resolved=target, channel_id=99999),
+            )
+
+            for ignored in (bot_reply, webhook_reply, forward_msg, cross_channel_msg):
+                await cog.on_message(ignored)
+                ignored.reply.assert_not_awaited()
+                ignored.add_reaction.assert_not_awaited()
+
+            gemini_mock.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_reply_trigger_uses_bot_cache_and_does_not_double_fetch(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        record_mention_reply_id(5001)
+        gemini_mock = AsyncMock(return_value="Cached bark!")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        target = _bot_reply_target(message_id=5001, content="Cached line")
+        bot = _fake_bot(is_owner=True)
+
+        async with _managed_cog(bot) as cog:
+            channel = _fake_channel(fetch_message_result=target)
+            cached_ref = _reply_reference(message_id=5001, resolved=None)
+            cached_ref.cached_message = target
+            msg = _fake_message(
+                content="replying",
+                channel=channel,
+                reference=cached_ref,
+            )
+            msg.reply = AsyncMock(return_value=_bot_reply_target(message_id=9102))
+
+            await cog.on_message(msg)
+            channel.fetch_message.assert_not_awaited()
+            gemini_mock.assert_awaited_once()
+
+            # When not in cache, fetch_message is called at most once.
+            uncached_ref = _reply_reference(message_id=5001, resolved=None)
+            uncached_ref.cached_message = None
+            msg2 = _fake_message(
+                content="replying again",
+                channel=channel,
+                reference=uncached_ref,
+            )
+            msg2.reply = AsyncMock(return_value=_bot_reply_target(message_id=9103))
+
+            await cog.on_message(msg2)
+            channel.fetch_message.assert_awaited_once_with(5001)
+
+    asyncio.run(scenario())
+
+
+def test_mention_reply_ids_store_bounded_and_corrupt_safe():
+    path = mr.MENTION_REPLY_IDS_PATH
+    path.write_text("{not valid json", encoding="utf-8")
+    assert not is_mention_reply_id(100)
+
+    for i in range(1, mr.MENTION_REPLY_IDS_MAX + 6):
+        record_mention_reply_id(i)
+
+    stored = json.loads(path.read_text(encoding="utf-8"))
+    assert len(stored["ids"]) == mr.MENTION_REPLY_IDS_MAX
+    assert stored["ids"][0] == 6
+    assert stored["ids"][-1] == mr.MENTION_REPLY_IDS_MAX + 5
+    assert not is_mention_reply_id(1)
+    assert is_mention_reply_id(mr.MENTION_REPLY_IDS_MAX + 5)

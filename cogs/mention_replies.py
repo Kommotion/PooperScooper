@@ -44,6 +44,8 @@ MENTION_COOLDOWN_SECONDS = 8.0
 MENTION_USAGE_PATH = DATA_DIR / "mention_usage.json"
 MENTION_TOKENS_PATH = DATA_DIR / "mention_tokens.json"
 MENTION_TOKENS_RETENTION_DAYS = 60
+MENTION_REPLY_IDS_PATH = DATA_DIR / "mention_reply_ids.json"
+MENTION_REPLY_IDS_MAX = 2000
 LA_TZ = ZoneInfo("America/Los_Angeles")
 
 MAX_REPLY_CHARS = 400
@@ -555,6 +557,67 @@ def record_token_usage(
         return state
 
 
+def _reply_ids_store(path: Path | None = None) -> LockedJsonFile:
+    return LockedJsonFile(path or MENTION_REPLY_IDS_PATH, default=lambda: {"ids": []}, indent=2)
+
+
+def _normalize_reply_ids(data: object) -> list[int]:
+    if not isinstance(data, dict):
+        return []
+    raw_ids = data.get("ids")
+    if not isinstance(raw_ids, list):
+        return []
+    ids: list[int] = []
+    seen: set[int] = set()
+    for item in raw_ids:
+        if isinstance(item, bool) or not isinstance(item, int):
+            continue
+        if item <= 0 or item in seen:
+            continue
+        seen.add(item)
+        ids.append(item)
+    if len(ids) > MENTION_REPLY_IDS_MAX:
+        ids = ids[-MENTION_REPLY_IDS_MAX:]
+    return ids
+
+
+def record_mention_reply_id(message_id: int, path: Path | None = None) -> None:
+    """Persist a sent mention-reply message id, keeping the most recent 2000 ids."""
+    if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+        return
+    store = _reply_ids_store(path)
+
+    def mutate(data: object) -> dict[str, list[int]]:
+        ids = _normalize_reply_ids(data)
+        if message_id in ids:
+            ids.remove(message_id)
+        ids.append(message_id)
+        if len(ids) > MENTION_REPLY_IDS_MAX:
+            ids = ids[-MENTION_REPLY_IDS_MAX:]
+        return {"ids": ids}
+
+    try:
+        store.path.parent.mkdir(parents=True, exist_ok=True)
+        store.update(mutate)
+    except Exception as exc:
+        log.warning("Failed to record mention reply id %s (%s).", message_id, type(exc).__name__)
+
+
+def is_mention_reply_id(message_id: int, path: Path | None = None) -> bool:
+    """Return True if message_id is in the persisted mention-reply id record."""
+    if isinstance(message_id, bool) or not isinstance(message_id, int) or message_id <= 0:
+        return False
+    store = _reply_ids_store(path)
+    try:
+        if not store.path.is_file():
+            return False
+        data = store.read()
+    except Exception as exc:
+        log.warning("Failed to read mention reply ids (%s).", type(exc).__name__)
+        return False
+    return message_id in _normalize_reply_ids(data)
+
+
 def _contains_term(text_cf: str, term_cf: str) -> bool:
     if not term_cf:
         return False
@@ -1017,8 +1080,12 @@ async def _fetch_recent_messages(message: discord.Message) -> list[tuple[str, st
     return results
 
 
-async def _resolve_replied_target(message: discord.Message) -> object | None:
-    """Resolve message.reference via cached resolved object or one fetch_message call."""
+async def _resolve_replied_target(
+    message: discord.Message,
+    *,
+    bot: object | None = None,
+) -> object | None:
+    """Resolve message.reference via cached resolved object, bot cache, or one fetch_message call."""
     reference = getattr(message, "reference", None)
     if reference is None:
         return None
@@ -1031,7 +1098,28 @@ async def _resolve_replied_target(message: discord.Message) -> object | None:
     if resolved is not None and hasattr(resolved, "author") and hasattr(resolved, "content"):
         return resolved
 
+    try:
+        cached_message = getattr(reference, "cached_message", None)
+    except Exception:
+        cached_message = None
+    if isinstance(cached_message, discord.Message):
+        return cached_message
+    if (
+        cached_message is not None
+        and not isinstance(cached_message, discord.DeletedReferencedMessage)
+        and hasattr(cached_message, "author")
+        and hasattr(cached_message, "content")
+    ):
+        return cached_message
+
     ref_id = getattr(reference, "message_id", None)
+    if ref_id is not None and bot is not None:
+        get_message = getattr(bot, "get_message", None)
+        if callable(get_message):
+            cached = get_message(ref_id)
+            if cached is not None:
+                return cached
+
     fetch = getattr(getattr(message, "channel", None), "fetch_message", None)
     if ref_id is not None and callable(fetch):
         try:
@@ -1164,6 +1252,13 @@ async def _scan_channel_history(
     return collected
 
 
+async def _record_sent_reply_id(sent: object) -> None:
+    sent_id = getattr(sent, "id", None)
+    if isinstance(sent_id, bool) or not isinstance(sent_id, int) or sent_id <= 0:
+        return
+    await asyncio.to_thread(record_mention_reply_id, sent_id)
+
+
 async def _safe_react(message: discord.Message, emoji: str) -> None:
     try:
         await message.add_reaction(emoji)
@@ -1232,24 +1327,22 @@ class MentionReplies(commands.Cog):
     def _current_time(self) -> datetime:
         return datetime.now(timezone.utc)
 
-    async def _send_reply(self, message: discord.Message, text: str) -> bool:
+    async def _send_reply(self, message: discord.Message, text: str) -> discord.Message | None:
         allowed = discord.AllowedMentions.none()
         try:
-            await message.reply(
+            return await message.reply(
                 text,
                 mention_author=False,
                 allowed_mentions=allowed,
             )
-            return True
         except discord.HTTPException as exc:
             log.debug("Mention reply failed (%s); falling back to channel.send.", type(exc).__name__)
 
         try:
-            await message.channel.send(text, allowed_mentions=allowed)
-            return True
+            return await message.channel.send(text, allowed_mentions=allowed)
         except discord.HTTPException as exc:
             log.warning("Mention fallback channel.send failed (%s).", type(exc).__name__)
-            return False
+            return None
 
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
@@ -1268,8 +1361,28 @@ class MentionReplies(commands.Cog):
             return
 
         content = getattr(message, "content", "")
-        if not has_typed_mention(content, bot_user.id):
-            return
+        typed = has_typed_mention(content, bot_user.id)
+        pre_resolved_target: object | None = None
+        if not typed:
+            reference = getattr(message, "reference", None)
+            if reference is None:
+                return
+            ref_type = getattr(reference, "type", None)
+            if ref_type is not None and ref_type != discord.MessageReferenceType.default:
+                return
+            ref_channel_id = getattr(reference, "channel_id", None)
+            msg_channel_id = getattr(getattr(message, "channel", None), "id", None)
+            if ref_channel_id is not None and msg_channel_id is not None and ref_channel_id != msg_channel_id:
+                return
+            pre_resolved_target = await _resolve_replied_target(message, bot=self.bot)
+            if pre_resolved_target is None:
+                return
+            target_author_id = getattr(getattr(pre_resolved_target, "author", None), "id", None)
+            target_id = getattr(pre_resolved_target, "id", None) or getattr(reference, "message_id", None)
+            if target_author_id != bot_user.id or isinstance(target_id, bool) or not isinstance(target_id, int):
+                return
+            if not await asyncio.to_thread(is_mention_reply_id, target_id):
+                return
 
         api_key, model, daily_limit = await self._load_gemini_settings()
         if not api_key:
@@ -1316,6 +1429,8 @@ class MentionReplies(commands.Cog):
                     except Exception as exc:
                         log.warning("Failed to release exhausted notice: %s", exc)
                     await _safe_react(message, EMOJI_ERROR)
+                else:
+                    await _record_sent_reply_id(sent_notice)
                 return
 
         reply_text: str | None = None
@@ -1323,7 +1438,11 @@ class MentionReplies(commands.Cog):
         captured_usage: list[dict[str, int]] = []
         async with message.channel.typing():
             recent = await _fetch_recent_messages(message)
-            replied_target = await _resolve_replied_target(message)
+            replied_target = (
+                pre_resolved_target
+                if pre_resolved_target is not None
+                else await _resolve_replied_target(message, bot=self.bot)
+            )
             replied_to = _format_replied_target(replied_target, getattr(message, "guild", None))
             stripped_question = strip_bot_mention(content, bot_user.id)
             cleaned_question = _resolve_mentions(stripped_question, message, message.guild)
@@ -1383,6 +1502,7 @@ class MentionReplies(commands.Cog):
         if not sent:
             await _safe_react(message, EMOJI_ERROR)
             return
+        await _record_sent_reply_id(sent)
 
         done_now = self._current_time()
         if not is_owner:
