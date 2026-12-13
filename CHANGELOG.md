@@ -4,6 +4,13 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.30 — 2026-12-13
+
+**PooperScooper v2.9.30 🐶💩**
+
+### Changes
+- Replying to one of PooperScooper's @mention replies now keeps the conversation going, even if you turn the reply ping off.
+
 ## v2.9.29 — 2026-12-13
 
 **PooperScooper v2.9.29 🐶💩**
