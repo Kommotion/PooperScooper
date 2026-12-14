@@ -118,10 +118,11 @@ def fetch_to_cache(emoji_id, timeout: float = 5) -> Image.Image | None:
     destination = _png_path(key)
     if destination.is_file():
         return load_image(key)
-    deadline = time.monotonic() + max(0.1, float(timeout))
+    cap = max(0.1, float(timeout))
+    deadline = time.monotonic() + cap
     image = None
     for extension in _EXTENSIONS:
-        remaining = deadline - time.monotonic()
+        remaining = min(cap, deadline - time.monotonic())
         if remaining <= 0:
             break
         try:
