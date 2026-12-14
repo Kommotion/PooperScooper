@@ -4,6 +4,13 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.31 — 2026-12-14
+
+**PooperScooper v2.9.31 🐶💩**
+
+### Background
+- Fixed a rare timing glitch in emoji downloads (emoji cache timeout no longer overshoots its cap).
+
 ## v2.9.30 — 2026-12-13
 
 **PooperScooper v2.9.30 🐶💩**
