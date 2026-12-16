@@ -747,7 +747,11 @@ class ImageGenPrefView(ui.View):
         return f"LLM prompt enhance: {state}"
 
     async def model_callback(self, interaction: discord.Interaction):
-        self.model = self.model_select.values[0]
+        raw_model = self.model_select.values[0]
+        try:
+            self.model = Models(raw_model)
+        except ValueError:
+            self.model = raw_model
         await interaction.response.defer()
 
     async def default_pos_callback(self, interaction: discord.Interaction):
@@ -969,7 +973,7 @@ class PromptDetailButton(ui.LayoutView):
 
         settings_btn.callback = _settings_cb
 
-        tips_btn = ModelTipsButton(image.model.value)
+        tips_btn = ModelTipsButton(image.model)
 
         delete_btn = ui.Button(label=None, emoji="🗑️", style=discord.ButtonStyle.red)
 

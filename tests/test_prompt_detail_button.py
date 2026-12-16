@@ -28,8 +28,8 @@ def _http(status: int, reason: str, message: str) -> discord.HTTPException:
     return discord.HTTPException(SimpleNamespace(status=status, reason=reason), message)
 
 
-def _view(*, author_id: int = 7, guild_id: int = 10) -> PromptDetailButton:
-    image = ImageCreation("a cat in a hat", Models.ANIME_WAI_ILLUSTRIOUS)
+def _view(*, author_id: int = 7, guild_id: int = 10, model: Models | str = Models.ANIME_WAI_ILLUSTRIOUS) -> PromptDetailButton:
+    image = ImageCreation("a cat in a hat", model)
     return PromptDetailButton(
         "a cat in a hat",
         "blurry",
@@ -431,5 +431,36 @@ def test_delete_ignores_http_exception_from_the_response_and_the_delete():
         second = _click(user_id=7, delete=delete)
         await _button(again, "Delete").callback(second)
         second.response.defer.assert_awaited()
+
+    _run(run())
+
+
+def test_prompt_detail_button_tips_custom_id_with_plain_str_model():
+    async def run():
+        view = _view(model="anime_wai_illustrious")
+        tips_btn = _button(view, "Tips")
+        assert tips_btn.custom_id == "imgtips:anime_wai_illustrious"
+
+    _run(run())
+
+
+def test_prompt_detail_button_tips_custom_id_with_enum_model():
+    async def run():
+        view = _view(model=Models.ANIME_WAI_ILLUSTRIOUS)
+        tips_btn = _button(view, "Tips")
+        assert tips_btn.custom_id == "imgtips:anime_wai_illustrious"
+
+    _run(run())
+
+
+def test_image_gen_pref_view_model_callback_coerces_to_models_enum():
+    async def run():
+        view = ImageGenPrefView(cog=SimpleNamespace())
+        view.model_select = SimpleNamespace(values=["anime_wai_illustrious"])
+        interaction = SimpleNamespace(response=SimpleNamespace(defer=AsyncMock()))
+        await view.model_callback(interaction)
+        assert view.model is Models.ANIME_WAI_ILLUSTRIOUS
+        assert isinstance(view.model, Models)
+        interaction.response.defer.assert_awaited_once()
 
     _run(run())
