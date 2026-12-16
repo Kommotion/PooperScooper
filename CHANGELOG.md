@@ -4,6 +4,13 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.32 — 2026-12-15
+
+**PooperScooper v2.9.32 🐶💩**
+
+### Changes
+- Image generation no longer fails with "Some error occurred while image generation" after you use Edit and Regenerate and switch to a different model; the finished image now shows up with its buttons as normal.
+
 ## v2.9.31 — 2026-12-14
 
 **PooperScooper v2.9.31 🐶💩**
