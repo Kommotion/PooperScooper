@@ -16,10 +16,9 @@ next-day final-index dedupe still covers everything up through the posted pick.
 is a non-empty string starting with ``https://vxtwitter.com/``. Invalid
 entries are skipped and do not take a slot. Extra JSON fields are kept.
 
-Notify toggles the Malfoyd Ping role. Reroll moves to the next valid
-candidate. The whole server shares five rerolls a day. The bot owner can
-reroll without using one. An automatic skip does not use a reroll. A
-requested reroll uses one only after the replacement is posted.
+Notify toggles the Malfoyd Ping role. Reroll loops forward through valid
+candidates, wrapping from the end back to the start. Anyone can reroll any
+number of times.
 ``!malfoyd_setup`` and ``!malfoyd_post`` are owner-only prefix commands;
 anyone else gets no reply.
 
@@ -65,7 +64,6 @@ THREAD_ID = 1565459865134960811
 ROLE_NAME = "Malfoyd Ping"
 QUEUE_PATH = DATA_DIR / "malfoyd_queue.json"
 SETTINGS_PATH = DATA_DIR / "malfoyd_settings.json"
-MAX_REROLLS_PER_DAY = 5
 POLL_SECONDS = 60
 TZ = ZoneInfo("America/Los_Angeles")
 
@@ -76,7 +74,7 @@ REROLL_CUSTOM_ID = "malfoyd:reroll"
 # Older messages still send this custom_id. New posts do not include the button.
 REFRESH_CUSTOM_ID = "malfoyd:refresh"
 RETIRED_REFRESH_MESSAGE = "Refresh is no longer available."
-NO_MORE_POSTS_MESSAGE = "No more posts left today. Kept the previous post."
+NO_OTHER_POSTS_MESSAGE = "No other working posts in today's queue. Kept the current post."
 
 _missing_logged: set[str] = set()
 
@@ -184,10 +182,6 @@ def _as_int_id(value: object) -> int | None:
     return None
 
 
-def _rerolls_remaining(queue: dict) -> int:
-    return MAX_REROLLS_PER_DAY - _non_negative_int(queue.get("rerolls_used"))
-
-
 def _positive_limit(guild: object) -> int | None:
     """Destination guild.filesize_limit, or None when that limit is unknown."""
     if guild is None:
@@ -257,13 +251,10 @@ def _component_custom_id(interaction: object) -> str | None:
 
 
 class MalfoydView(discord.ui.View):
-    """Persistent notify and reroll buttons. Callbacks read the queue, not the label."""
+    """Persistent notify and reroll buttons."""
 
-    def __init__(self, remaining: int):
+    def __init__(self):
         super().__init__(timeout=None)
-        left = remaining if isinstance(remaining, int) and not isinstance(remaining, bool) else 0
-        self.reroll.label = f"Reroll ({left} left)"
-        self.reroll.disabled = left <= 0
 
     @discord.ui.button(label="Notify me", emoji="🔔", custom_id=NOTIFY_CUSTOM_ID)
     async def notify(self, interaction: discord.Interaction, button: discord.ui.Button) -> None:
@@ -275,7 +266,7 @@ class MalfoydView(discord.ui.View):
         await cog.handle_notify(interaction)
 
     @discord.ui.button(
-        label=f"Reroll ({MAX_REROLLS_PER_DAY} left)",
+        label="Reroll",
         emoji="🎲",
         custom_id=REROLL_CUSTOM_ID,
     )
@@ -288,8 +279,8 @@ class MalfoydView(discord.ui.View):
         await cog.handle_reroll(interaction)
 
 
-def make_view(remaining: int) -> MalfoydView:
-    return MalfoydView(remaining)
+def make_view() -> MalfoydView:
+    return MalfoydView()
 
 
 def _command_is_malfoyd(command: object) -> bool:
@@ -351,7 +342,7 @@ class Malfoyd(commands.Cog):
     async def cog_load(self) -> None:
         # Notify and reroll only. Every child has a custom_id and timeout is
         # None, which is what add_view requires. Old refresh clicks are below.
-        self.bot.add_view(make_view(MAX_REROLLS_PER_DAY))
+        self.bot.add_view(make_view())
         if not self.poll_loop.is_running():
             self.poll_loop.start()
         log.info("Malfoyd loaded guild=%s thread=%s", GUILD_ID, THREAD_ID)
@@ -434,10 +425,10 @@ class Malfoyd(commands.Cog):
             return _positive_limit(guild)
         return _positive_limit(self._guild())
 
-    async def _send_prepared(self, thread, content: str, files: list[discord.File] | None, role, view_remaining: int):
+    async def _send_prepared(self, thread, content: str, files: list[discord.File] | None, role):
         kwargs: dict = {
             "content": content,
-            "view": make_view(view_remaining),
+            "view": make_view(),
             "allowed_mentions": _mentions_for(role),
         }
         if files:
@@ -451,10 +442,10 @@ class Malfoyd(commands.Cog):
             return _Delivered(None, "failed")
         return _Delivered(message, None)
 
-    async def _edit_prepared(self, interaction, content: str, files: list[discord.File] | None, view_remaining: int):
+    async def _edit_prepared(self, interaction, content: str, files: list[discord.File] | None):
         kwargs: dict = {
             "content": content,
-            "view": make_view(view_remaining),
+            "view": make_view(),
             "allowed_mentions": discord.AllowedMentions.none(),
         }
         if files:
@@ -478,23 +469,39 @@ class Malfoyd(commands.Cog):
         start: int,
         mention: bool,
         role_id: int | None,
-        view_remaining: int,
         limit_of: Callable[[], int | None],
         deliver: Callable[[str, list[discord.File] | None], Awaitable[_Delivered]],
+        wrap: bool = False,
+        max_candidates: int | None = None,
     ) -> _Walk:
-        """Try candidates from ``start`` forward. One attempt each. No wrap.
+        """Try candidates from ``start`` forward.
 
-        State is not written here. A normal preview posts the bare link.
-        A confirmed failure uploads files or moves on. Unknown stops the walk.
+        When ``wrap`` is True, advance circularly across ``valid_candidates``
+        up to ``max_candidates`` entries. State is not written here. A normal
+        preview posts the bare link. A confirmed failure uploads files or moves
+        on. Unknown stops the walk.
         """
         chosen = valid_candidates(queue.get("candidates"))
-        if start < 0 or start >= len(chosen):
+        total = len(chosen)
+        if total == 0:
             return _Walk(None, "empty", start, "")
+        if wrap:
+            start = start % total
+            scan_limit = total if max_candidates is None else min(max_candidates, total)
+            if scan_limit <= 0:
+                return _Walk(None, "exhausted", start, "")
+            max_tries = min(scan_limit, MAX_CANDIDATE_ATTEMPTS)
+        else:
+            if start < 0 or start >= total:
+                return _Walk(None, "empty", start, "")
+            scan_limit = total - start
+            max_tries = min(scan_limit, MAX_CANDIDATE_ATTEMPTS)
         budget = Budget(self._monotonic, requests=MAX_REQUESTS, seconds=OPERATION_SECONDS)
         tried = 0
         index = start
         saw_unusable = False
-        while index < len(chosen) and tried < MAX_CANDIDATE_ATTEMPTS:
+        while tried < max_tries:
+            index = (start + tried) % total if wrap else start + tried
             if budget.expired():
                 # A deadline is not a confirmed failure. Leave the queue alone
                 # so this candidate is checked again instead of being burned.
@@ -511,7 +518,6 @@ class Malfoyd(commands.Cog):
                 if delivered.problem == "too-large":
                     log.info("Malfoyd skipped unusable candidate index=%s reason=upload rejected", index)
                     saw_unusable = True
-                    index += 1
                     continue
                 if delivered.problem:
                     return _Walk(None, "deliver", index, delivered.problem)
@@ -520,7 +526,6 @@ class Malfoyd(commands.Cog):
             if limit is None:
                 log.warning("Malfoyd upload limit is unknown; skipped index=%s", index)
                 saw_unusable = True
-                index += 1
                 continue
             delivered = await self._deliver_attachments(
                 candidate,
@@ -533,17 +538,15 @@ class Malfoyd(commands.Cog):
             if delivered is None:
                 log.info("Malfoyd skipped unusable candidate index=%s reason=attachment", index)
                 saw_unusable = True
-                index += 1
                 continue
             if delivered.problem == "too-large":
                 log.info("Malfoyd upload rejected index=%s", index)
                 saw_unusable = True
-                index += 1
                 continue
             if delivered.problem:
                 return _Walk(None, "deliver", index, delivered.problem)
             return _Walk(delivered.message, None, index, "")
-        if index >= len(chosen) and saw_unusable:
+        if tried >= scan_limit and saw_unusable:
             log.warning("Malfoyd found no usable pick")
             return _Walk(None, "exhausted", index, "")
         log.warning("Malfoyd stopped without a usable pick")
@@ -634,14 +637,13 @@ class Malfoyd(commands.Cog):
         mention = role is not None and self._unpersisted_mention_date != self._today()
 
         async def deliver(content: str, files: list[discord.File] | None) -> _Delivered:
-            return await self._send_prepared(thread, content, files, role if mention else None, _rerolls_remaining(queue))
+            return await self._send_prepared(thread, content, files, role if mention else None)
 
         outcome = await self._walk(
             queue,
             start=index,
             mention=mention,
             role_id=role_id,
-            view_remaining=_rerolls_remaining(queue),
             limit_of=lambda: self._destination_limit(thread),
             deliver=deliver,
         )
@@ -713,8 +715,7 @@ class Malfoyd(commands.Cog):
             return None
 
     async def handle_reroll(self, interaction: discord.Interaction) -> None:
-        # Held across the owner lookup. That await would otherwise let two
-        # clicks read the same rerolls_used and both write it back.
+        # Serialize concurrent clicks so they advance from the saved index.
         async with self._lock:
             await self._reroll_locked(interaction)
 
@@ -731,39 +732,39 @@ class Malfoyd(commands.Cog):
             await self._ephemeral(interaction, "That pick has expired.")
             return
 
-        owner = await self._user_is_owner(getattr(interaction, "user", None))
+        chosen = valid_candidates(queue.get("candidates"))
         index = _non_negative_int(queue.get("index"))
-        used = _non_negative_int(queue.get("rerolls_used"))
-        if not owner and used >= MAX_REROLLS_PER_DAY:
-            await self._ephemeral(interaction, "No rerolls left today")
-            return
         previous_index = queue.get("index", 0)
-        previous_used = queue.get("rerolls_used", 0)
         previous = current_candidate(queue)
-        old_remaining = _rerolls_remaining(queue)
-        if _candidate_at(queue, index + 1) is None:
-            await self._keep_previous_post(interaction, previous, old_remaining)
+        if len(chosen) <= 1:
+            await self._keep_previous_post(interaction, previous)
             return
-        view_remaining = old_remaining if owner else max(0, old_remaining - 1)
+        if index < len(chosen):
+            start = (index + 1) % len(chosen)
+            max_candidates = len(chosen) - 1
+        else:
+            start = 0
+            max_candidates = len(chosen)
         guild = getattr(interaction, "guild", None)
         if guild is None:
             guild = self._guild()
 
         async def deliver(content: str, files: list[discord.File] | None) -> _Delivered:
-            return await self._edit_prepared(interaction, content, files, view_remaining)
+            return await self._edit_prepared(interaction, content, files)
 
         outcome = await self._walk(
             queue,
-            start=index + 1,
+            start=start,
             mention=False,
             role_id=None,
-            view_remaining=view_remaining,
             limit_of=lambda: _positive_limit(guild),
             deliver=deliver,
+            wrap=True,
+            max_candidates=max_candidates,
         )
         if outcome.message is None:
-            if outcome.problem == "exhausted":
-                await self._keep_previous_post(interaction, previous, old_remaining)
+            if outcome.problem in {"exhausted", "stopped", "empty"}:
+                await self._keep_previous_post(interaction, previous)
                 return
             text = self._walk_message(outcome) or "Couldn't update that pick."
             log.warning("Malfoyd %s", text)
@@ -771,13 +772,10 @@ class Malfoyd(commands.Cog):
             return
 
         queue["index"] = outcome.index
-        if not owner:
-            queue["rerolls_used"] = used + 1
         if not self._save_queue(queue):
             queue["index"] = previous_index
-            queue["rerolls_used"] = previous_used
             if previous is not None:
-                await self._restore_reroll(interaction, build_content(previous, None, False), old_remaining)
+                await self._restore_reroll(interaction, build_content(previous, None, False))
             else:
                 log.error("Malfoyd reroll changed the post but the queue was not saved")
             await self._tell(interaction, "Couldn't update that pick.")
@@ -790,7 +788,7 @@ class Malfoyd(commands.Cog):
         except (discord.Forbidden, discord.HTTPException):
             log.exception("Malfoyd reply failed")
 
-    async def _restore_reroll(self, interaction, content: str, view_remaining: int) -> None:
+    async def _restore_reroll(self, interaction, content: str) -> None:
         message = getattr(interaction, "message", None)
         editor = getattr(message, "edit", None)
         if not callable(editor):
@@ -799,7 +797,7 @@ class Malfoyd(commands.Cog):
         try:
             await editor(
                 content=content,
-                view=make_view(view_remaining),
+                view=make_view(),
                 attachments=[],
                 allowed_mentions=discord.AllowedMentions.none(),
             )
@@ -810,14 +808,13 @@ class Malfoyd(commands.Cog):
         self,
         interaction: discord.Interaction,
         previous: dict | None,
-        old_remaining: int,
     ) -> None:
         response = getattr(interaction, "response", None)
         done = getattr(response, "is_done", None)
         if callable(done) and done() and previous is not None:
-            await self._restore_reroll(interaction, build_content(previous, None, False), old_remaining)
-        log.warning("Malfoyd %s", NO_MORE_POSTS_MESSAGE)
-        await self._tell(interaction, NO_MORE_POSTS_MESSAGE)
+            await self._restore_reroll(interaction, build_content(previous, None, False))
+        log.warning("Malfoyd %s", NO_OTHER_POSTS_MESSAGE)
+        await self._tell(interaction, NO_OTHER_POSTS_MESSAGE)
 
     async def _tell(self, interaction: discord.Interaction, content: str) -> None:
         response = getattr(interaction, "response", None)

@@ -256,15 +256,15 @@ def _assert_gone(created: list[str]):
     assert all(not Path(path).exists() for path in created)
 
 
-def _controls(view, remaining: int):
+def _controls(view):
     assert view.timeout is None
     assert [item.custom_id for item in view.children] == [
         "malfoyd:notify",
         "malfoyd:reroll",
     ]
     button = _button(view, "malfoyd:reroll")
-    assert button.label == f"Reroll ({remaining} left)"
-    assert button.disabled is (remaining <= 0)
+    assert button.label == "Reroll"
+    assert button.disabled is False
 
 
 def _build(
@@ -628,7 +628,7 @@ def test_normal_preview_uses_the_discord_crawler_and_skips_the_api(tmp_path):
         assert "files" not in kwargs
         assert "embed" not in kwargs and "embeds" not in kwargs
         assert thread.uploads == []
-        _controls(kwargs["view"], 5)
+        _controls(kwargs["view"])
         assert [item.id for item in kwargs["allowed_mentions"].roles] == [77]
         saved = _saved(cog)
         assert saved["posted"] is True
@@ -727,7 +727,7 @@ def test_confirmed_failure_uploads_images_and_mp4_in_order(tmp_path, monkeypatch
         assert content.splitlines()[0] == "<@&77>"
         assert HEADING in content.splitlines()
         assert content.splitlines()[-1] == f"<{url}>"
-        _controls(kwargs["view"], 5)
+        _controls(kwargs["view"])
         assert [item.id for item in kwargs["allowed_mentions"].roles] == [77]
         assert "embed" not in kwargs and "embeds" not in kwargs
         assert thread.uploads == [[("malfoyd-1.jpg", JPEG), ("malfoyd-2.mp4", MP4)]]
@@ -1317,7 +1317,7 @@ def test_exhaustion_keeps_the_queue_and_attempt_cap_does_not_wrap(tmp_path, capl
         kept = reroll.queue_path.read_bytes()
         interaction = _interaction(reroll, user=FakeMember(4, reroll.bot.guild), message_id=5001)
         await reroll.handle_reroll(interaction)
-        assert interaction.response.sent[0][0] == "Couldn't find a usable pick to post. Nothing was changed."
+        assert interaction.response.sent[0][0] == "No other working posts in today's queue. Kept the current post."
         assert interaction.response.edits == []
         assert reroll.queue_path.read_bytes() == kept
         assert _preview(1) not in reroll_exchange.urls()
@@ -1328,7 +1328,7 @@ def test_exhaustion_keeps_the_queue_and_attempt_cap_does_not_wrap(tmp_path, capl
     asyncio.run(run())
 
 
-def test_auto_skips_do_not_spend_a_reroll_and_the_owner_is_exempt(tmp_path):
+def test_auto_skips_and_reroll_ignores_rerolls_used(tmp_path):
     async def run():
         original = [
             _candidate(1),
@@ -1350,73 +1350,33 @@ def test_auto_skips_do_not_spend_a_reroll_and_the_owner_is_exempt(tmp_path):
 
         cog, _thread, exchange = _build(tmp_path, _queue(candidates=original, message_id=5001), plan=route)
         interaction = _interaction(cog, user=FakeMember(4, cog.bot.guild), message_id=5001)
-        await _button(make_view(5), "malfoyd:reroll").callback(interaction)
+        await _button(make_view(), "malfoyd:reroll").callback(interaction)
         edit = interaction.response.edits[0]
         assert edit["content"] == build_content(_candidate(4, campaign="post-me"), None, False)
         assert "<@&" not in edit["content"]
         assert edit["allowed_mentions"].roles is False
         assert "attachments" not in edit
-        _controls(edit["view"], 4)
+        _controls(edit["view"])
         saved = _saved(cog)
-        assert saved["rerolls_used"] == 1
+        assert saved["rerolls_used"] == 0
         assert saved["index"] == 3
         assert saved["message_id"] == 5001
         assert saved["candidates"] == original
         assert _preview(1) not in exchange.urls()
         assert "https://x.com/no" not in exchange.urls()
 
-        owner_media_skipped = [
-            _candidate(1),
-            _candidate(2),
-            _candidate(3),
-        ]
-
-        def owner_route(url, headers, timeout):
-            del headers, timeout
-            if url == _preview(2):
-                return opened(FAIL_HTML)
-            if url in {_vx(2), _fx(2)}:
-                return opened(b"", status=404)
-            if url == _preview(3):
-                return opened(OK_HTML)
-            raise AssertionError(url)
-
-        owner, _owner_thread, _owner_exchange = _build(
-            tmp_path / "owner",
-            _queue(candidates=owner_media_skipped, message_id=5001, rerolls_used=0),
-            plan=owner_route,
-        )
-        owner.bot.is_owner = __import__("unittest.mock", fromlist=["AsyncMock"]).AsyncMock(return_value=True)
-        hit = _interaction(owner, user=FakeMember(9, owner.bot.guild), message_id=5001)
-        await owner.handle_reroll(hit)
-        _controls(hit.response.edits[0]["view"], 5)
-        assert _saved(owner)["rerolls_used"] == 0
-        assert _saved(owner)["index"] == 2
-
-        capped, _capped_thread, capped_exchange = _build(
+        previously_capped, _capped_thread, capped_exchange = _build(
             tmp_path / "capped",
             _queue(candidates=[_candidate(1), _candidate(2)], message_id=5001, rerolls_used=5),
             plan=lambda url, headers, timeout: opened(OK_HTML),
         )
-        blocked = _interaction(capped, user=FakeMember(3, capped.bot.guild), message_id=5001)
-        await capped.handle_reroll(blocked)
-        assert blocked.response.sent[0][0] == "No rerolls left today"
-        assert capped_exchange.urls() == []
-        assert _saved(capped)["rerolls_used"] == 5
-
-        exempt, _exempt_thread, _exempt_exchange = _build(
-            tmp_path / "exempt",
-            _queue(candidates=[_candidate(1), _candidate(2)], message_id=5001, rerolls_used=5),
-            plan=lambda url, headers, timeout: (_ for _ in ()).throw(AssertionError(url))
-            if url != _preview(2)
-            else opened(OK_HTML),
-        )
-        exempt.bot.is_owner = __import__("unittest.mock", fromlist=["AsyncMock"]).AsyncMock(return_value=True)
-        allowed = _interaction(exempt, user=FakeMember(9, exempt.bot.guild), message_id=5001)
-        await exempt.handle_reroll(allowed)
+        allowed = _interaction(previously_capped, user=FakeMember(3, previously_capped.bot.guild), message_id=5001)
+        await previously_capped.handle_reroll(allowed)
         assert _preview(2) in allowed.response.edits[0]["content"]
-        assert _saved(exempt)["rerolls_used"] == 5
-        assert _saved(exempt)["index"] == 1
+        _controls(allowed.response.edits[0]["view"])
+        assert _saved(previously_capped)["rerolls_used"] == 5
+        assert _saved(previously_capped)["index"] == 1
+        assert capped_exchange.urls() == [_preview(2)]
 
     asyncio.run(run())
 
@@ -1442,7 +1402,7 @@ def test_daily_skip_keeps_rerolls_and_the_dedupe_slice(tmp_path):
 
         cog, thread, _exchange = _build(tmp_path, _queue(candidates=original, message_id=None), plan=route)
         assert await cog.poll_once() == "Posted Malfoyd of the day (5001)."
-        _controls(thread.sent[0][1]["view"], 5)
+        _controls(thread.sent[0][1]["view"])
         saved = _saved(cog)
         assert saved["index"] == 1
         assert saved["rerolls_used"] == 0
@@ -1501,16 +1461,16 @@ def test_reroll_replaces_with_attachments_after_the_edit(tmp_path, monkeypatch):
             return real_reroll_save(queue)
 
         reroll._save_queue = reroll_save
-        await _button(make_view(5), "malfoyd:reroll").callback(hit)
+        await _button(make_view(), "malfoyd:reroll").callback(hit)
         edit = hit.response.edits[0]
         assert edit["content"] == build_content(_candidate(8), None, False, embed=False)
         assert "<@&" not in edit["content"]
         assert edit["allowed_mentions"].roles is False
         assert hit.response.uploads == [[("malfoyd-1.jpg", JPEG), ("malfoyd-2.mp4", MP4)]]
-        _controls(edit["view"], 4)
+        _controls(edit["view"])
         assert reroll_events == ["edit", "save"]
         assert _saved(reroll)["index"] == 1
-        assert _saved(reroll)["rerolls_used"] == 1
+        assert _saved(reroll)["rerolls_used"] == 0
         assert _saved(reroll)["message_id"] == 5001
         reroll_exchange.assert_released()
 
@@ -1775,7 +1735,7 @@ def test_reroll_save_failure_restores_the_previous_text_and_does_not_charge(tmp_
         assert interaction.followup.sent[0][0] == "Couldn't update that pick."
         assert restored[0]["content"] == build_content(_candidate(1, campaign="old"), None, False)
         assert restored[0]["attachments"] == []
-        _controls(restored[0]["view"], 5)
+        _controls(restored[0]["view"])
         assert cog.queue_path.read_bytes() == before
 
     asyncio.run(run())
@@ -1823,7 +1783,7 @@ def test_lock_serializes_post_and_reroll(tmp_path):
         await asyncio.wait_for(second, timeout=2)
         assert _saved(cog)["posted"] is True
         assert _saved(cog)["index"] == 1
-        assert _saved(cog)["rerolls_used"] == 1
+        assert _saved(cog)["rerolls_used"] == 0
         assert len(thread.sent) == 1
         assert _preview(2) in interaction.response.edits[0]["content"]
         assert not cog._lock.locked()

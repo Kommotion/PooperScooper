@@ -21,7 +21,7 @@ from cogs.malfoyd_media import DownloadResult, Inspection, PreviewStatus
 from cogs.malfoyd import (
     GUILD_ID,
     HEADING,
-    MAX_REROLLS_PER_DAY,
+    NO_OTHER_POSTS_MESSAGE,
     POLL_SECONDS,
     QUEUE_PATH,
     REFRESH_CUSTOM_ID,
@@ -410,8 +410,8 @@ def test_extension_follows_costume_and_constants_match():
     assert ROLE_NAME == "Malfoyd Ping"
     assert QUEUE_PATH == DATA_DIR / "malfoyd_queue.json"
     assert SETTINGS_PATH == DATA_DIR / "malfoyd_settings.json"
-    assert MAX_REROLLS_PER_DAY == 5
     assert POLL_SECONDS == 60
+    assert NO_OTHER_POSTS_MESSAGE == "No other working posts in today's queue. Kept the current post."
     assert TZ.key == "America/Los_Angeles"
     assert Malfoyd.poll_loop.seconds == 60
     assert today_pt(datetime(2026, 10, 31, 6, 30, tzinfo=timezone.utc)) == "2026-10-30"
@@ -459,42 +459,27 @@ def test_build_content_mention_is_optional_first_line():
 
 
 def test_view_custom_ids_timeout_and_reroll_label():
-    full = make_view(MAX_REROLLS_PER_DAY)
-    one = make_view(1)
-    empty = make_view(0)
-    assert full.timeout is None
-    assert one.timeout is None
-    assert empty.timeout is None
-    assert full.is_persistent()
-    assert empty.is_persistent()
-    assert not full.is_finished()
+    view = make_view()
+    assert view.timeout is None
+    assert view.is_persistent()
+    assert not view.is_finished()
 
-    notify = _button(full, "malfoyd:notify")
-    reroll = _button(full, "malfoyd:reroll")
+    notify = _button(view, "malfoyd:notify")
+    reroll = _button(view, "malfoyd:reroll")
     assert notify.label == "Notify me"
     assert _emoji(notify) == "🔔"
     assert notify.disabled is False
-    assert reroll.label == "Reroll (5 left)"
+    assert reroll.label == "Reroll"
     assert _emoji(reroll) == "🎲"
     assert reroll.disabled is False
-    assert _button(one, "malfoyd:reroll").label == "Reroll (1 left)"
-    assert _button(one, "malfoyd:reroll").disabled is False
-    assert _button(empty, "malfoyd:reroll").label == "Reroll (0 left)"
-    assert _button(empty, "malfoyd:reroll").disabled is True
-    assert _button(full, "malfoyd:notify").custom_id == _button(empty, "malfoyd:notify").custom_id
-    assert _button(full, "malfoyd:reroll").custom_id == _button(empty, "malfoyd:reroll").custom_id
     assert REFRESH_CUSTOM_ID == "malfoyd:refresh"
-    assert [item.custom_id for item in full.children] == [
+    assert [item.custom_id for item in view.children] == [
         "malfoyd:notify",
         "malfoyd:reroll",
     ]
-    assert [item.custom_id for item in empty.children] == [
-        "malfoyd:notify",
-        "malfoyd:reroll",
-    ]
-    assert len(full.children) == 2
-    assert all(item.custom_id != REFRESH_CUSTOM_ID for item in full.children)
-    assert full.reroll.disabled is False
+    assert len(view.children) == 2
+    assert all(item.custom_id != REFRESH_CUSTOM_ID for item in view.children)
+    assert view.reroll.disabled is False
 
 
 def test_json_write_is_atomic_utf8_without_bom(tmp_path, monkeypatch):
@@ -573,7 +558,8 @@ def test_poll_posts_only_when_today_and_not_posted(tmp_path):
         assert allowed.users is False
         assert [item.id for item in allowed.roles] == [77]
         assert kwargs["view"].timeout is None
-        assert _button(kwargs["view"], "malfoyd:reroll").label == "Reroll (5 left)"
+        assert _button(kwargs["view"], "malfoyd:reroll").label == "Reroll"
+        assert _button(kwargs["view"], "malfoyd:reroll").disabled is False
         saved = _saved(cog)
         assert saved["posted"] is True
         assert saved["message_id"] == 5001
@@ -657,20 +643,16 @@ def test_poll_channel_fallback_and_unarchive(tmp_path):
     asyncio.run(run())
 
 
-def test_reroll_limit_owner_and_skipped_invalid(tmp_path):
+def test_reroll_loops_without_limit_and_skips_invalid(tmp_path):
     async def run():
         candidates = [
             _candidate(1),
             {"vx_url": "https://x.com/skip", "id": "bad"},
             _candidate(2),
             _candidate(3),
-            _candidate(4),
-            _candidate(5),
-            _candidate(6),
-            _candidate(7),
         ]
-        cog = _cog(tmp_path, _queue(candidates=candidates, message_id=5001))
-        view = make_view(MAX_REROLLS_PER_DAY)
+        cog = _cog(tmp_path, _queue(candidates=candidates, message_id=5001, rerolls_used=0))
+        view = make_view()
 
         async def click(user_id: int, *, owner: bool = False):
             cog.bot.is_owner = AsyncMock(return_value=owner)
@@ -679,106 +661,138 @@ def test_reroll_limit_owner_and_skipped_invalid(tmp_path):
             await _button(view, "malfoyd:reroll").callback(interaction)
             return interaction
 
-        first = await click(11)
-        assert first.response.sent == []
-        edit = first.response.edits[0]
-        assert edit["content"] == build_content(_candidate(2), None, False)
-        assert "<@&" not in edit["content"]
-        assert edit["allowed_mentions"].roles is False
-        assert edit["allowed_mentions"].everyone is False
-        assert _button(edit["view"], "malfoyd:reroll").label == "Reroll (4 left)"
-        assert _button(edit["view"], "malfoyd:reroll").disabled is False
-        assert _saved(cog)["index"] == 1
-        assert _saved(cog)["rerolls_used"] == 1
-        assert len(_saved(cog)["candidates"]) == 8
-
-        for number in range(3, 6):
-            step = await click(10 + number)
-            assert _candidate(number)["vx_url"] in step.response.edits[0]["content"]
-            assert _saved(cog)["rerolls_used"] == number - 1
-            assert _saved(cog)["index"] == number - 1
-
-        last = await click(16)
-        assert _button(last.response.edits[0]["view"], "malfoyd:reroll").label == "Reroll (0 left)"
-        assert _button(last.response.edits[0]["view"], "malfoyd:reroll").disabled is True
-        assert _candidate(6)["vx_url"] in last.response.edits[0]["content"]
-        assert _saved(cog)["rerolls_used"] == 5
-        assert _saved(cog)["index"] == 5
-
-        before = cog.queue_path.read_bytes()
-        blocked = await click(17)
-        assert blocked.response.edits == []
-        assert blocked.response.sent[0][0] == "No rerolls left today"
-        assert blocked.response.sent[0][1]["ephemeral"] is True
-        assert cog.queue_path.read_bytes() == before
-
-        owner = await click(99, owner=True)
-        assert _candidate(7)["vx_url"] in owner.response.edits[0]["content"]
-        assert _saved(cog)["rerolls_used"] == 5
-        assert _saved(cog)["index"] == 6
-        stuck = cog.queue_path.read_bytes()
-        again = await click(99, owner=True)
-        assert again.response.sent[0][0] == "No more posts left today. Kept the previous post."
-        assert cog.queue_path.read_bytes() == stuck
+        # 3+ full loops through valid candidates [1, 2, 3] starting from index 0
+        expected_numbers = [2, 3, 1, 2, 3, 1, 2, 3, 1, 2]
+        expected_indices = [1, 2, 0, 1, 2, 0, 1, 2, 0, 1]
+        for step_idx, (num, expected_index) in enumerate(zip(expected_numbers, expected_indices)):
+            hit = await click(10 + step_idx, owner=False)
+            assert hit.response.sent == []
+            edit = hit.response.edits[0]
+            assert edit["content"] == build_content(_candidate(num), None, False)
+            assert "<@&" not in edit["content"]
+            assert edit["allowed_mentions"].roles is False
+            assert edit["allowed_mentions"].everyone is False
+            assert _button(edit["view"], "malfoyd:reroll").label == "Reroll"
+            assert _button(edit["view"], "malfoyd:reroll").disabled is False
+            assert _saved(cog)["index"] == expected_index
+            assert _saved(cog)["rerolls_used"] == 0
+            assert len(_saved(cog)["candidates"]) == 4
 
     asyncio.run(run())
 
 
-def test_no_more_picks_does_not_consume(tmp_path):
+def test_single_valid_candidate_keeps_current_post(tmp_path):
     async def run():
-        cog = _cog(tmp_path, _queue(candidates=[_candidate(1), {"vx_url": "https://example.com/no"}], message_id=5001))
-        before = cog.queue_path.read_bytes()
-        interaction = _interaction(cog, user=FakeMember(4, cog.bot.guild), message_id=5001)
-        await cog.handle_reroll(interaction)
-        assert interaction.response.sent[0][0] == "No more posts left today. Kept the previous post."
-        assert interaction.response.edits == []
-        assert cog.queue_path.read_bytes() == before
-
-        last = _cog(tmp_path / "last", _queue(candidates=[_candidate(1), _candidate(2)], index=1, message_id=5001))
-        snapshot = last.queue_path.read_bytes()
-        interaction = _interaction(last, user=FakeMember(4, last.bot.guild), message_id=5001)
-        await last.handle_reroll(interaction)
-        assert interaction.response.sent[0][0] == "No more posts left today. Kept the previous post."
-        assert last.queue_path.read_bytes() == snapshot
-
-    asyncio.run(run())
-
-
-def test_reroll_at_end_keeps_previous_post_for_member_and_owner(tmp_path):
-    async def run():
-        expected = "No more posts left today. Kept the previous post."
+        expected = "No other working posts in today's queue. Kept the current post."
         thread = FakeThread()
         thread.seed(5001)
         guild = FakeGuild()
         cog = _cog(
             tmp_path,
-            _queue(candidates=[_candidate(1), _candidate(2)], index=1, rerolls_used=2, message_id=5001),
+            _queue(candidates=[_candidate(1), {"vx_url": "https://example.com/no"}], message_id=5001),
             guild=guild,
             thread=thread,
         )
         before = cog.queue_path.read_bytes()
-
-        cog.bot.is_owner = AsyncMock(return_value=False)
-        member_hit = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
-        await cog.handle_reroll(member_hit)
-        assert member_hit.response.sent == [(expected, {"ephemeral": True})]
-        assert member_hit.response.edits == []
-        assert member_hit.followup.sent == []
+        interaction = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
+        await cog.handle_reroll(interaction)
+        assert interaction.response.sent == [(expected, {"ephemeral": True})]
+        assert interaction.response.edits == []
+        assert interaction.followup.sent == []
         assert cog.queue_path.read_bytes() == before
-        assert _saved(cog)["index"] == 1
-        assert _saved(cog)["rerolls_used"] == 2
         assert thread.deleted_ids == []
 
-        cog.bot.is_owner = AsyncMock(return_value=True)
-        owner_hit = _interaction(cog, user=FakeMember(99, guild), message_id=5001)
-        await cog.handle_reroll(owner_hit)
-        assert owner_hit.response.sent == [(expected, {"ephemeral": True})]
-        assert owner_hit.response.edits == []
-        assert owner_hit.followup.sent == []
-        assert cog.queue_path.read_bytes() == before
+    asyncio.run(run())
+
+
+def test_reroll_wraps_from_last_to_first_and_skips_broken_across_boundary(tmp_path):
+    async def run():
+        guild = FakeGuild()
+        guild.filesize_limit = 8 * 1024 * 1024
+        # Valid candidates: [1, 2, 3, 4]; candidate 1 (index 0) and 4 (index 3) are broken.
+        media = _FailRemainingMedia({f"{VX}1", f"{VX}4"})
+        cog = _cog(
+            tmp_path,
+            _queue(
+                candidates=[
+                    _candidate(1),
+                    {"vx_url": "https://x.com/bad"},
+                    _candidate(2),
+                    _candidate(3),
+                    _candidate(4),
+                ],
+                index=2,  # currently on candidate 3
+                rerolls_used=5,
+                message_id=5001,
+            ),
+            guild=guild,
+            media=media,
+        )
+        # From index 2 (candidate 3): skips index 3 (candidate 4, broken), wraps,
+        # skips index 0 (candidate 1, broken), lands on index 1 (candidate 2).
+        hit = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
+        await cog.handle_reroll(hit)
+        assert media.inspected == [f"{VX}4", f"{VX}1", f"{VX}2"]
+        edit = hit.response.edits[0]
+        assert edit["content"] == build_content(_candidate(2), None, False)
+        assert _button(edit["view"], "malfoyd:reroll").label == "Reroll"
+        assert _button(edit["view"], "malfoyd:reroll").disabled is False
         assert _saved(cog)["index"] == 1
-        assert _saved(cog)["rerolls_used"] == 2
-        assert thread.deleted_ids == []
+        assert _saved(cog)["rerolls_used"] == 5
+
+        # From last valid candidate (index 3, candidate 4): skips index 0 (broken), lands on index 1.
+        q = _saved(cog)
+        q["index"] = 3
+        write_json(cog.queue_path, q)
+        media.inspected.clear()
+        hit2 = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
+        await cog.handle_reroll(hit2)
+        assert media.inspected == [f"{VX}1", f"{VX}2"]
+        assert hit2.response.edits[0]["content"] == build_content(_candidate(2), None, False)
+        assert _saved(cog)["index"] == 1
+
+    asyncio.run(run())
+
+
+def test_reroll_old_queue_with_rerolls_used_ge_5_still_works(tmp_path):
+    async def run():
+        cog = _cog(
+            tmp_path,
+            _queue(candidates=[_candidate(1), _candidate(2)], index=0, rerolls_used=9, message_id=5001),
+        )
+        hit = _interaction(cog, user=FakeMember(4, cog.bot.guild), message_id=5001)
+        await cog.handle_reroll(hit)
+        assert hit.response.sent == []
+        edit = hit.response.edits[0]
+        assert edit["content"] == build_content(_candidate(2), None, False)
+        assert _button(edit["view"], "malfoyd:reroll").label == "Reroll"
+        assert _button(edit["view"], "malfoyd:reroll").disabled is False
+        assert _saved(cog)["index"] == 1
+        assert _saved(cog)["rerolls_used"] == 9
+
+    asyncio.run(run())
+
+
+def test_reroll_unknown_preview_changes_nothing(tmp_path):
+    async def run():
+        class UnknownMedia:
+            async def inspect(self, url, budget):
+                return Inspection(PreviewStatus.UNKNOWN, "HTTP 503")
+
+            async def download(self, candidate, limit, directory, budget):
+                raise AssertionError("unknown preview must not download")
+
+        cog = _cog(
+            tmp_path,
+            _queue(candidates=[_candidate(1), _candidate(2)], index=0, message_id=5001),
+            media=UnknownMedia(),
+        )
+        before = cog.queue_path.read_bytes()
+        hit = _interaction(cog, user=FakeMember(4, cog.bot.guild), message_id=5001)
+        await cog.handle_reroll(hit)
+        assert hit.response.edits == []
+        assert hit.response.sent == [("Couldn't check that preview (HTTP 503). Nothing was changed.", {"ephemeral": True})]
+        assert cog.queue_path.read_bytes() == before
 
     asyncio.run(run())
 
@@ -803,9 +817,9 @@ class _FailRemainingMedia:
         return self.download_result
 
 
-def test_reroll_exhausted_keeps_previous_post(tmp_path):
+def test_reroll_all_other_candidates_fail_keeps_current_post(tmp_path):
     async def run():
-        expected = "No more posts left today. Kept the previous post."
+        expected = "No other working posts in today's queue. Kept the current post."
         thread = FakeThread()
         thread.seed(5001)
         guild = FakeGuild()
@@ -839,9 +853,9 @@ def test_reroll_exhausted_keeps_previous_post(tmp_path):
     asyncio.run(run())
 
 
-def test_reroll_exhausted_after_attachment_post_does_not_edit_message(tmp_path):
+def test_reroll_all_others_fail_after_attachment_post_does_not_edit_message(tmp_path):
     async def run():
-        expected = "No more posts left today. Kept the previous post."
+        expected = "No other working posts in today's queue. Kept the current post."
         thread = FakeThread()
         thread.seed(5001)
         guild = FakeGuild()
@@ -876,9 +890,9 @@ def test_reroll_exhausted_after_attachment_post_does_not_edit_message(tmp_path):
     asyncio.run(run())
 
 
-def test_reroll_exhausted_restores_previous_when_response_already_used(tmp_path):
+def test_reroll_all_others_fail_restores_previous_when_response_already_used(tmp_path):
     async def run():
-        expected = "No more posts left today. Kept the previous post."
+        expected = "No other working posts in today's queue. Kept the current post."
         guild = FakeGuild()
         guild.filesize_limit = 8 * 1024 * 1024
         media = _FailRemainingMedia({f"{VX}2"})
@@ -901,7 +915,8 @@ def test_reroll_exhausted_restores_previous_when_response_already_used(tmp_path)
         interaction.message.edit.assert_awaited_once()
         kwargs = interaction.message.edit.await_args.kwargs
         assert kwargs["content"] == build_content(_candidate(1), None, False)
-        assert _button(kwargs["view"], "malfoyd:reroll").label == "Reroll (3 left)"
+        assert _button(kwargs["view"], "malfoyd:reroll").label == "Reroll"
+        assert _button(kwargs["view"], "malfoyd:reroll").disabled is False
         assert kwargs["attachments"] == []
         assert kwargs["allowed_mentions"].roles is False
         assert interaction.response.sent == []
@@ -913,7 +928,7 @@ def test_reroll_exhausted_restores_previous_when_response_already_used(tmp_path)
     asyncio.run(run())
 
 
-def test_reroll_skips_unusable_and_charges_one_reroll_owner_free(tmp_path):
+def test_reroll_skips_unusable_and_leaves_rerolls_used_alone(tmp_path):
     async def run():
         guild = FakeGuild()
         guild.filesize_limit = 8 * 1024 * 1024
@@ -934,18 +949,18 @@ def test_reroll_skips_unusable_and_charges_one_reroll_owner_free(tmp_path):
         await cog.handle_reroll(member_hit)
         edit = member_hit.response.edits[0]
         assert edit["content"] == build_content(_candidate(3), None, False)
-        assert _button(edit["view"], "malfoyd:reroll").label == "Reroll (4 left)"
+        assert _button(edit["view"], "malfoyd:reroll").label == "Reroll"
         assert _saved(cog)["index"] == 2
-        assert _saved(cog)["rerolls_used"] == 1
+        assert _saved(cog)["rerolls_used"] == 0
 
         cog.bot.is_owner = AsyncMock(return_value=True)
         owner_hit = _interaction(cog, user=FakeMember(99, guild), message_id=5001)
         await cog.handle_reroll(owner_hit)
         owner_edit = owner_hit.response.edits[0]
         assert owner_edit["content"] == build_content(_candidate(5), None, False)
-        assert _button(owner_edit["view"], "malfoyd:reroll").label == "Reroll (4 left)"
+        assert _button(owner_edit["view"], "malfoyd:reroll").label == "Reroll"
         assert _saved(cog)["index"] == 4
-        assert _saved(cog)["rerolls_used"] == 1
+        assert _saved(cog)["rerolls_used"] == 0
 
     asyncio.run(run())
 
@@ -976,36 +991,25 @@ def test_expired_pick_does_not_change_the_queue(tmp_path):
     asyncio.run(run())
 
 
-def test_reroll_callback_ignores_the_button_label(tmp_path):
-    async def run():
-        cog = _cog(tmp_path, _queue(rerolls_used=5, message_id=5001))
-        before = cog.queue_path.read_bytes()
-        view = make_view(2)
-        assert _button(view, "malfoyd:reroll").label == "Reroll (2 left)"
-        assert _button(view, "malfoyd:reroll").disabled is False
-        interaction = _interaction(cog, user=FakeMember(8, cog.bot.guild), message_id=5001)
-        await _button(view, "malfoyd:reroll").callback(interaction)
-        assert interaction.response.sent[0][0] == "No rerolls left today"
-        assert cog.queue_path.read_bytes() == before
-
-    asyncio.run(run())
-
-
-def test_reroll_lock_serializes_the_shared_counter(tmp_path):
+def test_reroll_lock_serializes_concurrent_clicks(tmp_path):
     async def run():
         cog = _cog(tmp_path, _queue(message_id=5001))
         entered = asyncio.Event()
         release = asyncio.Event()
         calls = {"n": 0}
 
-        async def is_owner(user):
-            calls["n"] += 1
-            if calls["n"] == 1:
-                entered.set()
-                await release.wait()
-            return False
+        class SlowMedia:
+            async def inspect(self, url, budget):
+                calls["n"] += 1
+                if calls["n"] == 1:
+                    entered.set()
+                    await release.wait()
+                return Inspection(PreviewStatus.OK, "ok")
 
-        cog.bot.is_owner = is_owner
+            async def download(self, candidate, limit, directory, budget):
+                raise AssertionError("valid previews are not downloaded")
+
+        cog._media = SlowMedia()
         first = _interaction(cog, user=FakeMember(1, cog.bot.guild), message_id=5001)
         second = _interaction(cog, user=FakeMember(2, cog.bot.guild), message_id=5001)
         task1 = asyncio.create_task(cog.handle_reroll(first))
@@ -1014,12 +1018,10 @@ def test_reroll_lock_serializes_the_shared_counter(tmp_path):
         for _ in range(5):
             await asyncio.sleep(0)
         assert not task2.done()
-        assert _saved(cog)["rerolls_used"] == 0
         assert _saved(cog)["index"] == 0
         release.set()
         await asyncio.wait_for(task1, timeout=2)
         await asyncio.wait_for(task2, timeout=2)
-        assert _saved(cog)["rerolls_used"] == 2
         assert _saved(cog)["index"] == 2
         assert _candidate(2)["vx_url"] in first.response.edits[0]["content"]
         assert _candidate(3)["vx_url"] in second.response.edits[0]["content"]
@@ -1055,7 +1057,7 @@ def test_notify_toggles_role_by_id_and_by_name(tmp_path):
         member = FakeMember(9, guild)
         cog = _cog(tmp_path, settings={"role_id": 55}, guild=guild)
         interaction = _interaction(cog, user=member, message_id=1)
-        await _button(make_view(2), "malfoyd:notify").callback(interaction)
+        await _button(make_view(), "malfoyd:notify").callback(interaction)
         assert interaction.response.sent[0][0] == "You'll be pinged for Malfoyd of the day 🐍"
         assert interaction.response.sent[0][1]["ephemeral"] is True
         assert member.added[0][0] == (role,)
@@ -1197,7 +1199,8 @@ def test_cog_load_registers_persistent_view_and_unload_cancels(tmp_path):
                 "malfoyd:notify",
                 "malfoyd:reroll",
             ]
-            assert _button(view, "malfoyd:reroll").label == "Reroll (5 left)"
+            assert _button(view, "malfoyd:reroll").label == "Reroll"
+            assert _button(view, "malfoyd:reroll").disabled is False
             assert any(name == "on_interaction" for name, _callback in cog.get_listeners())
         finally:
             await cog.cog_unload()
@@ -1221,7 +1224,7 @@ def test_retired_refresh_click_replies_and_leaves_the_queue(tmp_path, caplog):
         before = cog.queue_path.read_bytes()
         interaction = _interaction(cog, user=FakeMember(4, cog.bot.guild), message_id=5001)
         interaction.data = {"custom_id": REFRESH_CUSTOM_ID, "component_type": 2}
-        live = make_view(MAX_REROLLS_PER_DAY)
+        live = make_view()
         assert live.is_persistent()
         assert not live.is_finished()
         store = ViewStore(None)
