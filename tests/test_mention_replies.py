@@ -1926,3 +1926,101 @@ def test_mention_reply_ids_store_bounded_and_corrupt_safe():
     assert stored["ids"][-1] == mr.MENTION_REPLY_IDS_MAX + 5
     assert not is_mention_reply_id(1)
     assert is_mention_reply_id(mr.MENTION_REPLY_IDS_MAX + 5)
+
+
+def test_reply_ping_off_with_valid_command_is_ignored_without_fetch(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        gemini_mock = AsyncMock(return_value="should not run")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        bot = _fake_bot(is_owner=True)
+        bot.get_context = AsyncMock(return_value=SimpleNamespace(valid=True))
+        async with _managed_cog(bot) as cog:
+            channel = _fake_channel(fetch_message_result=_bot_reply_target(message_id=6002))
+            msg = _fake_message(
+                content="!status",
+                channel=channel,
+                reference=_reply_reference(message_id=6002, resolved=None),
+            )
+
+            await cog.on_message(msg)
+
+            bot.get_context.assert_awaited_once_with(msg)
+            channel.fetch_message.assert_not_awaited()
+            gemini_mock.assert_not_awaited()
+            msg.reply.assert_not_awaited()
+            msg.add_reaction.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_reply_ping_off_with_non_command_and_typed_mention_still_trigger(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        gemini_mock = AsyncMock(return_value="Woof!")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        target = _bot_reply_target(message_id=6002, content="Server is up")
+        bot = _fake_bot(is_owner=True)
+
+        async with _managed_cog(bot) as cog:
+            # Non-command reply (ctx.valid is False) triggers Gemini.
+            bot.get_context = AsyncMock(return_value=SimpleNamespace(valid=False))
+            normal_reply = _fake_message(
+                content="nice!",
+                reference=_reply_reference(message_id=6002, resolved=target),
+            )
+            normal_reply.reply = AsyncMock(return_value=_bot_reply_target(message_id=9201))
+            await cog.on_message(normal_reply)
+            assert gemini_mock.await_count == 1
+            normal_reply.reply.assert_awaited_once()
+
+            # Typed @mention stays unchanged even if get_context reports valid=True.
+            bot.get_context = AsyncMock(return_value=SimpleNamespace(valid=True))
+            typed_msg = _fake_message(
+                content=f"<@{BOT_ID}> !status",
+                mentions=[bot.user],
+                reference=_reply_reference(message_id=6002, resolved=target),
+            )
+            typed_msg.reply = AsyncMock(return_value=_bot_reply_target(message_id=9202))
+            await cog.on_message(typed_msg)
+            assert gemini_mock.await_count == 2
+            typed_msg.reply.assert_awaited_once()
+
+            # get_context failure falls back gracefully and still replies.
+            bot.get_context = AsyncMock(side_effect=RuntimeError("boom"))
+            fallback_reply = _fake_message(
+                content="still there?",
+                reference=_reply_reference(message_id=6002, resolved=target),
+            )
+            fallback_reply.reply = AsyncMock(return_value=_bot_reply_target(message_id=9203))
+            await cog.on_message(fallback_reply)
+            assert gemini_mock.await_count == 3
+            fallback_reply.reply.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_system_author_is_ignored(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        gemini_mock = AsyncMock(return_value="should not run")
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
+
+        bot = _fake_bot(is_owner=True)
+        async with _managed_cog(bot) as cog:
+            sys_author = _fake_author(user_id=501, bot=False)
+            sys_author.system = True
+            target = _bot_reply_target(message_id=6002)
+            msg = _fake_message(
+                content="system notice",
+                author=sys_author,
+                reference=_reply_reference(message_id=6002, resolved=target),
+            )
+            await cog.on_message(msg)
+            gemini_mock.assert_not_awaited()
+            msg.reply.assert_not_awaited()
+            msg.add_reaction.assert_not_awaited()
+
+    asyncio.run(scenario())

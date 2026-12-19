@@ -1412,12 +1412,23 @@ class MentionReplies(commands.Cog):
             log.warning("Mention fallback channel.send failed (%s).", type(exc).__name__)
             return None
 
+    async def _is_command_invocation(self, message: discord.Message) -> bool:
+        get_context = getattr(self.bot, "get_context", None)
+        if not callable(get_context):
+            return False
+        try:
+            ctx = await get_context(message)
+        except Exception as exc:
+            log.debug("Could not inspect command context for mention reply (%s).", type(exc).__name__)
+            return False
+        return bool(getattr(ctx, "valid", False))
+
     @commands.Cog.listener()
     async def on_message(self, message: discord.Message) -> None:
         if getattr(message, "guild", None) is None:
             return
         author = getattr(message, "author", None)
-        if author is None or getattr(author, "bot", False):
+        if author is None or getattr(author, "bot", False) or getattr(author, "system", False):
             return
         if getattr(message, "webhook_id", None) is not None:
             return
@@ -1441,6 +1452,8 @@ class MentionReplies(commands.Cog):
             ref_channel_id = getattr(reference, "channel_id", None)
             msg_channel_id = getattr(getattr(message, "channel", None), "id", None)
             if ref_channel_id is not None and msg_channel_id is not None and ref_channel_id != msg_channel_id:
+                return
+            if await self._is_command_invocation(message):
                 return
             pre_resolved_target = await _resolve_replied_target(message, bot=self.bot)
             if pre_resolved_target is None:
