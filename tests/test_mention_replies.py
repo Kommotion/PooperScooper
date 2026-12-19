@@ -1671,36 +1671,116 @@ def test_reply_to_recorded_mention_reply_with_ping_off_triggers_and_includes_con
     asyncio.run(scenario())
 
 
-def test_reply_ping_off_to_unrecorded_bot_message_or_human_is_ignored(monkeypatch):
+def test_reply_ping_off_to_human_is_ignored(monkeypatch):
     async def scenario():
         _use_config(monkeypatch, _config())
-        record_mention_reply_id(5001)
         gemini_mock = AsyncMock(return_value="should not run")
         monkeypatch.setattr("cogs.mention_replies.call_gemini", gemini_mock)
 
         bot = _fake_bot(is_owner=True)
         async with _managed_cog(bot) as cog:
-            # Unrecorded bot post (e.g., stats card or command output).
-            other_bot_post = _bot_reply_target(message_id=6002, content="Server Stats")
-            msg_to_bot = _fake_message(
-                content="nice stats",
-                reference=_reply_reference(message_id=6002, resolved=other_bot_post),
-            )
-            # Human message.
             human_post = _bot_reply_target(message_id=6003, content="hey everyone", author_id=777, bot=False)
             msg_to_human = _fake_message(
                 content="hey!",
                 reference=_reply_reference(message_id=6003, resolved=human_post),
             )
 
-            await cog.on_message(msg_to_bot)
             await cog.on_message(msg_to_human)
 
             gemini_mock.assert_not_awaited()
-            msg_to_bot.reply.assert_not_awaited()
-            msg_to_bot.add_reaction.assert_not_awaited()
             msg_to_human.reply.assert_not_awaited()
             msg_to_human.add_reaction.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_reply_ping_off_to_unrecorded_bot_message_triggers_and_includes_context(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        captured_payloads: list[dict] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10, on_usage=None):
+            captured_payloads.append(payload)
+            return "Stats are rigged!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        bot = _fake_bot(is_owner=True)
+        async with _managed_cog(bot) as cog:
+            # Unrecorded bot post (e.g., stats card or command output).
+            other_bot_post = _bot_reply_target(message_id=6002, content="Server Stats: 42 beers")
+            assert not is_mention_reply_id(6002)
+            msg_to_bot = _fake_message(
+                content="nice stats",
+                reference=_reply_reference(message_id=6002, resolved=other_bot_post),
+            )
+            msg_to_bot.reply = AsyncMock(return_value=_bot_reply_target(message_id=9105))
+
+            await cog.on_message(msg_to_bot)
+
+            assert len(captured_payloads) == 1
+            prompt_text = captured_payloads[0]["contents"][0]["parts"][0]["text"]
+            assert "Server Stats: 42 beers" in prompt_text
+            msg_to_bot.reply.assert_awaited_once()
+
+    asyncio.run(scenario())
+
+
+def test_reply_to_embed_only_bot_message_includes_embed_text_in_context(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        captured_payloads: list[dict] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10, on_usage=None):
+            captured_payloads.append(payload)
+            return "Nice leaderboard!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        mentioned = _fake_author(user_id=321, display_name="Nick", name="nick")
+        embed = SimpleNamespace(
+            title="Weekly   Stats",
+            description="Congrats to <@321> for winning",
+            fields=[
+                SimpleNamespace(name="Wins", value="12"),
+                SimpleNamespace(name="  ", value="ignored-only-value"),
+            ],
+        )
+        embed_post = SimpleNamespace(
+            id=6010,
+            content="",
+            embeds=[embed],
+            author=_fake_author(user_id=BOT_ID, display_name="PooperScooper", name="pooperscooper", bot=True),
+            mentions=[mentioned],
+        )
+
+        # Verify empty content + empty embeds still returns None.
+        empty_post = SimpleNamespace(
+            id=6011,
+            content="   ",
+            embeds=[SimpleNamespace(title="", description=None, fields=[])],
+            author=_fake_author(user_id=BOT_ID, display_name="PooperScooper", name="pooperscooper", bot=True),
+            mentions=[],
+        )
+        assert mr._format_replied_target(empty_post, None) is None
+
+        bot = _fake_bot(is_owner=True)
+        async with _managed_cog(bot) as cog:
+            msg = _fake_message(
+                content="that's crazy",
+                reference=_reply_reference(message_id=6010, resolved=embed_post),
+            )
+            msg.reply = AsyncMock(return_value=_bot_reply_target(message_id=9106))
+
+            await cog.on_message(msg)
+
+            assert len(captured_payloads) == 1
+            prompt_text = captured_payloads[0]["contents"][0]["parts"][0]["text"]
+            assert "Weekly Stats" in prompt_text
+            assert "Congrats to Nick for winning" in prompt_text
+            assert "Wins: 12" in prompt_text
+            assert "ignored-only-value" in prompt_text
+            msg.reply.assert_awaited_once()
 
     asyncio.run(scenario())
 

@@ -1179,7 +1179,28 @@ async def _resolve_replied_target(
 def _format_replied_target(target: object | None, guild: object) -> tuple[str, str] | None:
     if target is None:
         return None
-    text = _clean_message_text(target, guild)
+    parts: list[str] = []
+    content_text = _clean_message_text(target, guild)
+    if content_text:
+        parts.append(content_text)
+    for embed in getattr(target, "embeds", None) or ():
+        title = getattr(embed, "title", None)
+        if isinstance(title, str) and title.strip():
+            parts.append(" ".join(_resolve_mentions(title, target, guild).split()))
+        description = getattr(embed, "description", None)
+        if isinstance(description, str) and description.strip():
+            parts.append(" ".join(_resolve_mentions(description, target, guild).split()))
+        for field in getattr(embed, "fields", None) or ():
+            field_name = getattr(field, "name", None)
+            field_value = getattr(field, "value", None)
+            field_parts: list[str] = []
+            if isinstance(field_name, str) and field_name.strip():
+                field_parts.append(" ".join(_resolve_mentions(field_name, target, guild).split()))
+            if isinstance(field_value, str) and field_value.strip():
+                field_parts.append(" ".join(_resolve_mentions(field_value, target, guild).split()))
+            if field_parts:
+                parts.append(": ".join(field_parts))
+    text = " ".join(parts).strip()
     if not text:
         return None
     return (_display_name(getattr(target, "author", None)), _truncate_text(text, RECENT_CONTENT_MAX_CHARS))
@@ -1425,10 +1446,7 @@ class MentionReplies(commands.Cog):
             if pre_resolved_target is None:
                 return
             target_author_id = getattr(getattr(pre_resolved_target, "author", None), "id", None)
-            target_id = getattr(pre_resolved_target, "id", None) or getattr(reference, "message_id", None)
-            if target_author_id != bot_user.id or isinstance(target_id, bool) or not isinstance(target_id, int):
-                return
-            if not await asyncio.to_thread(is_mention_reply_id, target_id):
+            if target_author_id != bot_user.id:
                 return
 
         api_key, model, daily_limit = await self._load_gemini_settings()
