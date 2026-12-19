@@ -22,6 +22,7 @@ from cogs.mention_replies import (
     DRINKING_JOKE_CHANCE,
     EMOJI_DENIED,
     EMOJI_ERROR,
+    MALFOYD_PARANOIA_CHANCE,
     MAX_REPLY_CHARS,
     MENACE_ROLE_IDS,
     MENTION_COOLDOWN_SECONDS,
@@ -38,6 +39,8 @@ from cogs.mention_replies import (
     format_reply_text,
     has_typed_mention,
     is_mention_reply_id,
+    malfoyd_paranoia,
+    mentions_malfoyd_or_pfp,
     pick_exhausted_line,
     pick_reply_length,
     pool_uses_today,
@@ -873,6 +876,10 @@ def test_build_gemini_request_payload_structure_and_ordering():
     assert "DRINKING: allowed" in sys_text
     assert "DRINKING: not allowed" in sys_text
     assert "BOOZE GIVEN: yes" in sys_text
+    assert "MALFOYD PARANOIA: yes" in sys_text
+    assert "MALFOYD PARANOIA: no" in sys_text
+    assert "Malfoyd" in sys_text
+    assert "profile picture" in sys_text
     assert "LENGTH" in sys_text
     assert "400 characters" in sys_text
     assert "300 characters" not in sys_text
@@ -941,6 +948,153 @@ def test_drinking_allowed_with_rng_and_user_mentions():
     assert drinking_allowed("good boy?", rng=FakeRng(0.9)) is False
 
 
+def test_mentions_malfoyd_or_pfp_and_paranoia_helper():
+    assert MALFOYD_PARANOIA_CHANCE == 0.12
+
+    positives = [
+        "malfoyd",
+        "Malfoid",
+        "MALFOYD is here",
+        "nice pfp",
+        "cool pfps",
+        "who changed your profile pic?",
+        "nice profile pics",
+        "love your profile picture",
+        "those profile pictures",
+        "cool avatar",
+        "nice avatars",
+    ]
+    for text in positives:
+        assert mentions_malfoyd_or_pfp(text) is True, f"expected True for {text!r}"
+
+    negatives = [
+        "",
+        "pfpx",
+        "avatarx",
+        "good boy?",
+        None,
+        123,
+    ]
+    for text in negatives:
+        assert mentions_malfoyd_or_pfp(text) is False, f"expected False for {text!r}"
+
+    class FakeRng:
+        def __init__(self, value: float):
+            self.value = value
+
+        def random(self) -> float:
+            return self.value
+
+    assert malfoyd_paranoia("malfoyd", rng=FakeRng(0.99)) is True
+    assert malfoyd_paranoia("good boy?", context_texts=["Malfoyd did it"], rng=FakeRng(0.99)) is True
+    assert malfoyd_paranoia("good boy?", rng=FakeRng(0.05)) is True
+    assert malfoyd_paranoia("good boy?", rng=FakeRng(0.5)) is False
+
+
+def test_build_gemini_request_malfoyd_paranoia(monkeypatch):
+    monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.99)
+
+    keyword_triggers = [
+        "malfoyd",
+        "Malfoid",
+        "MALFOYD is here",
+        "nice pfp",
+        "who changed your profile pic?",
+        "love your profile picture",
+        "cool avatar",
+    ]
+    for text in keyword_triggers:
+        payload = build_gemini_request(asker_name="Bob", question=text, reply_length=1)
+        malfoyd_line = payload["contents"][0]["parts"][0]["text"].splitlines()[-4]
+        assert malfoyd_line == "MALFOYD PARANOIA: yes", f"expected yes for {text!r}"
+
+    # Recent context trigger.
+    recent_payload = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        recent_messages=[("Alice", "Malfoyd did it")],
+        reply_length=1,
+    )
+    assert recent_payload["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    # Replied-to context trigger.
+    replied_payload = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        replied_to=("Alice", "someone stole your pfp"),
+        reply_length=1,
+    )
+    assert replied_payload["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    # History snippet context trigger.
+    snippet_payload = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        history_snippets=[("2026-01-05", "Alice", "watch out for malfoid")],
+        reply_length=1,
+    )
+    assert snippet_payload["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    # Random chance rolls passed in via helper (build_gemini_request does not roll when omitted).
+    class FakeRng:
+        def __init__(self, value: float):
+            self.value = value
+
+        def random(self) -> float:
+            return self.value
+
+    roll_yes = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        reply_length=1,
+        malfoyd_paranoia=malfoyd_paranoia("good boy?", rng=FakeRng(0.05)),
+    )
+    assert roll_yes["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    roll_no = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        reply_length=1,
+        malfoyd_paranoia=malfoyd_paranoia("good boy?", rng=FakeRng(0.5)),
+    )
+    assert roll_no["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: no"
+
+    # Two identical calls without malfoyd_paranoia kwarg produce equal payloads (no internal roll).
+    rolls = iter([0.01, 0.99])
+    monkeypatch.setattr("cogs.mention_replies.random.random", lambda: next(rolls))
+    first = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        drinking_allowed=False,
+        reply_length=1,
+    )
+    second = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        drinking_allowed=False,
+        reply_length=1,
+    )
+    assert first == second
+    assert first["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: no"
+
+    # Explicit override.
+    override_yes = build_gemini_request(
+        asker_name="Bob",
+        question="good boy?",
+        reply_length=1,
+        malfoyd_paranoia=True,
+    )
+    assert override_yes["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    override_no = build_gemini_request(
+        asker_name="Bob",
+        question="malfoyd is here",
+        reply_length=1,
+        malfoyd_paranoia=False,
+    )
+    assert override_no["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: no"
+
+
 def test_booze_offered_positives_and_negatives():
     positives = [
         "I have a fresh cold one for you",
@@ -1003,13 +1157,17 @@ def test_pick_reply_length_deterministic_and_weighted():
 
 
 def test_build_gemini_request_drinking_flag_and_trimming(monkeypatch):
+    monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.9)
+
     allowed_payload = build_gemini_request(
         asker_name="Bob",
         question="good boy?",
         drinking_allowed=True,
         reply_length=1,
     )
-    assert allowed_payload["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+    allowed_lines = allowed_payload["contents"][0]["parts"][0]["text"].splitlines()
+    assert allowed_lines[-4] == "MALFOYD PARANOIA: no"
+    assert allowed_lines[-3:] == [
         "DRINKING: allowed",
         "BOOZE GIVEN: no",
         "LENGTH: 1 sentence",
@@ -1021,29 +1179,36 @@ def test_build_gemini_request_drinking_flag_and_trimming(monkeypatch):
         drinking_allowed=False,
         reply_length=2,
     )
-    assert disallowed_payload["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+    disallowed_lines = disallowed_payload["contents"][0]["parts"][0]["text"].splitlines()
+    assert disallowed_lines[-4] == "MALFOYD PARANOIA: no"
+    assert disallowed_lines[-3:] == [
         "DRINKING: not allowed",
         "BOOZE GIVEN: no",
         "LENGTH: 2 sentences",
     ]
 
-    monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.9)
     computed_false = build_gemini_request(asker_name="Bob", question="good boy?", reply_length=3)
-    assert computed_false["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+    computed_false_lines = computed_false["contents"][0]["parts"][0]["text"].splitlines()
+    assert computed_false_lines[-4] == "MALFOYD PARANOIA: no"
+    assert computed_false_lines[-3:] == [
         "DRINKING: not allowed",
         "BOOZE GIVEN: no",
         "LENGTH: 3 sentences",
     ]
 
     computed_true = build_gemini_request(asker_name="Bob", question="want a drink?", reply_length=2)
-    assert computed_true["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+    computed_true_lines = computed_true["contents"][0]["parts"][0]["text"].splitlines()
+    assert computed_true_lines[-4] == "MALFOYD PARANOIA: no"
+    assert computed_true_lines[-3:] == [
         "DRINKING: allowed",
         "BOOZE GIVEN: yes",
         "LENGTH: 2 sentences",
     ]
 
     mention_not_offer = build_gemini_request(asker_name="Bob", question="do you like beer?", reply_length=2)
-    assert mention_not_offer["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+    mention_not_offer_lines = mention_not_offer["contents"][0]["parts"][0]["text"].splitlines()
+    assert mention_not_offer_lines[-4] == "MALFOYD PARANOIA: no"
+    assert mention_not_offer_lines[-3:] == [
         "DRINKING: allowed",
         "BOOZE GIVEN: no",
         "LENGTH: 2 sentences",
@@ -1055,7 +1220,9 @@ def test_build_gemini_request_drinking_flag_and_trimming(monkeypatch):
         drinking_allowed=False,
         reply_length=1,
     )
-    assert booze_offer_payload["contents"][0]["parts"][0]["text"].splitlines()[-3:] == [
+    booze_offer_lines = booze_offer_payload["contents"][0]["parts"][0]["text"].splitlines()
+    assert booze_offer_lines[-4] == "MALFOYD PARANOIA: no"
+    assert booze_offer_lines[-3:] == [
         "DRINKING: allowed",
         "BOOZE GIVEN: yes",
         "LENGTH: 1 sentence",
@@ -1071,7 +1238,9 @@ def test_build_gemini_request_drinking_flag_and_trimming(monkeypatch):
     )
     trimmed_text = trimmed_payload["contents"][0]["parts"][0]["text"]
     assert len(trimmed_text) <= 100
-    assert trimmed_text.splitlines()[-3:] == [
+    trimmed_lines = trimmed_text.splitlines()
+    assert trimmed_lines[-4] == "MALFOYD PARANOIA: no"
+    assert trimmed_lines[-3:] == [
         "DRINKING: not allowed",
         "BOOZE GIVEN: no",
         "LENGTH: 2 sentences",

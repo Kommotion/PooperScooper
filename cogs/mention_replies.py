@@ -59,6 +59,7 @@ PROMPT_MAX_CHARS = 6000
 MAX_MEMBER_KEYWORD_CHECKS = 500
 MAX_FACT_KEYWORDS = 5
 DRINKING_JOKE_CHANCE = 0.30
+MALFOYD_PARANOIA_CHANCE = 0.12
 REPLY_LENGTH_CHOICES = (1, 2, 3)
 REPLY_LENGTH_WEIGHTS = (30, 45, 25)
 
@@ -100,6 +101,12 @@ SYSTEM_INSTRUCTION = (
     "drinks, drinking, bars, hangovers, or being drunk at all; roast using other material instead: "
     "the person's message and the chat context, dog behavior (sniffing, chewing, shedding, chasing, "
     "squirrels, the mailman, eating poop), your hatred of cats, and laziness. "
+    "You are paranoid that Malfoyd (the meme, sometimes spelled malfoid) is sneaking around to steal "
+    "or replace your profile picture. When the final lines say MALFOYD PARANOIA: yes, or when someone "
+    "brings up Malfoyd, your profile picture, pfp, or avatar, work in a funny, paranoid bit about "
+    "Malfoyd creeping up to steal or replace your profile picture: act defensive, suspicious, or "
+    "fiercely protective of your German shepherd face. When the final lines say MALFOYD PARANOIA: no, "
+    "do NOT mention Malfoyd or your profile picture unless the user brought it up. "
     "Never joke about race, ethnicity, religion, nationality, gender, sexuality, disability, or other "
     "protected traits, and never use slurs—roast people for their choices and behavior instead. "
     "No threats of violence, torture, or harm, including jokey ones. Insults and roasts are fine. "
@@ -178,6 +185,16 @@ _BOOZE_OFFER_CUE_RE = re.compile(
     r"(?:pour|pours|pouring|give|gives|giving|hand|hands|handing|"
     r"bring|brings|bringing|share|shares|sharing|buy|buys|buying|"
     r"get|gets|getting|grab|grabs|grabbing|pass|passes|passing|offer|offers|offering)\s+you"
+    r")\b",
+    re.IGNORECASE,
+)
+_MALFOYD_OR_PFP_RE = re.compile(
+    r"\b(?:"
+    r"malfoyd|malfoid|"
+    r"pfps?|"
+    r"profile\s+pics?|"
+    r"profile\s+pictures?|"
+    r"avatars?"
     r")\b",
     re.IGNORECASE,
 )
@@ -263,6 +280,25 @@ def drinking_allowed(question: str, rng: Any = None) -> bool:
         return True
     source = random if rng is None else rng
     return source.random() < DRINKING_JOKE_CHANCE
+
+
+def mentions_malfoyd_or_pfp(text: str) -> bool:
+    """Return True when text mentions Malfoyd/malfoid or profile picture/pfp/avatar."""
+    if not text or not isinstance(text, str):
+        return False
+    return bool(_MALFOYD_OR_PFP_RE.search(text))
+
+
+def malfoyd_paranoia(
+    question: str,
+    context_texts: Sequence[str] = (),
+    rng: Any = None,
+) -> bool:
+    """Trigger Malfoyd pfp paranoia if question or context mentions him/pfp, else with MALFOYD_PARANOIA_CHANCE."""
+    if mentions_malfoyd_or_pfp(question) or any(mentions_malfoyd_or_pfp(t) for t in context_texts):
+        return True
+    source = random if rng is None else rng
+    return source.random() < MALFOYD_PARANOIA_CHANCE
 
 
 def pick_reply_length(rng: Any = None) -> int:
@@ -762,6 +798,7 @@ def build_gemini_request(
     drinking_allowed: bool | None = None,
     reply_length: int | None = None,
     mention_context: str = "",
+    malfoyd_paranoia: bool | None = None,
 ) -> dict[str, Any]:
     """Build the Gemini generateContent JSON request payload."""
     cleaned_question = strip_bot_mention(question, bot_id) if bot_id is not None else " ".join((question or "").split())
@@ -776,6 +813,15 @@ def build_gemini_request(
             if drinking_allowed is None
             else bool(drinking_allowed)
         )
+    )
+    context_texts: list[str] = [content for _, content in recent_messages]
+    if replied_to is not None:
+        context_texts.append(replied_to[1])
+    context_texts.extend(content for _, _, content in history_snippets)
+    paranoia_active = (
+        mentions_malfoyd_or_pfp(cleaned_question) or any(mentions_malfoyd_or_pfp(t) for t in context_texts)
+        if malfoyd_paranoia is None
+        else bool(malfoyd_paranoia)
     )
     chosen_length = pick_reply_length() if reply_length is None else max(1, min(3, int(reply_length)))
 
@@ -810,7 +856,8 @@ def build_gemini_request(
     booze_line = "BOOZE GIVEN: yes" if booze_given else "BOOZE GIVEN: no"
     length_unit = "sentence" if chosen_length == 1 else "sentences"
     length_line = f"LENGTH: {chosen_length} {length_unit}"
-    meta_block = f"{drinking_line}\n{booze_line}\n{length_line}"
+    malfoyd_line = "MALFOYD PARANOIA: yes" if paranoia_active else "MALFOYD PARANOIA: no"
+    meta_block = f"{malfoyd_line}\n{drinking_line}\n{booze_line}\n{length_line}"
     ctx = mention_context.strip() if isinstance(mention_context, str) else ""
     avail_for_body = max(0, max_prompt_chars - len(meta_block) - 1)
     if ctx:
@@ -1469,6 +1516,11 @@ class MentionReplies(commands.Cog):
                 log.warning("Failed to build mention context (%s).", type(exc).__name__)
                 mention_context = ""
 
+            paranoia_context = [content for _, content in recent]
+            if replied_to is not None:
+                paranoia_context.append(replied_to[1])
+            paranoia_context.extend(content for _, _, content in history_snippets)
+
             payload = build_gemini_request(
                 asker_name=_display_name(author),
                 question=cleaned_question,
@@ -1479,6 +1531,7 @@ class MentionReplies(commands.Cog):
                 drinking_allowed=drinking_allowed(cleaned_question),
                 reply_length=pick_reply_length(),
                 mention_context=mention_context,
+                malfoyd_paranoia=malfoyd_paranoia(cleaned_question, paranoia_context),
             )
             session = self._get_session()
             call_kwargs: dict[str, Any] = {"timeout": GEMINI_TIMEOUT_SECONDS}
