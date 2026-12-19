@@ -4,6 +4,14 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.35 — 2026-12-19
+
+**PooperScooper v2.9.35 🐶💩**
+
+### Changes
+- Malfoyd of the day rerolls now loop: after the last pick, Reroll wraps back around to the first pick and keeps cycling. Broken picks are skipped along the way. If no other pick in today's queue works, the current post stays up and the reroller gets a private note.
+- The 5-rerolls-per-day limit is gone, so anyone can reroll Malfoyd of the day as many times as they want. The button now just says 🎲 Reroll with no "left" count.
+
 ## v2.9.34 — 2026-12-18
 
 **PooperScooper v2.9.34 🐶💩**
