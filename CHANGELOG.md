@@ -4,6 +4,14 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.33 — 2026-12-18
+
+**PooperScooper v2.9.33 🐶💩**
+
+### Changes
+- /imagegen generate has a new optional count option (1-4, default 1) that makes several images in one go and posts them together as one gallery card; on those cards, Regenerate (🔁) and Edit (✏️) ask which image (#1-#4) you want to change.
+- Right-click any message, choose Apps > Add to Quotes, and it gets posted to #quotes as a quote card image plus a searchable embed with the original text and a Jump to message link; anyone can quote any message, and a message that was already quoted won't be posted twice.
+
 ## v2.9.32 — 2026-12-15
 
 **PooperScooper v2.9.32 🐶💩**
