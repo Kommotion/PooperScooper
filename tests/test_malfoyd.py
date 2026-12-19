@@ -17,7 +17,7 @@ from discord.ext import commands
 from discord.ui.view import ViewStore
 from discord.ext.commands.view import StringView
 
-from cogs.malfoyd_media import Inspection, PreviewStatus
+from cogs.malfoyd_media import DownloadResult, Inspection, PreviewStatus
 from cogs.malfoyd import (
     GUILD_ID,
     HEADING,
@@ -718,7 +718,7 @@ def test_reroll_limit_owner_and_skipped_invalid(tmp_path):
         assert _saved(cog)["index"] == 6
         stuck = cog.queue_path.read_bytes()
         again = await click(99, owner=True)
-        assert again.response.sent[0][0] == "No more picks today"
+        assert again.response.sent[0][0] == "No more posts left today. Kept the previous post."
         assert cog.queue_path.read_bytes() == stuck
 
     asyncio.run(run())
@@ -730,7 +730,7 @@ def test_no_more_picks_does_not_consume(tmp_path):
         before = cog.queue_path.read_bytes()
         interaction = _interaction(cog, user=FakeMember(4, cog.bot.guild), message_id=5001)
         await cog.handle_reroll(interaction)
-        assert interaction.response.sent[0][0] == "No more picks today"
+        assert interaction.response.sent[0][0] == "No more posts left today. Kept the previous post."
         assert interaction.response.edits == []
         assert cog.queue_path.read_bytes() == before
 
@@ -738,8 +738,214 @@ def test_no_more_picks_does_not_consume(tmp_path):
         snapshot = last.queue_path.read_bytes()
         interaction = _interaction(last, user=FakeMember(4, last.bot.guild), message_id=5001)
         await last.handle_reroll(interaction)
-        assert interaction.response.sent[0][0] == "No more picks today"
+        assert interaction.response.sent[0][0] == "No more posts left today. Kept the previous post."
         assert last.queue_path.read_bytes() == snapshot
+
+    asyncio.run(run())
+
+
+def test_reroll_at_end_keeps_previous_post_for_member_and_owner(tmp_path):
+    async def run():
+        expected = "No more posts left today. Kept the previous post."
+        thread = FakeThread()
+        thread.seed(5001)
+        guild = FakeGuild()
+        cog = _cog(
+            tmp_path,
+            _queue(candidates=[_candidate(1), _candidate(2)], index=1, rerolls_used=2, message_id=5001),
+            guild=guild,
+            thread=thread,
+        )
+        before = cog.queue_path.read_bytes()
+
+        cog.bot.is_owner = AsyncMock(return_value=False)
+        member_hit = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
+        await cog.handle_reroll(member_hit)
+        assert member_hit.response.sent == [(expected, {"ephemeral": True})]
+        assert member_hit.response.edits == []
+        assert member_hit.followup.sent == []
+        assert cog.queue_path.read_bytes() == before
+        assert _saved(cog)["index"] == 1
+        assert _saved(cog)["rerolls_used"] == 2
+        assert thread.deleted_ids == []
+
+        cog.bot.is_owner = AsyncMock(return_value=True)
+        owner_hit = _interaction(cog, user=FakeMember(99, guild), message_id=5001)
+        await cog.handle_reroll(owner_hit)
+        assert owner_hit.response.sent == [(expected, {"ephemeral": True})]
+        assert owner_hit.response.edits == []
+        assert owner_hit.followup.sent == []
+        assert cog.queue_path.read_bytes() == before
+        assert _saved(cog)["index"] == 1
+        assert _saved(cog)["rerolls_used"] == 2
+        assert thread.deleted_ids == []
+
+    asyncio.run(run())
+
+
+class _FailRemainingMedia:
+    """Stub media client that fails preview and download for specified URLs."""
+
+    def __init__(self, failing_urls: set[str], *, download_result: DownloadResult | None = None):
+        self.failing_urls = failing_urls
+        self.download_result = download_result or DownloadResult((), "no media")
+        self.inspected: list[str] = []
+        self.downloaded: list[str] = []
+
+    async def inspect(self, url, budget):
+        self.inspected.append(url)
+        if url in self.failing_urls:
+            return Inspection(PreviewStatus.CONFIRMED_FAILURE, "unavailable")
+        return Inspection(PreviewStatus.OK, "ok")
+
+    async def download(self, candidate, limit, directory, budget):
+        self.downloaded.append(candidate["vx_url"])
+        return self.download_result
+
+
+def test_reroll_exhausted_keeps_previous_post(tmp_path):
+    async def run():
+        expected = "No more posts left today. Kept the previous post."
+        thread = FakeThread()
+        thread.seed(5001)
+        guild = FakeGuild()
+        guild.filesize_limit = 8 * 1024 * 1024
+        media = _FailRemainingMedia({f"{VX}2", f"{VX}3"})
+        cog = _cog(
+            tmp_path,
+            _queue(
+                candidates=[_candidate(1), _candidate(2), _candidate(3)],
+                index=0,
+                rerolls_used=1,
+                message_id=5001,
+            ),
+            guild=guild,
+            thread=thread,
+            media=media,
+        )
+        before = cog.queue_path.read_bytes()
+        interaction = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
+        await cog.handle_reroll(interaction)
+        assert media.inspected == [f"{VX}2", f"{VX}3"]
+        assert media.downloaded == [f"{VX}2", f"{VX}3"]
+        assert interaction.response.sent == [(expected, {"ephemeral": True})]
+        assert interaction.response.edits == []
+        assert interaction.followup.sent == []
+        assert cog.queue_path.read_bytes() == before
+        assert _saved(cog)["index"] == 0
+        assert _saved(cog)["rerolls_used"] == 1
+        assert thread.deleted_ids == []
+
+    asyncio.run(run())
+
+
+def test_reroll_exhausted_after_attachment_post_does_not_edit_message(tmp_path):
+    async def run():
+        expected = "No more posts left today. Kept the previous post."
+        thread = FakeThread()
+        thread.seed(5001)
+        guild = FakeGuild()
+        guild.filesize_limit = 8 * 1024 * 1024
+        media = _FailRemainingMedia({f"{VX}2"})
+        cog = _cog(
+            tmp_path,
+            _queue(
+                candidates=[_candidate(1), _candidate(2)],
+                index=0,
+                rerolls_used=0,
+                message_id=5001,
+            ),
+            guild=guild,
+            thread=thread,
+            media=media,
+        )
+        before = cog.queue_path.read_bytes()
+        interaction = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
+        interaction.message.content = build_content(_candidate(1), None, False, embed=False)
+        interaction.message.attachments = [SimpleNamespace(filename="clip.mp4")]
+        interaction.message.edit = AsyncMock()
+        await cog.handle_reroll(interaction)
+        interaction.message.edit.assert_not_awaited()
+        assert interaction.response.edits == []
+        assert interaction.response.sent == [(expected, {"ephemeral": True})]
+        assert cog.queue_path.read_bytes() == before
+        assert _saved(cog)["index"] == 0
+        assert _saved(cog)["rerolls_used"] == 0
+        assert thread.deleted_ids == []
+
+    asyncio.run(run())
+
+
+def test_reroll_exhausted_restores_previous_when_response_already_used(tmp_path):
+    async def run():
+        expected = "No more posts left today. Kept the previous post."
+        guild = FakeGuild()
+        guild.filesize_limit = 8 * 1024 * 1024
+        media = _FailRemainingMedia({f"{VX}2"})
+        cog = _cog(
+            tmp_path,
+            _queue(
+                candidates=[_candidate(1), _candidate(2)],
+                index=0,
+                rerolls_used=2,
+                message_id=5001,
+            ),
+            guild=guild,
+            media=media,
+        )
+        before = cog.queue_path.read_bytes()
+        interaction = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
+        interaction.response.done = True
+        interaction.message.edit = AsyncMock()
+        await cog.handle_reroll(interaction)
+        interaction.message.edit.assert_awaited_once()
+        kwargs = interaction.message.edit.await_args.kwargs
+        assert kwargs["content"] == build_content(_candidate(1), None, False)
+        assert _button(kwargs["view"], "malfoyd:reroll").label == "Reroll (3 left)"
+        assert kwargs["attachments"] == []
+        assert kwargs["allowed_mentions"].roles is False
+        assert interaction.response.sent == []
+        assert interaction.followup.sent == [(expected, {"ephemeral": True})]
+        assert cog.queue_path.read_bytes() == before
+        assert _saved(cog)["index"] == 0
+        assert _saved(cog)["rerolls_used"] == 2
+
+    asyncio.run(run())
+
+
+def test_reroll_skips_unusable_and_charges_one_reroll_owner_free(tmp_path):
+    async def run():
+        guild = FakeGuild()
+        guild.filesize_limit = 8 * 1024 * 1024
+        media = _FailRemainingMedia({f"{VX}2", f"{VX}4"})
+        cog = _cog(
+            tmp_path,
+            _queue(
+                candidates=[_candidate(1), _candidate(2), _candidate(3), _candidate(4), _candidate(5)],
+                index=0,
+                rerolls_used=0,
+                message_id=5001,
+            ),
+            guild=guild,
+            media=media,
+        )
+        cog.bot.is_owner = AsyncMock(return_value=False)
+        member_hit = _interaction(cog, user=FakeMember(4, guild), message_id=5001)
+        await cog.handle_reroll(member_hit)
+        edit = member_hit.response.edits[0]
+        assert edit["content"] == build_content(_candidate(3), None, False)
+        assert _button(edit["view"], "malfoyd:reroll").label == "Reroll (4 left)"
+        assert _saved(cog)["index"] == 2
+        assert _saved(cog)["rerolls_used"] == 1
+
+        cog.bot.is_owner = AsyncMock(return_value=True)
+        owner_hit = _interaction(cog, user=FakeMember(99, guild), message_id=5001)
+        await cog.handle_reroll(owner_hit)
+        owner_edit = owner_hit.response.edits[0]
+        assert owner_edit["content"] == build_content(_candidate(5), None, False)
+        assert _button(owner_edit["view"], "malfoyd:reroll").label == "Reroll (4 left)"
+        assert _saved(cog)["index"] == 4
+        assert _saved(cog)["rerolls_used"] == 1
 
     asyncio.run(run())
 

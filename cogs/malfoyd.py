@@ -76,6 +76,7 @@ REROLL_CUSTOM_ID = "malfoyd:reroll"
 # Older messages still send this custom_id. New posts do not include the button.
 REFRESH_CUSTOM_ID = "malfoyd:refresh"
 RETIRED_REFRESH_MESSAGE = "Refresh is no longer available."
+NO_MORE_POSTS_MESSAGE = "No more posts left today. Kept the previous post."
 
 _missing_logged: set[str] = set()
 
@@ -736,14 +737,13 @@ class Malfoyd(commands.Cog):
         if not owner and used >= MAX_REROLLS_PER_DAY:
             await self._ephemeral(interaction, "No rerolls left today")
             return
-        if _candidate_at(queue, index + 1) is None:
-            await self._ephemeral(interaction, "No more picks today")
-            return
-
         previous_index = queue.get("index", 0)
         previous_used = queue.get("rerolls_used", 0)
         previous = current_candidate(queue)
         old_remaining = _rerolls_remaining(queue)
+        if _candidate_at(queue, index + 1) is None:
+            await self._keep_previous_post(interaction, previous, old_remaining)
+            return
         view_remaining = old_remaining if owner else max(0, old_remaining - 1)
         guild = getattr(interaction, "guild", None)
         if guild is None:
@@ -762,6 +762,9 @@ class Malfoyd(commands.Cog):
             deliver=deliver,
         )
         if outcome.message is None:
+            if outcome.problem == "exhausted":
+                await self._keep_previous_post(interaction, previous, old_remaining)
+                return
             text = self._walk_message(outcome) or "Couldn't update that pick."
             log.warning("Malfoyd %s", text)
             await self._tell(interaction, text)
@@ -802,6 +805,19 @@ class Malfoyd(commands.Cog):
             )
         except (discord.Forbidden, discord.HTTPException):
             log.exception("Malfoyd reroll changed the post but the queue was not saved")
+
+    async def _keep_previous_post(
+        self,
+        interaction: discord.Interaction,
+        previous: dict | None,
+        old_remaining: int,
+    ) -> None:
+        response = getattr(interaction, "response", None)
+        done = getattr(response, "is_done", None)
+        if callable(done) and done() and previous is not None:
+            await self._restore_reroll(interaction, build_content(previous, None, False), old_remaining)
+        log.warning("Malfoyd %s", NO_MORE_POSTS_MESSAGE)
+        await self._tell(interaction, NO_MORE_POSTS_MESSAGE)
 
     async def _tell(self, interaction: discord.Interaction, content: str) -> None:
         response = getattr(interaction, "response", None)
