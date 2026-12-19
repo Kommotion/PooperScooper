@@ -4,6 +4,17 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.36 — 2026-12-19
+
+**PooperScooper v2.9.36 🐶💩**
+
+### Changes
+- Replying to any PooperScooper message (a Malfoyd post, a Pooper Claus post, a stats card, anything it posted) with Discord's Reply button now gets you a PooperScooper response, even without typing @PooperScooper. Before, that only worked when replying to one of its earlier chat replies. When you reply to something with an embed, PooperScooper can now see the embed's text too.
+- Replying to a PooperScooper message with a command (like !status) just runs the command and no longer also triggers a chat reply.
+
+### Behind the scenes
+- PooperScooper's reply trigger now ignores Discord system-message authors, alongside the existing checks for bots, webhooks, itself, forwards and cross-channel replies; added unit tests for these cases.
+
 ## v2.9.35 — 2026-12-19
 
 **PooperScooper v2.9.35 🐶💩**
