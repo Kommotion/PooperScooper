@@ -135,6 +135,17 @@ def _optional_guild_id(value) -> Optional[int]:
     return value
 
 
+_WORKFLOW_SEED_MODULUS = 1 << 64
+
+
+def _resolve_workflow_seed(image: Optional["ImageCreation"]) -> int:
+    """Use ``image.requested_seed`` when set; otherwise pick a random 64-bit seed."""
+    requested = getattr(image, "requested_seed", None)
+    if isinstance(requested, int) and not isinstance(requested, bool):
+        return requested % _WORKFLOW_SEED_MODULUS
+    return random.getrandbits(64)
+
+
 class ImageCreation:
     def __init__(
         self,
@@ -161,6 +172,7 @@ class ImageCreation:
         output_height: Optional[int] = None,
         guild_id: Optional[int] = None,
         generation_settings: Optional[dict] = None,
+        requested_seed: Optional[int] = None,
     ):
         self.interaction: discord.Interaction = interaction
         self.negative_prompt = negative_prompt
@@ -204,6 +216,12 @@ class ImageCreation:
         # Settings extracted from the exact workflow submitted to ComfyUI (seed, size, sampler, etc.).
         self.generation_settings: Optional[dict] = (
             dict(generation_settings) if isinstance(generation_settings, dict) else None
+        )
+        # Optional explicit workflow seed (0..2**64-1). None keeps random.getrandbits(64).
+        self.requested_seed: Optional[int] = (
+            requested_seed % _WORKFLOW_SEED_MODULUS
+            if isinstance(requested_seed, int) and not isinstance(requested_seed, bool)
+            else None
         )
 
 
@@ -369,9 +387,9 @@ class BaseComfyWorkflowModel:
             if "7" in workflow and workflow["7"].get("class_type") == "CLIPTextEncode":
                 workflow["7"]["inputs"]["text"] = negative_prompt
 
-            # Randomize the seed
+            # Randomize the seed (or honor an explicit requested_seed)
             if "3" in workflow and workflow["3"].get("class_type") == "KSampler":
-                workflow["3"]["inputs"]["seed"] = random.getrandbits(64)
+                workflow["3"]["inputs"]["seed"] = _resolve_workflow_seed(image)
 
             apply_standard_latent_size(workflow, image)
             return workflow
@@ -526,7 +544,7 @@ class ComfyKrea2TurboModel(BaseComfyWorkflowModel):
             image: ImageCreation,
         ) -> dict:
         workflow = copy.deepcopy(workflow)
-        seed = random.getrandbits(64)
+        seed = _resolve_workflow_seed(image)
 
         if image.llm_prompt_enhance:
             # Node 16 = TextGenerate; CLIP encode reads its string output via link.
@@ -703,7 +721,7 @@ class ComfyQwenImage21Model(BaseComfyWorkflowModel):
             if not isinstance(sampler_inputs, dict):
                 sampler_inputs = {}
                 sampler["inputs"] = sampler_inputs
-            sampler_inputs["seed"] = random.getrandbits(64)
+            sampler_inputs["seed"] = _resolve_workflow_seed(image)
 
         apply_standard_latent_size(workflow, image)
         return workflow
@@ -752,7 +770,7 @@ class ComfyKrea2IdentityEditModel(BaseComfyWorkflowModel):
         image: ImageCreation,
     ) -> dict:
         workflow = copy.deepcopy(workflow)
-        seed = random.getrandbits(64)
+        seed = _resolve_workflow_seed(image)
 
         # Positive instruction (node 84)
         if "84" in workflow and workflow["84"].get("class_type") == "Krea2EditGroundedEncode":

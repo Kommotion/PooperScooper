@@ -1,4 +1,5 @@
 import asyncio
+import copy
 from io import BytesIO
 import random
 import re
@@ -118,6 +119,29 @@ HALLOWEENIFY_ENABLED = halloweenify_enabled_from_config()
 QUEUE_FULL_MESSAGE = "The image queue is full right now, try again in a minute."
 # Pending jobs waiting on the serial worker. Only one generation runs at a time.
 IMAGE_QUEUE_MAXSIZE = 30
+IMAGE_COUNT_MIN = 1
+IMAGE_COUNT_MAX = 4
+_SEED_MODULUS = 1 << 64
+
+
+def _normalize_image_count(count) -> int:
+    """Validate and clamp /imagegen generate count into [1, 4] (None -> 1)."""
+    if count is None or isinstance(count, bool):
+        return IMAGE_COUNT_MIN
+    try:
+        value = int(count)
+    except (TypeError, ValueError):
+        return IMAGE_COUNT_MIN
+    return max(IMAGE_COUNT_MIN, min(IMAGE_COUNT_MAX, value))
+
+
+def _clone_image_for_seed(image: ImageCreation, seed: int) -> ImageCreation:
+    """Create a shallow per-image copy for sequential multi-image generation."""
+    sub_image = copy.copy(image)
+    sub_image.requested_seed = seed % _SEED_MODULUS
+    sub_image.generation_settings = None
+    sub_image.count = 1
+    return sub_image
 
 # Costume key -> sentence appended to the base prompt. "random" is not a costume.
 HALLOWEENIFY_COSTUMES = {
@@ -437,10 +461,16 @@ def build_generation_card(
     media_filenames: typing.Sequence[str] = ("generated.png",),
     result_image: PILImage.Image | None = None,
     png_bytes: bytes | None = None,
+    seeds: typing.Sequence[int | None] | None = None,
+    image_count: int | None = None,
 ) -> "PromptDetailButton":
     """Build the Components V2 LayoutView card for one generation result."""
     settings = getattr(image, "generation_settings", None)
     seed = extract_real_seed(image)
+    if seed is None and seeds:
+        first_seed = seeds[0]
+        if isinstance(first_seed, int) and not isinstance(first_seed, bool):
+            seed = first_seed
     width, height = resolve_image_dimensions(
         result_image=result_image,
         png_bytes=png_bytes,
@@ -461,6 +491,8 @@ def build_generation_card(
         image_width=width,
         image_height=height,
         seed=seed,
+        seeds=seeds,
+        image_count=image_count,
     )
 
 
@@ -476,6 +508,8 @@ async def post_generation_result(
     allowed_mentions: discord.AllowedMentions,
     result_image: PILImage.Image | None = None,
     png_bytes: bytes | None = None,
+    result_images: typing.Sequence[PILImage.Image] | None = None,
+    seeds: typing.Sequence[int | None] | None = None,
     attribution: str | None = None,
     content_prefix: str = "",
 ):
@@ -492,7 +526,12 @@ async def post_generation_result(
     release_source_bytes(image)
 
     result_files: list[discord.File] = []
+    result_buffers: list[BytesIO] = []
     single_buffer: BytesIO | None = None
+    single_file: discord.File | None = None
+    card_result_image = result_image
+    card_seeds: tuple[int | None, ...] | None = None
+    card_image_count: int | None = None
     try:
         if image.retain_source:
             if result_image is None:
@@ -503,6 +542,35 @@ async def post_generation_result(
                 getattr(image, "halloween_frame", "") or None,
             )
             media_filenames = tuple(item.filename for item in result_files)
+            card_image_count = 1
+        elif result_images is not None:
+            images_list = list(result_images)
+            if not images_list:
+                raise ValueError("post_generation_result needs at least one image")
+            card_result_image = images_list[0]
+            if len(images_list) == 1:
+                single_buffer = BytesIO()
+                card_result_image.save(single_buffer, format="PNG")
+                single_buffer.seek(0)
+                single_file = discord.File(single_buffer, filename="generated.png")
+                media_filenames = ("generated.png",)
+                card_image_count = 1
+                if seeds is not None:
+                    card_seeds = (seeds[0],) if len(seeds) > 0 else None
+            else:
+                media_names: list[str] = []
+                for idx, item_image in enumerate(images_list, start=1):
+                    buf = BytesIO()
+                    item_image.save(buf, format="PNG")
+                    buf.seek(0)
+                    result_buffers.append(buf)
+                    filename = f"generated_{idx}.png"
+                    result_files.append(discord.File(buf, filename=filename))
+                    media_names.append(filename)
+                media_filenames = tuple(media_names)
+                card_image_count = len(images_list)
+                if seeds is not None:
+                    card_seeds = tuple(seeds)
         elif png_bytes is not None:
             single_buffer = BytesIO(png_bytes)
             single_file = discord.File(single_buffer, filename="generated.png")
@@ -526,8 +594,10 @@ async def post_generation_result(
             attribution=attribution,
             content_prefix=content_prefix,
             media_filenames=media_filenames,
-            result_image=result_image,
+            result_image=card_result_image,
             png_bytes=png_bytes,
+            seeds=card_seeds,
+            image_count=card_image_count,
         )
         send_kwargs = {
             "view": card_view,
@@ -543,6 +613,11 @@ async def post_generation_result(
         for item in result_files:
             try:
                 item.close()
+            except Exception:
+                pass
+        for buf in result_buffers:
+            try:
+                buf.close()
             except Exception:
                 pass
         if single_buffer is not None:
@@ -883,6 +958,56 @@ class ModelTipsButton(
         )
 
 
+class MultiImagePickerView(ui.View):
+    """Ephemeral #1..#N picker for regenerating or editing one image on a multi-image card."""
+
+    def __init__(
+        self,
+        card: "PromptDetailButton",
+        *,
+        action: Literal["regenerate", "edit"],
+        image_count: int,
+        timeout: float = 120,
+    ):
+        super().__init__(timeout=timeout)
+        self.card = card
+        self.action = action
+        self.image_count = max(1, int(image_count))
+        style = (
+            discord.ButtonStyle.green
+            if action == "regenerate"
+            else discord.ButtonStyle.blurple
+        )
+        for index in range(1, self.image_count + 1):
+            btn = ui.Button(label=f"#{index}", style=style)
+
+            async def _pick_cb(interaction: discord.Interaction, _idx: int = index):
+                await self._handle_pick(interaction, _idx)
+
+            btn.callback = _pick_cb
+            self.add_item(btn)
+
+    async def _handle_pick(self, interaction: discord.Interaction, image_index: int) -> None:
+        if self.action == "regenerate":
+            await self.card.regenerate_button(interaction, None, image_index=image_index)
+        elif self.action == "edit":
+            await self.card.edit_regenerate_button(interaction, None, image_index=image_index)
+
+    async def on_timeout(self) -> None:
+        for child in self.children:
+            if isinstance(child, (ui.Button, ui.Select)):
+                child.disabled = True
+        message = getattr(self, "message", None)
+        if message is None:
+            return
+        await _ignore_discord_http(
+            message.edit(view=self),
+            expired="Image picker timed out after message was dismissed",
+            failed="Could not disable image picker buttons after timeout",
+            expired_debug=True,
+        )
+
+
 class PromptDetailButton(ui.LayoutView):
     def __init__(
         self,
@@ -901,6 +1026,8 @@ class PromptDetailButton(ui.LayoutView):
         image_width: int | None = None,
         image_height: int | None = None,
         seed: int | None = None,
+        seeds: typing.Sequence[int | None] | None = None,
+        image_count: int | None = None,
     ):
         super().__init__(timeout=3600)
 
@@ -937,6 +1064,25 @@ class PromptDetailButton(ui.LayoutView):
             fallback_w, fallback_h = resolve_image_dimensions(settings=settings)
             image_width = image_width if image_width is not None else fallback_w
             image_height = image_height if image_height is not None else fallback_h
+
+        seeds_tuple = tuple(seeds) if seeds is not None else None
+        if image_count is not None:
+            resolved_count = max(1, int(image_count))
+        elif seeds_tuple is not None and len(seeds_tuple) > 1:
+            resolved_count = len(seeds_tuple)
+        elif not self.retain_source and len(media_filenames) > 1:
+            resolved_count = len(media_filenames)
+        else:
+            resolved_count = 1
+
+        self.image_count: int = resolved_count
+        self.is_multi_image: bool = resolved_count > 1
+        if seeds_tuple is not None:
+            self.seeds: tuple[int | None, ...] = seeds_tuple
+        elif self.is_multi_image:
+            self.seeds = tuple(None for _ in range(resolved_count))
+        else:
+            self.seeds = (resolved_seed,) if resolved_seed is not None else ()
 
         self.seed = resolved_seed
         self.image_width = image_width
@@ -1035,12 +1181,24 @@ class PromptDetailButton(ui.LayoutView):
         embed.add_field(name="Added default negative prompt", value=str(self.use_default_negative), inline=False)
         embed.add_field(name="Nsfw Level", value=str(self.nsfw_level), inline=False)
         embed.add_field(name="LLM prompt enhance", value=str(self.llm_prompt_enhance), inline=False)
-        seed_value = (
-            str(self.seed)
-            if self.seed is not None and not isinstance(self.seed, bool)
-            else "Unknown"
-        )
-        embed.add_field(name="Seed", value=seed_value, inline=False)
+        if self.is_multi_image:
+            seed_lines = []
+            for idx in range(self.image_count):
+                seed_val = self.seeds[idx] if idx < len(self.seeds) else None
+                formatted_seed = (
+                    str(seed_val)
+                    if seed_val is not None and not isinstance(seed_val, bool)
+                    else "Unknown"
+                )
+                seed_lines.append(f"#{idx + 1}: {formatted_seed}")
+            embed.add_field(name="Seeds", value="\n".join(seed_lines), inline=False)
+        else:
+            seed_value = (
+                str(self.seed)
+                if self.seed is not None and not isinstance(self.seed, bool)
+                else "Unknown"
+            )
+            embed.add_field(name="Seed", value=seed_value, inline=False)
         has_size = (
             isinstance(self.image_width, int)
             and not isinstance(self.image_width, bool)
@@ -1051,12 +1209,12 @@ class PromptDetailButton(ui.LayoutView):
         )
         size_value = f"{self.image_width}×{self.image_height}" if has_size else "Unknown"
         embed.add_field(name="Size", value=size_value, inline=False)
-        embed.add_field(name="Generation time", value=f"{self.gen_time:.2f} seconds", inline=False)
+        time_label = "Total generation time" if self.is_multi_image else "Generation time"
+        embed.add_field(name=time_label, value=f"{self.gen_time:.2f} seconds", inline=False)
         self.already_clicked_prompt_details.add(interaction.user.id)
         await _respond_quietly(interaction, embed=embed, ephemeral=True)
 
-    async def edit_regenerate_button(self, interaction: discord.Interaction, button: ui.Button):
-        """Opens the same editor as before to tweak prompts/settings before regenerating."""
+    async def _check_cooldown(self, interaction: discord.Interaction, *, consume: bool) -> bool:
         now = time.time()
         last_used = self._cooldown.get(interaction.user.id, 0)
         if now - last_used < self._cooldown_seconds:
@@ -1065,9 +1223,48 @@ class PromptDetailButton(ui.LayoutView):
                 f"You're using this too quickly! Try again in {int(self._cooldown_seconds - (now - last_used))}s.",
                 ephemeral=True,
             )
+            return False
+        if consume:
+            self._cooldown[interaction.user.id] = now
+        return True
+
+    async def edit_regenerate_button(
+        self,
+        interaction: discord.Interaction,
+        button: ui.Button | None,
+        *,
+        image_index: int | None = None,
+    ):
+        """Opens the same editor as before to tweak prompts/settings before regenerating."""
+        if self.is_multi_image and image_index is None:
+            if not await self._check_cooldown(interaction, consume=False):
+                return
+
+            if self.model == Models.KREA2_IDENTITY_EDIT:
+                await _respond_quietly(
+                    interaction,
+                    "Option editing isn’t available for Identity Edit. "
+                    "Use **Regenerate** for a new seed, or `/imagegen edit` with a new instruction.",
+                    ephemeral=True,
+                )
+                return
+
+            cog = _image_diffusion_from(interaction)
+            if cog is None:
+                await _reject_missing_image_cog(interaction)
+                return
+
+            picker = MultiImagePickerView(self, action="edit", image_count=self.image_count)
+            await _respond_quietly(
+                interaction,
+                "Which image do you want to edit?",
+                view=picker,
+                ephemeral=True,
+            )
             return
 
-        self._cooldown[interaction.user.id] = now
+        if not await self._check_cooldown(interaction, consume=True):
+            return
 
         if self.model == Models.KREA2_IDENTITY_EDIT:
             await _respond_quietly(
@@ -1098,7 +1295,7 @@ class PromptDetailButton(ui.LayoutView):
             nsfw_level=self.nsfw_level,
             llm_prompt_enhance=DefaultChoice.YES if self.llm_prompt_enhance else DefaultChoice.NO,
             initial_prompt=self.user_prompt,
-            initial_negative_prompt=self.user_negative
+            initial_negative_prompt=self.user_negative,
         )
 
         await _respond_quietly(
@@ -1108,19 +1305,48 @@ class PromptDetailButton(ui.LayoutView):
             ephemeral=True,
         )
 
-    async def regenerate_button(self, interaction: discord.Interaction, button: ui.Button):
+    async def regenerate_button(
+        self,
+        interaction: discord.Interaction,
+        button: ui.Button | None,
+        *,
+        image_index: int | None = None,
+    ):
         """Regenerates the image with the exact same settings (no editing)."""
-        now = time.time()
-        last_used = self._cooldown.get(interaction.user.id, 0)
-        if now - last_used < self._cooldown_seconds:
+        if self.is_multi_image and image_index is None:
+            if not await self._check_cooldown(interaction, consume=False):
+                return
+
+            if self.model == Models.KREA2_IDENTITY_EDIT and not self.source_image_bytes:
+                again = (
+                    "`/halloweenify`"
+                    if self.retain_source
+                    else "`/imagegen edit` again with the attachment"
+                )
+                await _respond_quietly(
+                    interaction,
+                    "Cannot regenerate this edit — source image is no longer available. "
+                    f"Run {again}.",
+                    ephemeral=True,
+                )
+                return
+
+            cog = _image_diffusion_from(interaction)
+            if cog is None or not hasattr(cog, "enqueue_image"):
+                await _reject_missing_image_cog(interaction)
+                return
+
+            picker = MultiImagePickerView(self, action="regenerate", image_count=self.image_count)
             await _respond_quietly(
                 interaction,
-                f"You're using this too quickly! Try again in {int(self._cooldown_seconds - (now - last_used))}s.",
+                "Which image do you want to regenerate?",
+                view=picker,
                 ephemeral=True,
             )
             return
 
-        self._cooldown[interaction.user.id] = now
+        if not await self._check_cooldown(interaction, consume=True):
+            return
 
         if self.model == Models.KREA2_IDENTITY_EDIT and not self.source_image_bytes:
             again = (
@@ -1136,7 +1362,7 @@ class PromptDetailButton(ui.LayoutView):
             )
             return
 
-        # Reuse the exact same creation parameters
+        # Reuse the exact same creation parameters (single image, fresh random seed)
         image_entry = ImageCreation(
             prompt=self.user_prompt,
             model=self.model,
@@ -1168,11 +1394,16 @@ class PromptDetailButton(ui.LayoutView):
             self.guild_id,
             "regenerate",
         )
+        queued_message = (
+            f"Queued a new generation for image #{image_index} with the same settings!"
+            if image_index is not None
+            else "Queued a new generation with the same settings!"
+        )
         await _ignore_discord_http(
             cog.enqueue_image(
                 image_entry,
                 interaction,
-                queued_message="Queued a new generation with the same settings!",
+                queued_message=queued_message,
                 ephemeral=True,
             ),
             expired="Regenerate interaction expired",
@@ -1329,6 +1560,7 @@ class ImageDiffusion(Cog):
         add_default_positive="(Optional) Whether to include the default positive prompt (default: Yes).",
         nsfw_level='(Optional) General, sensitive, explicit, nsfw, or Not Specified (default: Not Specified).',
         llm_prompt_enhance='(Optional) Expand prompt with LLM first — Krea family only (default: No).',
+        count='(Optional) How many images to make, 1-4 (default: 1).',
     )
     @app_commands.choices(model=[
         app_commands.Choice(name=picker_label(model), value=model.value)
@@ -1343,6 +1575,7 @@ class ImageDiffusion(Cog):
                        add_default_positive: Optional[DefaultChoice] = DefaultChoice.YES,
                        nsfw_level: Optional[NsfwLevel] = NsfwLevel.NOT_SPECIFIED,
                        llm_prompt_enhance: Optional[DefaultChoice] = DefaultChoice.NO,
+                       count: app_commands.Range[int, 1, 4] = 1,
                        ) -> None:
         if not self._is_allowed_channel(interaction.guild_id, interaction.channel_id):
             await interaction.response.send_message("This command is not allowed in this channel!", ephemeral=True)
@@ -1357,6 +1590,7 @@ class ImageDiffusion(Cog):
         add_default_positive = True if add_default_positive == DefaultChoice.YES else False
         add_default_negative = True if add_default_negative == DefaultChoice.YES else False
         enhance = True if llm_prompt_enhance == DefaultChoice.YES else False
+        normalized_count = _normalize_image_count(count)
 
         await self.schedule_generation(
             prompt,
@@ -1367,6 +1601,7 @@ class ImageDiffusion(Cog):
             use_default_positive=add_default_positive,
             nsfw=nsfw_level,
             llm_prompt_enhance=enhance,
+            count=normalized_count,
         )
 
     @imagegen_group.command(
@@ -1582,7 +1817,8 @@ class ImageDiffusion(Cog):
     async def schedule_generation(self, prompt: str, model: Models,
                                   interaction: discord.Interaction = None, negative_prompt='', use_default_negative=True,
                                   use_default_positive=True, nsfw: NsfwLevel = NsfwLevel.NOT_SPECIFIED,
-                                  llm_prompt_enhance: bool = False) -> None:
+                                  llm_prompt_enhance: bool = False,
+                                  count: Optional[int] = 1) -> None:
         # LLM enhance is only implemented for Krea-family graphs (Krea 2 Turbo, RedCraft).
         # FLUX 3 Klein, Qwen-Image 2.1, and LUSTIFY are not in that set.
         krea_family = {Models.KREA2_TURBO, Models.REDCRAFT}
@@ -1593,6 +1829,7 @@ class ImageDiffusion(Cog):
             )
             llm_prompt_enhance = False
 
+        normalized_count = _normalize_image_count(count)
         image_entry = ImageCreation(
             prompt,
             model,
@@ -1603,11 +1840,17 @@ class ImageDiffusion(Cog):
             nsfw=nsfw,
             llm_prompt_enhance=llm_prompt_enhance,
         )
+        image_entry.count = normalized_count
 
-        if await self.enqueue_image(image_entry, interaction):
+        enqueue_kwargs = {}
+        if normalized_count > 1:
+            enqueue_kwargs["queued_message"] = (
+                f"Added your prompt ({normalized_count} images) to the generation queue"
+            )
+        if await self.enqueue_image(image_entry, interaction, **enqueue_kwargs):
             log.info(
                 f"Added prompt to queue: {prompt} for model: {model} "
-                f"(llm_prompt_enhance={llm_prompt_enhance})"
+                f"(llm_prompt_enhance={llm_prompt_enhance}, count={normalized_count})"
             )
 
     @tasks.loop(seconds=1)
@@ -1788,59 +2031,198 @@ class ImageDiffusion(Cog):
                 _record_image_result(getattr(self, "bot", None), image, seconds=None, success=False)
                 return
 
-        started = time.perf_counter()
-        try:
-            output, positive, negative, gen_time = await asyncio.wait_for(
-                model.generate(image), timeout=outer_timeout
-            )
-        except asyncio.TimeoutError:
-            log.error(
-                "Image generation timed out after %ss (llm_enhance=%s)",
-                budget,
-                image.llm_prompt_enhance,
-            )
-            minutes = budget // 60
-            if image.llm_prompt_enhance:
-                timeout_message = (
-                    f"Image generation timed out after {minutes} minutes. "
-                    "Try again without LLM enhance or with a simpler prompt."
+        count = _normalize_image_count(getattr(image, "count", 1))
+        if count == 1:
+            started = time.perf_counter()
+            try:
+                output, positive, negative, gen_time = await asyncio.wait_for(
+                    model.generate(image), timeout=outer_timeout
                 )
-            else:
-                timeout_message = (
-                    f"Image generation timed out after {minutes} minutes. "
-                    "The image may be too large or too complex. "
-                    "Try a smaller photo or a simpler prompt."
+            except asyncio.TimeoutError:
+                log.error(
+                    "Image generation timed out after %ss (llm_enhance=%s)",
+                    budget,
+                    image.llm_prompt_enhance,
                 )
-            await _send_generation_error(timeout_message)
-            _record_image_result(getattr(self, "bot", None), image, seconds=time.perf_counter() - started, success=False)
-            return
-        except discord.HTTPException:
-            await _send_generation_error(
-                f"Error generating prompt: {_preview_prompt(image.prompt, 200)}."
-            )
-            _record_image_result(getattr(self, "bot", None), image, seconds=time.perf_counter() - started, success=False)
-            return
-        except Exception as e:
-            log.error(f"Generation failed: {str(e)}")
-            await _send_generation_error(f"Image generation failed: {str(e)}")
-            _record_image_result(getattr(self, "bot", None), image, seconds=time.perf_counter() - started, success=False)
+                minutes = budget // 60
+                if image.llm_prompt_enhance:
+                    timeout_message = (
+                        f"Image generation timed out after {minutes} minutes. "
+                        "Try again without LLM enhance or with a simpler prompt."
+                    )
+                else:
+                    timeout_message = (
+                        f"Image generation timed out after {minutes} minutes. "
+                        "The image may be too large or too complex. "
+                        "Try a smaller photo or a simpler prompt."
+                    )
+                await _send_generation_error(timeout_message)
+                _record_image_result(getattr(self, "bot", None), image, seconds=time.perf_counter() - started, success=False)
+                return
+            except discord.HTTPException:
+                await _send_generation_error(
+                    f"Error generating prompt: {_preview_prompt(image.prompt, 200)}."
+                )
+                _record_image_result(getattr(self, "bot", None), image, seconds=time.perf_counter() - started, success=False)
+                return
+            except Exception as e:
+                log.error(f"Generation failed: {str(e)}")
+                await _send_generation_error(f"Image generation failed: {str(e)}")
+                _record_image_result(getattr(self, "bot", None), image, seconds=time.perf_counter() - started, success=False)
+                return
+
+            images = getattr(output, "images", None) or []
+            if not images:
+                await _send_generation_error("Image generation produced no images.")
+                _record_image_result(getattr(self, "bot", None), image, seconds=gen_time, success=False)
+                return
+            img = images[0]
+            _record_image_result(getattr(self, "bot", None), image, seconds=gen_time, success=True)
+            try:
+                await post_generation_result(
+                    image.interaction.channel,
+                    image,
+                    result_image=img,
+                    positive=positive,
+                    negative=negative,
+                    gen_time=gen_time,
+                    author_id=image.interaction.user.id,
+                    guild_id=image.interaction.guild_id,
+                    allowed_mentions=discord.AllowedMentions(
+                        everyone=False,
+                        roles=False,
+                        users=True,
+                        replied_user=True,
+                    ),
+                )
+            except Exception as e:
+                log.error(f"Error: {e}")
+                await _send_generation_error(f"Some error occurred while image generation:\n{e}")
+            finally:
+                del img
+                del output
+
+            log.debug("Image sent to Discord")
             return
 
-        images = getattr(output, "images", None) or []
-        if not images:
-            await _send_generation_error("Image generation produced no images.")
-            _record_image_result(getattr(self, "bot", None), image, seconds=gen_time, success=False)
+        # Multi-image path (count 2-4): run sequentially inside this single worker job.
+        base_seed = random.getrandbits(64)
+        succeeded_images: list[PILImage.Image] = []
+        succeeded_seeds: list[int | None] = []
+        total_gen_time = 0.0
+        positive_text = ""
+        negative_text = ""
+        first_settings: dict | None = None
+        failed_count = 0
+        last_error_message: str | None = None
+
+        for idx in range(count):
+            target_seed = (base_seed + idx) % _SEED_MODULUS
+            sub_image = _clone_image_for_seed(image, target_seed)
+            started = time.perf_counter()
+            try:
+                output, positive, negative, gen_time = await asyncio.wait_for(
+                    model.generate(sub_image), timeout=outer_timeout
+                )
+            except asyncio.TimeoutError:
+                log.error(
+                    "Image generation %s/%s timed out after %ss (llm_enhance=%s)",
+                    idx + 1,
+                    count,
+                    budget,
+                    image.llm_prompt_enhance,
+                )
+                minutes = budget // 60
+                if image.llm_prompt_enhance:
+                    last_error_message = (
+                        f"Image generation timed out after {minutes} minutes. "
+                        "Try again without LLM enhance or with a simpler prompt."
+                    )
+                else:
+                    last_error_message = (
+                        f"Image generation timed out after {minutes} minutes. "
+                        "The image may be too large or too complex. "
+                        "Try a smaller photo or a simpler prompt."
+                    )
+                failed_count += 1
+                _record_image_result(
+                    getattr(self, "bot", None),
+                    sub_image,
+                    seconds=time.perf_counter() - started,
+                    success=False,
+                )
+                continue
+            except discord.HTTPException:
+                last_error_message = (
+                    f"Error generating prompt: {_preview_prompt(image.prompt, 200)}."
+                )
+                failed_count += 1
+                _record_image_result(
+                    getattr(self, "bot", None),
+                    sub_image,
+                    seconds=time.perf_counter() - started,
+                    success=False,
+                )
+                continue
+            except Exception as e:
+                log.error(f"Generation {idx + 1}/{count} failed: {str(e)}")
+                last_error_message = f"Image generation failed: {str(e)}"
+                failed_count += 1
+                _record_image_result(
+                    getattr(self, "bot", None),
+                    sub_image,
+                    seconds=time.perf_counter() - started,
+                    success=False,
+                )
+                continue
+
+            images = getattr(output, "images", None) or []
+            if not images:
+                last_error_message = "Image generation produced no images."
+                failed_count += 1
+                _record_image_result(
+                    getattr(self, "bot", None),
+                    sub_image,
+                    seconds=gen_time,
+                    success=False,
+                )
+                continue
+
+            img = images[0]
+            _record_image_result(
+                getattr(self, "bot", None),
+                sub_image,
+                seconds=gen_time,
+                success=True,
+            )
+            succeeded_images.append(img)
+            recorded_seed = extract_real_seed(sub_image)
+            succeeded_seeds.append(recorded_seed if recorded_seed is not None else target_seed)
+            total_gen_time += float(gen_time or 0.0)
+            if first_settings is None and isinstance(getattr(sub_image, "generation_settings", None), dict):
+                first_settings = dict(sub_image.generation_settings)
+            if len(succeeded_images) == 1:
+                positive_text = positive
+                negative_text = negative
+
+        if not succeeded_images:
+            await _send_generation_error(
+                last_error_message or "Image generation produced no images."
+            )
             return
-        img = images[0]
-        _record_image_result(getattr(self, "bot", None), image, seconds=gen_time, success=True)
+
+        if first_settings is not None:
+            image.generation_settings = first_settings
+
         try:
             await post_generation_result(
                 image.interaction.channel,
                 image,
-                result_image=img,
-                positive=positive,
-                negative=negative,
-                gen_time=gen_time,
+                result_images=succeeded_images,
+                seeds=succeeded_seeds,
+                positive=positive_text,
+                negative=negative_text,
+                gen_time=total_gen_time,
                 author_id=image.interaction.user.id,
                 guild_id=image.interaction.guild_id,
                 allowed_mentions=discord.AllowedMentions(
@@ -1850,14 +2232,17 @@ class ImageDiffusion(Cog):
                     replied_user=True,
                 ),
             )
+            if failed_count > 0:
+                await _send_generation_error(
+                    f"Note: {failed_count} of {count} requested images failed to generate."
+                )
         except Exception as e:
             log.error(f"Error: {e}")
             await _send_generation_error(f"Some error occurred while image generation:\n{e}")
         finally:
-            del img
-            del output
+            succeeded_images.clear()
 
-        log.debug("Image sent to Discord")
+        log.debug("Multi-image result sent to Discord")
 
 
     async def cog_load(self) -> None:
