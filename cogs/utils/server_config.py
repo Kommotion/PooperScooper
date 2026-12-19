@@ -210,6 +210,18 @@ class ServerConfig:
         raw = self._data.get("turkey_hunt", {})
         return raw if isinstance(raw, dict) else {}
 
+    @property
+    def quotes_channel_id(self) -> Optional[int]:
+        """Top-level quotes_channel_id, or None when missing or invalid."""
+        raw = self._data.get("quotes_channel_id")
+        if raw is None or isinstance(raw, bool):
+            return None
+        try:
+            value = int(raw)
+        except (TypeError, ValueError):
+            return None
+        return value if value > 0 else None
+
     def is_image_diffusion_channel(self, channel_id: int) -> bool:
         return channel_id in self.image_diffusion_channel_ids
 

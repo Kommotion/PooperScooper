@@ -48,6 +48,7 @@ initial_extensions = [
     'cogs.turkeyhunt',
     'cogs.weekly_stats',
     'cogs.naughtylist',
+    'cogs.quotes',
     'cogs.updates',
 ]
 
