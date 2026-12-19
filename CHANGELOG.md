@@ -4,6 +4,13 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.9.34 — 2026-12-18
+
+**PooperScooper v2.9.34 🐶💩**
+
+### Changes
+- When you @mention PooperScooper, it sometimes gets paranoid that Malfoyd is sneaking around to steal or replace its profile picture, and works a funny, suspicious, protective bit about its German shepherd face into the reply. This happens about 12% of the time, and always when you (or the recent chat around you) mention Malfoyd, malfoid, pfps, profile pictures, or avatars.
+
 ## v2.9.33 — 2026-12-18
 
 **PooperScooper v2.9.33 🐶💩**
