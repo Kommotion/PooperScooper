@@ -4,6 +4,22 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.10.1 — 2026-12-20
+
+**PooperScooper v2.10.1 🐶💩**
+
+### Changes
+- /imagegen edit now lets you pick between four edit models, keeping Krea 2 Identity as the default:
+  - Krea 2 Identity (people & likeness)
+  - Krea 2 General V2 (objects, scenes, outfits, restyles)
+  - FLUX 3 Klein INT8 (fast general editing)
+  - Qwen-Image 2.1 Turbo (text edits, restorations, and native transparent PNG cutouts)
+
+### Background
+- Added a hard <= 2 MP output cap and LoRA-stacking safety guard on Krea 2 edit workflows (never stacking Identity + General V2 at 1.0), plus graceful missing-LoRA checks.
+- Preserved the RGBA alpha channel on Qwen-Image 2.1 Turbo edit outputs for transparent cutouts, with ephemeral upload/output cleanup across all edit models.
+- Upgraded local ComfyUI to v0.49.3 and bench-tested comfyui-krea2-efficient-edit and comfyui-krea2edit-advanced in staging.
+
 ## v2.9.36 — 2026-12-19
 
 **PooperScooper v2.9.36 🐶💩**
