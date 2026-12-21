@@ -565,7 +565,9 @@ class ComfyMossImageSftModel(BaseComfyWorkflowModel):
     """MOSS-Image SFT INT8 + OPD Fast-12 LoRA (12 steps, CFG 1, euler/normal).
 
     Plain-English prompts (empty default positive/negative); great for detailed
-    backgrounds, scenes, and quoted text. KSampler is node 4 in the workflow.
+    backgrounds, scenes, and quoted text. Uses the official prompt upsampler
+    (TextGenerateV2 node 41 with system prompt node 40, output linked to
+    positive CLIPTextEncode node 6). KSampler is node 4 in the workflow.
     """
 
     def __init__(self):
@@ -586,8 +588,20 @@ class ComfyMossImageSftModel(BaseComfyWorkflowModel):
         workflow = super()._apply_prompts_to_workflow(
             workflow, positive_prompt, negative_prompt, image
         )
+        seed = _resolve_workflow_seed(image)
         if "4" in workflow and workflow["4"].get("class_type") == "KSampler":
-            workflow["4"]["inputs"]["seed"] = _resolve_workflow_seed(image)
+            workflow["4"]["inputs"]["seed"] = seed
+        upsampler = workflow.get("41")
+        if isinstance(upsampler, dict) and upsampler.get("class_type") == "TextGenerateV2":
+            upsampler_inputs = upsampler.setdefault("inputs", {})
+            upsampler_inputs["prompt"] = positive_prompt
+            sampling_mode = upsampler_inputs.get("sampling_mode")
+            if isinstance(sampling_mode, dict):
+                sampling_mode["seed"] = seed
+            else:
+                upsampler_inputs["sampling_mode.seed"] = seed
+            if "6" in workflow and workflow["6"].get("class_type") == "CLIPTextEncode":
+                workflow["6"]["inputs"]["text"] = ["41", 0]
         return workflow
 
 

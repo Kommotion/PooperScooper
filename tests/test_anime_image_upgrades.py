@@ -132,6 +132,16 @@ def test_new_anime_workflow_jsons_exist_with_expected_weights_and_nodes():
     assert moss["4"]["inputs"]["sampler_name"] == "euler"
     assert moss["4"]["inputs"]["scheduler"] == "normal"
     assert moss["9"]["inputs"]["filename_prefix"] == "MOSS_Image_SFT_bot"
+    assert moss["40"]["class_type"] == "PrimitiveStringMultiline"
+    assert isinstance(moss["40"]["inputs"]["value"], str)
+    assert "prompt engineer" in moss["40"]["inputs"]["value"]
+    assert moss["41"]["class_type"] == "TextGenerateV2"
+    assert moss["41"]["inputs"]["clip"] == ["2", 0]
+    assert moss["41"]["inputs"]["system_prompt"] == ["40", 0]
+    assert moss["41"]["inputs"]["max_length"] == 4096
+    assert moss["41"]["inputs"]["sampling_mode"] == "on"
+    assert moss["41"]["inputs"]["sampling_mode.seed"] == 0
+    assert moss["6"]["inputs"]["text"] == ["41", 0]
     assert workflow_sample_facts(moss) == (12, "euler", ("moss_opd_fast12_v1",))
 
     # 2. Anima-Gem-2.9B v3
@@ -217,9 +227,11 @@ def test_moss_and_anima_generate_model_defaults_and_seed_patching(monkeypatch):
 
     moss_graph = json.loads((_WORKFLOWS_DIR / "MOSS_IMAGE_SFT_API.json").read_text(encoding="utf-8"))
     patched_moss = moss_model._apply_prompts_to_workflow(moss_graph, pos, neg, moss_img)
-    assert patched_moss["6"]["inputs"]["text"] == pos
+    assert patched_moss["41"]["inputs"]["prompt"] == pos
+    assert patched_moss["6"]["inputs"]["text"] == ["41", 0]
     assert patched_moss["7"]["inputs"]["text"] == ""
     assert patched_moss["4"]["inputs"]["seed"] == 987654321
+    assert patched_moss["41"]["inputs"]["sampling_mode.seed"] == 987654321
     assert moss_graph["4"]["inputs"]["seed"] == 0
     settings = extract_generation_settings(patched_moss)
     assert settings["seed"] == 987654321
@@ -227,10 +239,12 @@ def test_moss_and_anima_generate_model_defaults_and_seed_patching(monkeypatch):
     assert settings["height"] == 1024
     assert settings["steps"] == 12
 
-    # Explicit requested_seed honored on MOSS node 4
+    # Explicit requested_seed honored on MOSS node 4 and upsampler node 41
     moss_seeded = ImageCreation("alley", Models.MOSS_IMAGE_SFT, requested_seed=42)
     patched_moss_seeded = moss_model._apply_prompts_to_workflow(moss_graph, "alley", "", moss_seeded)
     assert patched_moss_seeded["4"]["inputs"]["seed"] == 42
+    assert patched_moss_seeded["41"]["inputs"]["sampling_mode.seed"] == 42
+    assert patched_moss_seeded["6"]["inputs"]["text"] == ["41", 0]
 
     # Anima-Gem-2.9B v3: masterpiece/best quality positive, recommended negative without score_
     gem_model = ComfyAnimaGem29BV2Model()
