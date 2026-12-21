@@ -155,7 +155,7 @@ DEFAULT_MODEL_CARD_STYLE = ModelCardStyle(
 )
 
 # Single source of truth for picker order, base labels, and descriptions.
-# Default model goes first; remaining anime models follow, then realism models.
+# Default model goes first; remaining anime models follow, then general, then realism models.
 PICKER_MODELS: list[tuple[Models, str, str]] = [
     (
         DEFAULT_IMAGE_MODEL,
@@ -178,19 +178,19 @@ PICKER_MODELS: list[tuple[Models, str, str]] = [
         "One Obsession v24 Illustrious",
     ),
     (
-        Models.MOSS_IMAGE_SFT,
-        "[Anime] MOSS-Image SFT",
-        "Plain-English anime prompts; detailed backgrounds & text (12 steps)",
-    ),
-    (
         Models.ANIMA_GEM_29B_V2,
-        "[Anime] Anima-Gem-2.9B v3 (tags + English)",
+        "[Anime][NSFW] Anima-Gem-2.9B v3 (tags + English)",
         "Pure 2D Pixiv anime; hybrid tags + natural language (30 steps)",
     ),
     (
         Models.ANIMA_29B_P1_TURBO11,
-        "[Anime] Anima-2.9B Turbo 1.1 (fast, tags + English)",
+        "[Anime][NSFW] Anima-2.9B Turbo 1.1 (fast, tags + English)",
         "Fast 8-step anime; hybrid tags + natural language",
+    ),
+    (
+        Models.MOSS_IMAGE_SFT,
+        "[General][SFW] MOSS-Image SFT",
+        "Plain-English general prompts; detailed backgrounds & text (12 steps)",
     ),
     (
         Models.KREA2_TURBO,

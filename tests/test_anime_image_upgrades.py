@@ -348,14 +348,14 @@ def test_picker_order_labels_edit_choices_stats_and_tips():
     idx_obs_ill = picker_models.index(Models.ONE_OBSESSION_ILLUSTRIOUS)
     idx_krea = picker_models.index(Models.KREA2_TURBO)
     assert picker_models[idx_obs_ill + 1 : idx_krea] == [
-        Models.MOSS_IMAGE_SFT,
         Models.ANIMA_GEM_29B_V2,
         Models.ANIMA_29B_P1_TURBO11,
+        Models.MOSS_IMAGE_SFT,
     ]
 
-    assert picker_label(Models.MOSS_IMAGE_SFT) == "[Anime] MOSS-Image SFT (plain English)"
-    assert picker_label(Models.ANIMA_GEM_29B_V2) == "[Anime] Anima-Gem-2.9B v3 (tags + English)"
-    assert picker_label(Models.ANIMA_29B_P1_TURBO11) == "[Anime] Anima-2.9B Turbo 1.1 (fast, tags + English)"
+    assert picker_label(Models.MOSS_IMAGE_SFT) == "[General][SFW] MOSS-Image SFT (plain English)"
+    assert picker_label(Models.ANIMA_GEM_29B_V2) == "[Anime][NSFW] Anima-Gem-2.9B v3 (tags + English)"
+    assert picker_label(Models.ANIMA_29B_P1_TURBO11) == "[Anime][NSFW] Anima-2.9B Turbo 1.1 (fast, tags + English)"
 
     assert "plain-english" in picker_description(Models.MOSS_IMAGE_SFT).lower()
     assert "pixiv" in picker_description(Models.ANIMA_GEM_29B_V2).lower()
