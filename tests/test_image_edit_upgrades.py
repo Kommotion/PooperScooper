@@ -36,9 +36,11 @@ from cogs.utils.image_models import (
     ImageCreation,
     Models,
     is_edit_model,
+    extract_generation_settings,
     validate_krea2_edit_lora_stack,
     verify_workflow_loras_exist,
     workflow_path_for,
+    workflow_sample_facts,
 )
 from cogs.utils.image_result_card import format_card_header
 
@@ -218,27 +220,37 @@ def test_all_four_edit_workflow_jsons_exist_and_have_required_wiring():
     assert id_patch["inputs"]["source_image"] == ["72", 0]
     assert id_patch["inputs"]["fit_mode"] == "fit"
 
-    # 2. Krea 2 General Edit
+    # 2. Krea 2 General Edit (Krea2EfficientEdit)
     gen_path = _WORKFLOWS_DIR / "KREA2_GENERAL_EDIT_API.json"
     assert gen_path.is_file()
     gen_graph = json.loads(gen_path.read_text(encoding="utf-8"))
     assert gen_graph["71"]["class_type"] == "LoraLoaderModelOnly"
     assert gen_graph["71"]["inputs"]["lora_name"] == "krea2_general_edit_v2.safetensors"
     assert float(gen_graph["71"]["inputs"]["strength_model"]) == 1.0
-    gen_patch = gen_graph["79"]
-    assert gen_patch["class_type"] == "Krea2EditModelPatch"
-    assert gen_patch["inputs"]["target_latent"] == ["82", 0]
-    assert gen_patch["inputs"]["vae"] == ["57", 0]
-    assert gen_patch["inputs"]["source_image"] == ["72", 0]
-    assert gen_patch["inputs"]["fit_mode"] == "fit"
-    assert float(gen_patch["inputs"]["ref_boost"]) == pytest.approx(1.4)
+    assert "79" not in gen_graph
+    assert "82" not in gen_graph
+    assert "53" not in gen_graph
+    gen_eff = gen_graph["90"]
+    assert gen_eff["class_type"] == "Krea2EfficientEdit"
+    assert gen_eff["inputs"]["model"] == ["71", 0]
+    assert gen_eff["inputs"]["positive"] == ["84", 0]
+    assert gen_eff["inputs"]["negative"] == ["85", 0]
+    assert gen_eff["inputs"]["vae"] == ["57", 0]
+    assert gen_eff["inputs"]["image"] == ["72", 0]
+    assert gen_eff["inputs"]["mode"] == "crop"
+    assert float(gen_eff["inputs"]["crop_after"]) == pytest.approx(0.25)
+    assert float(gen_eff["inputs"]["max_crop"]) == pytest.approx(0.7)
+    assert float(gen_eff["inputs"]["ref_boost"]) == pytest.approx(1.4)
+    assert float(gen_eff["inputs"]["ref_boost_a"]) == pytest.approx(1.0)
+    assert gen_eff["inputs"]["steps"] == 8
+    assert float(gen_eff["inputs"]["cfg"]) == 1.0
+    assert gen_eff["inputs"]["sampler_name"] == "euler"
+    assert gen_eff["inputs"]["scheduler"] == "simple"
+    assert gen_eff["inputs"]["batch_size"] == 1
     assert gen_graph["84"]["inputs"]["grounding_px"] == 768
     assert gen_graph["85"]["inputs"]["grounding_px"] == 768
-    assert gen_graph["53"]["inputs"]["steps"] == 8
-    assert float(gen_graph["53"]["inputs"]["cfg"]) == 1.0
-    assert gen_graph["53"]["inputs"]["sampler_name"] == "euler"
-    assert gen_graph["53"]["inputs"]["scheduler"] == "simple"
     assert gen_graph["29"]["inputs"]["filename_prefix"] == "krea2_general_edit_bot"
+    assert gen_graph["29"]["inputs"]["images"] == ["90", 0]
 
     # 3. FLUX 3 Klein Edit
     f3_path = _WORKFLOWS_DIR / "FLUX3_KLEIN_EDIT_API.json"
@@ -589,14 +601,78 @@ def test_all_four_edit_models_use_ephemeral_upload_and_privacy_cleanup(
     assert deleted_outputs == [[{"filename": "res.png", "subfolder": "", "type": "output"}]]
 
 
+def test_krea2_general_efficient_edit_patching_stats_and_source_2mp_cap(tmp_path, monkeypatch):
+    gen_path = _WORKFLOWS_DIR / "KREA2_GENERAL_EDIT_API.json"
+    workflow = json.loads(gen_path.read_text(encoding="utf-8"))
+
+    # workflow_sample_facts extracts steps, sampler, and LoRA from Krea2EfficientEdit
+    assert workflow_sample_facts(workflow) == (8, "euler", ("krea2_general_edit_v2",))
+
+    model = ComfyKrea2GeneralEditModel()
+    img = ImageCreation(
+        "swap the mug for a glass",
+        Models.KREA2_GENERAL_EDIT,
+        requested_seed=424242,
+        edit_strength=1.75,
+    )
+    patched = model._apply_prompts_to_workflow(workflow, "swap the mug for a glass", "", img)
+    assert patched["84"]["inputs"]["prompt"] == "swap the mug for a glass"
+    assert patched["85"]["inputs"]["prompt"] == ""
+    assert patched["90"]["inputs"]["seed"] == 424242
+    assert float(patched["90"]["inputs"]["ref_boost"]) == pytest.approx(1.75)
+
+    settings = extract_generation_settings(patched)
+    assert settings["seed"] == 424242
+    assert settings["steps"] == 8
+    assert settings["sampler"] == "euler"
+    assert settings["scheduler"] == "simple"
+    assert settings["cfg"] == pytest.approx(1.0)
+
+    # Oversized source image bytes (> 2,000,000 px) are downscaled before upload
+    (tmp_path / "krea2_general_edit_v2.safetensors").write_bytes(b"ok")
+    monkeypatch.setattr("cogs.utils.image_models.COMFY_LORAS_DIR", str(tmp_path))
+    uploaded_payloads: list[bytes] = []
+
+    def fake_upload(data, filename, host, port):
+        uploaded_payloads.append(data)
+        return {"load_name": filename, "name": filename, "subfolder": "", "type": "input"}
+
+    monkeypatch.setattr("cogs.utils.comfy_client.upload_image", fake_upload)
+    monkeypatch.setattr("cogs.utils.comfy_client.post_prompt", lambda prompt, host, port: {"prompt_id": "ge-1"})
+    monkeypatch.setattr(
+        "cogs.utils.comfy_client.wait_for_result",
+        lambda pid, host, port, timeout_sec=600.0: [{"filename": "res.png", "subfolder": "", "type": "output"}],
+    )
+    monkeypatch.setattr("cogs.utils.comfy_client.get_image_bytes", lambda **kwargs: _png_bytes())
+    monkeypatch.setattr("cogs.utils.comfy_client.delete_media_file", lambda *a, **kw: None)
+    monkeypatch.setattr("cogs.utils.comfy_client.delete_media_files", lambda *a, **kw: None)
+
+    big_png = _png_bytes(size=(2048, 2048))
+    model._ui_workflow_template = workflow
+    img_big = ImageCreation(
+        "swap background",
+        Models.KREA2_GENERAL_EDIT,
+        source_image_bytes=big_png,
+        requested_seed=7,
+    )
+    _run(model.generate(img_big))
+    assert len(uploaded_payloads) == 1
+    with PILImage.open(BytesIO(uploaded_payloads[0])) as uploaded_im:
+        uw, uh = uploaded_im.size
+    assert uw % 64 == 0 and uh % 64 == 0
+    assert uw * uh <= KREA2_EDIT_MAX_PIXELS
+
+
 def test_imagegen_edit_choices_default_backcompat_and_privacy_cleanup():
     edit_cmd = ImageDiffusion.imagegen_group.get_command("edit")
+    param_names = [p.name for p in edit_cmd.parameters]
+    assert param_names == ["image", "model", "instruction"]
     model_param = edit_cmd.get_parameter("model")
     assert model_param is not None
-    assert model_param.default == Models.KREA2_IDENTITY_EDIT.value
+    assert model_param.required is True
     assert [(c.name, c.value) for c in model_param.choices] == [
-        ("Krea 2 Identity (people / likeness)", Models.KREA2_IDENTITY_EDIT.value),
         ("Krea 2 General (objects / scenes / restyle)", Models.KREA2_GENERAL_EDIT.value),
+        ("Krea 2 Identity (people / likeness)", Models.KREA2_IDENTITY_EDIT.value),
         ("FLUX 3 Klein (fast general edit)", Models.FLUX3_KLEIN_EDIT.value),
         ("Qwen-Image 2.1 Turbo (text / restore / cutout)", Models.QWEN_IMAGE_21_EDIT.value),
     ]

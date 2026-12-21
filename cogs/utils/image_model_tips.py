@@ -281,7 +281,7 @@ MODEL_TIPS: dict[str, str] = {
     ),
     Models.KREA2_GENERAL_EDIT.value: (
         "**Prompt Tips for Krea 2 General Edit**\n"
-        "Tuned for **objects, scenes, and style restyling** on your uploaded image!\n"
+        "Powered by **Krea 2 Efficient Edit** for faster local edits on your uploaded image — untouched background pixels stay steady, and global edits auto-fall back to full frame!\n"
         "• Great for swapping props, changing environments, relighting, or shifting art styles.\n"
         "• Runs 8-step Turbo at CFG 1, so negative prompts are ignored — describe the target change directly.\n"
         "• For strict face or likeness preservation on people, pick **Krea 2 Identity** instead.\n"

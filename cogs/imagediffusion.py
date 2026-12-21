@@ -254,6 +254,7 @@ def build_halloweenify_image(
         (source_bytes, filename, width, height),
         interaction,
         prompt,
+        model=Models.KREA2_IDENTITY_EDIT,
         caption_label=f"**Halloweenify** ({label})",
         retain_source=True,
         preset=label,
@@ -675,12 +676,12 @@ async def _send_frame_only(interaction, data: bytes, frame_key: str) -> None:
 
 IMAGE_EDIT_MODEL_CHOICES = [
     app_commands.Choice(
-        name="Krea 2 Identity (people / likeness)",
-        value=Models.KREA2_IDENTITY_EDIT.value,
-    ),
-    app_commands.Choice(
         name="Krea 2 General (objects / scenes / restyle)",
         value=Models.KREA2_GENERAL_EDIT.value,
+    ),
+    app_commands.Choice(
+        name="Krea 2 Identity (people / likeness)",
+        value=Models.KREA2_IDENTITY_EDIT.value,
     ),
     app_commands.Choice(
         name="FLUX 3 Klein (fast general edit)",
@@ -1650,8 +1651,8 @@ class ImageDiffusion(Cog):
     )
     @app_commands.describe(
         image="Source image to edit (attach a PNG/JPG).",
+        model="Edit model to use.",
         instruction="Plain-English edit instruction, e.g. 'Change her jacket to red leather'.",
-        model="(Optional) Edit model to use (default: Krea 2 Identity).",
     )
     @app_commands.choices(model=IMAGE_EDIT_MODEL_CHOICES)
     @app_commands.guild_only()
@@ -1659,8 +1660,8 @@ class ImageDiffusion(Cog):
         self,
         interaction: discord.Interaction,
         image: discord.Attachment,
+        model: str,
         instruction: str,
-        model: str = Models.KREA2_IDENTITY_EDIT.value,
     ) -> None:
         if not self._is_allowed_channel(interaction.guild_id, interaction.channel_id):
             await interaction.response.send_message(

@@ -9,9 +9,9 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 **PooperScooper v2.10.1 🐶💩**
 
 ### Changes
-- /imagegen edit now lets you pick between four edit models, keeping Krea 2 Identity as the default:
+- /imagegen edit now has a required model picker (before instruction) with Krea 2 General listed first, choosing between four edit models:
+  - Krea 2 General V2 (objects, scenes, outfits, restyles — powered by Krea 2 Efficient Edit for faster local edits that keep untouched pixels steady)
   - Krea 2 Identity (people & likeness)
-  - Krea 2 General V2 (objects, scenes, outfits, restyles)
   - FLUX 3 Klein INT8 (fast general editing)
   - Qwen-Image 2.1 Turbo (text edits, restorations, and native transparent PNG cutouts)
 

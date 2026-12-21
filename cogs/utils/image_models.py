@@ -798,6 +798,31 @@ def _clamp_krea2_edit_dimensions(width: int, height: int) -> tuple[int, int]:
     return w, h
 
 
+def _downscale_image_bytes_to_max_pixels(
+    data: bytes,
+    max_pixels: int = KREA2_EDIT_MAX_PIXELS,
+) -> bytes:
+    """Downscale encoded image bytes to multiples of 64 within ``max_pixels``.
+
+    Leaves images already within ``max_pixels`` (and unreadable stub bytes)
+    untouched.
+    """
+    if not data:
+        return data
+    try:
+        with Image.open(BytesIO(data)) as im:
+            w, h = im.size
+            if w * h <= max_pixels:
+                return data
+            new_w, new_h = _clamp_krea2_edit_dimensions(w, h)
+            resized = im.resize((new_w, new_h), Image.Resampling.LANCZOS)
+            out = BytesIO()
+            resized.save(out, format="PNG")
+            return out.getvalue()
+    except Exception:
+        return data
+
+
 def _enforce_krea2_edit_pixel_cap(workflow: dict) -> None:
     """Enforce the hard <= 2,000,000 pixel cap on all standard empty-latent nodes."""
     for node in _workflow_nodes(workflow):
@@ -969,6 +994,9 @@ class _BaseComfyEditWorkflowModel(BaseComfyWorkflowModel):
     def _validate_before_submit(self, workflow_api: dict) -> None:
         return None
 
+    def _prepare_upload_bytes(self, image: ImageCreation, workflow_api: dict) -> bytes:
+        return image.source_image_bytes
+
     def _decode_output_image(self, data: bytes) -> Image.Image:
         img = Image.open(BytesIO(data))
         return img.convert("RGB")
@@ -1010,8 +1038,9 @@ class _BaseComfyEditWorkflowModel(BaseComfyWorkflowModel):
         unique_name = f"bot_edit_{uuid.uuid4().hex}.png"
 
         try:
+            upload_bytes = self._prepare_upload_bytes(image, workflow_api)
             upload_meta = comfy_client.upload_image(
-                image.source_image_bytes,
+                upload_bytes,
                 filename=unique_name,
                 host=self.comfy_host,
                 port=self.comfy_port,
@@ -1116,6 +1145,15 @@ class _BaseComfyKrea2EditModel(_BaseComfyEditWorkflowModel):
         ):
             workflow["79"]["inputs"]["ref_boost"] = float(strength)
 
+        for node in _workflow_nodes(workflow):
+            if _node_bypassed(node):
+                continue
+            if _node_class(node) == "Krea2EfficientEdit":
+                node_inputs = node.setdefault("inputs", {})
+                node_inputs["seed"] = seed
+                if strength is not None:
+                    node_inputs["ref_boost"] = float(strength)
+
         # Output resolution (clamped to <= 2 MP for Krea 2 edit training range)
         if "82" in workflow and workflow["82"].get("class_type") == "EmptySD3LatentImage":
             w, h = _clamp_krea2_edit_dimensions(image.edit_width, image.edit_height)
@@ -1126,6 +1164,15 @@ class _BaseComfyKrea2EditModel(_BaseComfyEditWorkflowModel):
         # Re-enforce the hard <= 2,000,000 pixel cap after explicit output_width/output_height.
         _enforce_krea2_edit_pixel_cap(workflow)
         return workflow
+
+    def _prepare_upload_bytes(self, image: ImageCreation, workflow_api: dict) -> bytes:
+        has_efficient = any(
+            not _node_bypassed(node) and _node_class(node) == "Krea2EfficientEdit"
+            for node in _workflow_nodes(workflow_api)
+        )
+        if has_efficient and image.source_image_bytes:
+            return _downscale_image_bytes_to_max_pixels(image.source_image_bytes)
+        return image.source_image_bytes
 
     def _validate_before_submit(self, workflow_api: dict) -> None:
         validate_krea2_edit_lora_stack(workflow_api)
@@ -1156,9 +1203,10 @@ class ComfyKrea2IdentityEditModel(_BaseComfyKrea2EditModel):
 class ComfyKrea2GeneralEditModel(_BaseComfyKrea2EditModel):
     """Krea 2 General Edit LoRA v2 — objects, scenes, and restyle edits.
 
-    Shares the Krea 2 v2.0 pixel-space Krea2EditModelPatch graph with
-    ComfyKrea2IdentityEditModel, using ``krea2_general_edit_v2.safetensors``
-    at strength 1.0 and workflow default ``ref_boost=1.4``.
+    Uses ``Krea2EfficientEdit`` (crop-and-stitch efficient editing with
+    ``krea2_general_edit_v2.safetensors`` at strength 1.0 and default
+    ``ref_boost=1.4``) for faster local edits that preserve untouched pixels,
+    auto-falling back to full frame for global edits.
     """
 
     _log_label = "Krea2 General Edit"
@@ -1284,7 +1332,7 @@ class ComfyQwenImage21EditModel(_BaseComfyEditWorkflowModel):
 
 # Sampler and LoRA nodes read for weekly stats. Values that are links, or
 # that disagree across nodes, are left unknown instead of guessed.
-_PRIMARY_SAMPLER_TYPES = frozenset({"KSampler", "KSamplerAdvanced"})
+_PRIMARY_SAMPLER_TYPES = frozenset({"KSampler", "KSamplerAdvanced", "Krea2EfficientEdit"})
 _SAMPLER_SELECT_TYPES = frozenset({"KSamplerSelect"})
 _STEP_SOURCE_TYPES = frozenset({"BasicScheduler"})
 _LORA_LOADER_TYPES = frozenset({"LoraLoader", "LoraLoaderModelOnly"})

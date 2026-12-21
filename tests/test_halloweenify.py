@@ -408,9 +408,9 @@ def test_imagegen_edit_uses_the_shared_sizer(monkeypatch):
         interaction = _interaction(_user(b"unused"))
         wide = FakeAttachment(_png(1920, 1080), filename="wide.png", content_type="image/png")
         tall = FakeAttachment(_png(832, 1152), filename="tall.png", content_type="image/png")
-        await ImageDiffusion.edit_image.callback(cog, interaction, wide, "paint the jacket red")
+        await ImageDiffusion.edit_image.callback(cog, interaction, wide, Models.KREA2_IDENTITY_EDIT.value, "paint the jacket red")
         interaction = _interaction(_user(b"unused"))
-        await ImageDiffusion.edit_image.callback(cog, interaction, tall, "paint the jacket red")
+        await ImageDiffusion.edit_image.callback(cog, interaction, tall, Models.KREA2_IDENTITY_EDIT.value, "paint the jacket red")
         assert seen == [(1920, 1080), (832, 1152)]
         assert (cog.entries[0].edit_width, cog.entries[0].edit_height) == (1344, 768)
         assert (cog.entries[1].edit_width, cog.entries[1].edit_height) == (832, 1152)
@@ -424,7 +424,7 @@ def test_imagegen_edit_uses_the_shared_sizer(monkeypatch):
             assert queued.size == (832, 1152)
         gif = FakeAttachment(_gif(), filename="dance.gif", content_type="image/gif")
         interaction = _interaction(_user(b"unused"))
-        await ImageDiffusion.edit_image.callback(cog, interaction, gif, "paint the jacket red")
+        await ImageDiffusion.edit_image.callback(cog, interaction, gif, Models.KREA2_IDENTITY_EDIT.value, "paint the jacket red")
         assert seen == [(1920, 1080), (832, 1152), (80, 40)]
         assert cog.entries[2].source_image_filename == "dance.png"
         assert cog.entries[2].source_image_bytes != gif._data
@@ -696,7 +696,7 @@ def test_attachment_beats_avatar_and_sizes_like_imagegen_edit():
         edit_interaction = _interaction(_user(b"unused"))
         edit_attachment = FakeAttachment(_png(1920, 1080), filename="wide.png")
         await ImageDiffusion.edit_image.callback(
-            edit_cog, edit_interaction, edit_attachment, "make the coat red"
+            edit_cog, edit_interaction, edit_attachment, Models.KREA2_IDENTITY_EDIT.value, "make the coat red"
         )
         assert (edit_cog.entries[0].edit_width, edit_cog.entries[0].edit_height) == (
             entry.edit_width,
