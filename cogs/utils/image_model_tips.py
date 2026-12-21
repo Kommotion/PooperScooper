@@ -76,8 +76,8 @@ MODEL_CARD_STYLES: dict[Models, ModelCardStyle] = {
     Models.ANIMA_GEM_29B_V2: ModelCardStyle(
         accent_color=0xAB47BC,
         emoji="🟣",
-        display_name="Anima-Gem-2.9B v2",
-        short_name="Anima-Gem v2",
+        display_name="Anima-Gem-2.9B v3",
+        short_name="Anima-Gem v3",
     ),
     Models.ANIMA_29B_P1_TURBO11: ModelCardStyle(
         accent_color=0xFFB300,
@@ -184,7 +184,7 @@ PICKER_MODELS: list[tuple[Models, str, str]] = [
     ),
     (
         Models.ANIMA_GEM_29B_V2,
-        "[Anime] Anima-Gem-2.9B v2 (tags + English)",
+        "[Anime] Anima-Gem-2.9B v3 (tags + English)",
         "Pure 2D Pixiv anime; hybrid tags + natural language (30 steps)",
     ),
     (
@@ -278,7 +278,7 @@ MODEL_TIPS: dict[str, str] = {
         "> Anime-style illustration of a girl with short silver hair and a blue scarf on a rainy neon street at night, holding a clear umbrella beside a glowing pink sign reading \"OPEN\""
     ),
     Models.ANIMA_GEM_29B_V2.value: (
-        "**Prompt Tips for Anima-Gem-2.9B v2**\n"
+        "**Prompt Tips for Anima-Gem-2.9B v3**\n"
         "Pure 2D Pixiv-style anime using **hybrid prompts** — tags plus natural language!\n"
         "• Lead with lowercase Danbooru-style tags using **spaces** (not underscores), like `1girl`, `silver hair`, `blue scarf`.\n"
         "• Follow with 1–2 natural-language sentences for pose, lighting, and background.\n"

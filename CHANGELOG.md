@@ -9,7 +9,7 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 **PooperScooper v2.10.1 🐶💩**
 
 ### Changes
-- /imagegen generate adds MOSS-Image SFT (plain-English prompts, detailed backgrounds and text), Anima-Gem-2.9B v2 (pure 2D Pixiv-style anime, tags + natural language) and Anima-2.9B Turbo 1.1 (fast 8-step anime, tags + natural language).
+- /imagegen generate adds MOSS-Image SFT (plain-English prompts, detailed backgrounds and text), Anima-Gem-2.9B v3 (pure 2D Pixiv-style anime, tags + natural language) and Anima-2.9B Turbo 1.1 (fast 8-step anime, tags + natural language).
 - /imagegen edit adds Anima Ref Adapter v2 for restaging anime characters from a reference image while keeping the pure 2D anime style.
 - /imagegen edit now has a required model picker (before instruction) with Krea 2 General listed first, choosing between four edit models:
   - Krea 2 General V2 (objects, scenes, outfits, restyles — powered by Krea 2 Efficient Edit for faster local edits that keep untouched pixels steady)

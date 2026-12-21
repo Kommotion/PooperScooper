@@ -82,7 +82,7 @@ ONE_OBSESSION_ANIMA_NEGATIVE = "worst quality, low quality, score_1, score_2, sc
 # One Obsession Illustrious (SDXL).
 ONE_OBSESSION_ILLUSTRIOUS_POSITIVE = "masterpiece, best quality, amazing quality,"
 ONE_OBSESSION_ILLUSTRIOUS_NEGATIVE = "worst quality, bad hands, bad quality, bad anatomy, jpeg artifacts, signature, watermark,"
-# Anima-Gem-2.9B v2: pure 2D Pixiv style, hybrid tags + natural language; avoid score_ tags.
+# Anima-Gem-2.9B v3: pure 2D Pixiv style, hybrid tags + natural language; avoid score_ tags.
 ANIMA_GEM_29B_V2_POSITIVE = "masterpiece, best quality,"
 ANIMA_GEM_29B_V2_NEGATIVE = (
     "worst quality, low quality, blurry, jpeg artifacts, watermark, signature, text, "
@@ -592,7 +592,7 @@ class ComfyMossImageSftModel(BaseComfyWorkflowModel):
 
 
 class ComfyAnimaGem29BV2Model(BaseComfyWorkflowModel):
-    """Anima-Gem-2.9B v2 — pure 2D Pixiv-style anime (30 steps, CFG 4, er_sde/simple).
+    """Anima-Gem-2.9B v3 — pure 2D Pixiv-style anime (30 steps, CFG 4, er_sde/simple).
 
     Hybrid Danbooru tags + natural language sentences; no score_ tags.
     """

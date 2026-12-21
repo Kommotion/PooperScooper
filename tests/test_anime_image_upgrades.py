@@ -1,4 +1,4 @@
-"""Tests for #1 Anime Image Gen upgrades: MOSS-Image SFT, Anima-Gem-2.9B v2, Anima-2.9B Turbo 1.1, and Anima Ref Adapter v2."""
+"""Tests for #1 Anime Image Gen upgrades: MOSS-Image SFT, Anima-Gem-2.9B v3, Anima-2.9B Turbo 1.1, and Anima Ref Adapter v2."""
 
 from __future__ import annotations
 
@@ -134,12 +134,12 @@ def test_new_anime_workflow_jsons_exist_with_expected_weights_and_nodes():
     assert moss["9"]["inputs"]["filename_prefix"] == "MOSS_Image_SFT_bot"
     assert workflow_sample_facts(moss) == (12, "euler", ("moss_opd_fast12_v1",))
 
-    # 2. Anima-Gem-2.9B v2
+    # 2. Anima-Gem-2.9B v3
     gem_path = _WORKFLOWS_DIR / "ANIMA_GEM_29B_V2_API.json"
     assert gem_path.is_file()
     gem = json.loads(gem_path.read_text(encoding="utf-8"))
     assert gem["10"]["class_type"] == "UNETLoader"
-    assert gem["10"]["inputs"]["unet_name"] == "Anima-Gem-2.9B-v2.safetensors"
+    assert gem["10"]["inputs"]["unet_name"] == "Anima-Gem-2.9B-v3.safetensors"
     assert gem["6"]["class_type"] == "CLIPTextEncode"
     assert gem["7"]["class_type"] == "CLIPTextEncode"
     assert gem["14"]["class_type"] == "EmptyLatentImage"
@@ -150,7 +150,7 @@ def test_new_anime_workflow_jsons_exist_with_expected_weights_and_nodes():
     assert float(gem["3"]["inputs"]["cfg"]) == 4.0
     assert gem["3"]["inputs"]["sampler_name"] == "er_sde"
     assert gem["3"]["inputs"]["scheduler"] == "simple"
-    assert gem["9"]["inputs"]["filename_prefix"] == "Anima_Gem_29B_v2_bot"
+    assert gem["9"]["inputs"]["filename_prefix"] == "Anima_Gem_29B_v3_bot"
     assert workflow_sample_facts(gem) == (30, "er_sde", ())
 
     # 3. Anima-2.9B-P1-Turbo1.1
@@ -232,7 +232,7 @@ def test_moss_and_anima_generate_model_defaults_and_seed_patching(monkeypatch):
     patched_moss_seeded = moss_model._apply_prompts_to_workflow(moss_graph, "alley", "", moss_seeded)
     assert patched_moss_seeded["4"]["inputs"]["seed"] == 42
 
-    # Anima-Gem-2.9B v2: masterpiece/best quality positive, recommended negative without score_
+    # Anima-Gem-2.9B v3: masterpiece/best quality positive, recommended negative without score_
     gem_model = ComfyAnimaGem29BV2Model()
     assert gem_model.name is Models.ANIMA_GEM_29B_V2
     assert gem_model.default_pos == ANIMA_GEM_29B_V2_POSITIVE == "masterpiece, best quality,"
@@ -354,7 +354,7 @@ def test_picker_order_labels_edit_choices_stats_and_tips():
     ]
 
     assert picker_label(Models.MOSS_IMAGE_SFT) == "[Anime] MOSS-Image SFT (plain English)"
-    assert picker_label(Models.ANIMA_GEM_29B_V2) == "[Anime] Anima-Gem-2.9B v2 (tags + English)"
+    assert picker_label(Models.ANIMA_GEM_29B_V2) == "[Anime] Anima-Gem-2.9B v3 (tags + English)"
     assert picker_label(Models.ANIMA_29B_P1_TURBO11) == "[Anime] Anima-2.9B Turbo 1.1 (fast, tags + English)"
 
     assert "plain-english" in picker_description(Models.MOSS_IMAGE_SFT).lower()
@@ -414,7 +414,11 @@ def test_picker_order_labels_edit_choices_stats_and_tips():
     assert "background" in moss_tips
     assert "quotes" in moss_tips
 
+    assert MODEL_CARD_STYLES[Models.ANIMA_GEM_29B_V2].display_name == "Anima-Gem-2.9B v3"
+    assert MODEL_CARD_STYLES[Models.ANIMA_GEM_29B_V2].short_name == "Anima-Gem v3"
+
     gem_tips = get_model_tips(Models.ANIMA_GEM_29B_V2).lower()
+    assert "anima-gem-2.9b v3" in gem_tips
     assert "hybrid" in gem_tips
     assert "spaces" in gem_tips
     assert "@artist" in gem_tips
