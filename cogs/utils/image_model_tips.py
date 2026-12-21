@@ -33,6 +33,9 @@ MODEL_STYLE: dict[Models, str] = {
     Models.QWEN_IMAGE_21: PLAIN,
     Models.LUSTIFY: PLAIN,
     Models.KREA2_IDENTITY_EDIT: PLAIN,
+    Models.KREA2_GENERAL_EDIT: PLAIN,
+    Models.FLUX3_KLEIN_EDIT: PLAIN,
+    Models.QWEN_IMAGE_21_EDIT: PLAIN,
 }
 
 MODEL_CARD_STYLES: dict[Models, ModelCardStyle] = {
@@ -95,6 +98,24 @@ MODEL_CARD_STYLES: dict[Models, ModelCardStyle] = {
         emoji="⚪",
         display_name="Identity Edit",
         short_name="Identity Edit",
+    ),
+    Models.KREA2_GENERAL_EDIT: ModelCardStyle(
+        accent_color=0x16A085,
+        emoji="🟢",
+        display_name="Krea 2 General Edit",
+        short_name="Krea 2 General",
+    ),
+    Models.FLUX3_KLEIN_EDIT: ModelCardStyle(
+        accent_color=0x0097A7,
+        emoji="🔵",
+        display_name="FLUX 3 Klein Edit",
+        short_name="FLUX 3 Edit",
+    ),
+    Models.QWEN_IMAGE_21_EDIT: ModelCardStyle(
+        accent_color=0x5E35B1,
+        emoji="🟣",
+        display_name="Qwen-Image 2.1 Edit",
+        short_name="Qwen 2.1 Edit",
     ),
 }
 
@@ -257,6 +278,33 @@ MODEL_TIPS: dict[str, str] = {
         "• Keep instructions clear and focused; one or two targeted edits work best.\n"
         "**Example:**\n"
         "> Change her jacket to worn red leather and set the background to a rainy neon street, keep her face and pose"
+    ),
+    Models.KREA2_GENERAL_EDIT.value: (
+        "**Prompt Tips for Krea 2 General Edit**\n"
+        "Tuned for **objects, scenes, and style restyling** on your uploaded image!\n"
+        "• Great for swapping props, changing environments, relighting, or shifting art styles.\n"
+        "• Runs 8-step Turbo at CFG 1, so negative prompts are ignored — describe the target change directly.\n"
+        "• For strict face or likeness preservation on people, pick **Krea 2 Identity** instead.\n"
+        "**Example:**\n"
+        "> Replace the wooden coffee table with a dark marble table and shift the lighting to warm golden hour"
+    ),
+    Models.FLUX3_KLEIN_EDIT.value: (
+        "**Prompt Tips for FLUX 3 Klein Edit**\n"
+        "Fast 16-step distilled **general image editor** with crisp spatial control!\n"
+        "• Describe the edited result clearly in plain English, folding in the exact changes you want.\n"
+        "• Runs distilled at CFG 1 with zeroed negatives — state what should appear rather than using negative prompts.\n"
+        "• Works well for object swaps, lighting shifts, and cohesive scene edits.\n"
+        "**Example:**\n"
+        "> Place the ceramic mug on a rainy café windowsill at dusk with warm bokeh street lights outside"
+    ),
+    Models.QWEN_IMAGE_21_EDIT.value: (
+        "**Prompt Tips for Qwen-Image 2.1 Edit**\n"
+        "8-step Turbo editor built for **text editing, photo restoration, and transparent cutouts**!\n"
+        "• Editing signs or labels? Put the exact replacement words in `\"quotes\"`.\n"
+        "• Ask to remove the background for a clean transparent PNG cutout with alpha preserved.\n"
+        "• Runs at CFG 1, so negative prompts are mostly ignored — write clear positive instructions.\n"
+        "**Example:**\n"
+        "> Change the shop sign text to \"OPEN LATE\" in warm neon letters, keeping the brick wall and lighting intact"
     ),
 }
 

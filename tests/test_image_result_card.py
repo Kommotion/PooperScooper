@@ -27,6 +27,7 @@ from cogs.utils.image_models import (
     ComfyWaiIllustriousModel,
     ImageCreation,
     Models,
+    is_edit_model,
 )
 from cogs.utils.image_result_card import (
     DISCORD_V2_MAX_COMPONENTS,
@@ -746,7 +747,7 @@ def test_header_requester_formatting_and_no_style_suffix():
     for model in Models:
         style = get_model_card_style(model)
         header = format_card_header(ImageCreation("a cat", model))
-        if model == Models.KREA2_IDENTITY_EDIT:
+        if is_edit_model(model):
             assert header == f"-# **Edit** · {style.emoji} {style.display_name}"
         else:
             assert header == f"-# {style.emoji} {style.display_name}"

@@ -127,6 +127,9 @@ def test_wai_and_anima_tips_content_and_fallback():
         Models.QWEN_IMAGE_21,
         Models.LUSTIFY,
         Models.KREA2_IDENTITY_EDIT,
+        Models.KREA2_GENERAL_EDIT,
+        Models.FLUX3_KLEIN_EDIT,
+        Models.QWEN_IMAGE_21_EDIT,
     ):
         cfg1_tips = get_model_tips(cfg1_model).lower()
         assert "cfg 1" in cfg1_tips

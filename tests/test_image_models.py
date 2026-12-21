@@ -12,6 +12,7 @@ from cogs.imagediffusion import IMAGE_QUEUE_MAXSIZE, ImageDiffusion, ImageGenPre
 from cogs.utils.image_model_tips import picker_label
 from cogs.utils.image_models import (
     DEFAULT_IMAGE_MODEL,
+    EDIT_MODELS,
     KLEIN_WORKFLOW_PATH,
     LUSTIFY_KREA2_WORKFLOW_PATH,
     NO_DEFAULT_NEGATIVE,
@@ -363,7 +364,8 @@ def test_generate_choices_and_pref_view_list_anime_then_realism():
     )
     assert anima_choice.name == picker_label(Models.ONE_OBSESSION_ANIMA)
     assert "v2.0" not in anima_choice.name
-    assert all(choice.value != Models.KREA2_IDENTITY_EDIT.value for choice in choices)
+    edit_values = {m.value for m in EDIT_MODELS}
+    assert all(choice.value not in edit_values for choice in choices)
 
     view = ImageGenPrefView(None)
     options = view.model_select.options
@@ -392,7 +394,7 @@ def test_generate_choices_and_pref_view_list_anime_then_realism():
     assert lustify.description == "LUSTIFY v10 Krea 2 Turbo INT8 (8 steps)"
     assert labels[labels.index(picker_label(Models.QWEN_IMAGE_21)) + 1] == lustify.label
     assert labels[-1] == lustify.label
-    assert all(option.value != Models.KREA2_IDENTITY_EDIT for option in options)
+    assert all(option.value not in EDIT_MODELS for option in options)
 
     stale = ImageGenPrefView(None, default_model=Models("z_image_turbo_fp8"))
     assert stale.model is DEFAULT_IMAGE_MODEL

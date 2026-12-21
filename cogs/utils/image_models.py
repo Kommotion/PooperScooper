@@ -32,9 +32,20 @@ KREA2_TURBO_ENHANCE_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KREA2
 REDCRAFT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\REDCRAFT_KREA2_API.json"
 REDCRAFT_ENHANCE_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\REDCRAFT_KREA2_API_ENHANCE.json"
 KREA2_IDENTITY_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KREA2_IDENTITY_EDIT_API.json"
+KREA2_GENERAL_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KREA2_GENERAL_EDIT_API.json"
+FLUX3_KLEIN_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\FLUX3_KLEIN_EDIT_API.json"
+QWEN_IMAGE_21_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\QWEN_IMAGE_21_EDIT_API.json"
 KLEIN_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KLEIN_API.json"
 QWEN_IMAGE_21_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\QWEN_IMAGE_21_TURBO_INT8_API.json"
 LUSTIFY_KREA2_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\LUSTIFY_KREA2_API.json"
+
+_DEFAULT_COMFY_LORAS_DIR = r".\ComfyUI_New\models\loras"
+COMFY_LORAS_DIR = _DEFAULT_COMFY_LORAS_DIR
+KREA2_EDIT_MAX_PIXELS = 2_000_000
+KREA2_EDIT_LORA_STACK_MAX_STRENGTH = 0.65
+_KREA2_IDENTITY_LORA_STEM = "krea2_identity_edit_v2"
+_KREA2_GENERAL_LORA_STEM = "krea2_general_edit_v2"
+_LOCAL_COMFY_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "0.0.0.0"})
 
 # System prompt used by the official Krea UI "prompt enhance" path (shortened slightly for Discord UX).
 KREA2_LLM_ENHANCE_SYSTEM_PROMPT = (
@@ -108,6 +119,9 @@ class Models(StrEnum):
     QWEN_IMAGE_21 = "qwen_image_21"
     LUSTIFY = "lustify"
     KREA2_IDENTITY_EDIT = "krea2_identity_edit"
+    KREA2_GENERAL_EDIT = "krea2_general_edit"
+    FLUX3_KLEIN_EDIT = "flux3_klein_edit"
+    QWEN_IMAGE_21_EDIT = "qwen_image_21_edit"
 
     @classmethod
     def _missing_(cls, value):
@@ -127,6 +141,28 @@ class Models(StrEnum):
 
 
 DEFAULT_IMAGE_MODEL = Models.ONE_OBSESSION_ANIMA
+
+EDIT_MODELS: frozenset[Models] = frozenset({
+    Models.KREA2_IDENTITY_EDIT,
+    Models.KREA2_GENERAL_EDIT,
+    Models.FLUX3_KLEIN_EDIT,
+    Models.QWEN_IMAGE_21_EDIT,
+})
+
+
+def is_edit_model(model) -> bool:
+    """True when ``model`` is an image-editing workflow model (requires a source image)."""
+    if isinstance(model, Models):
+        return model in EDIT_MODELS
+    if isinstance(model, str):
+        token = model.strip()
+        if not token:
+            return False
+        try:
+            return Models(token) in EDIT_MODELS
+        except ValueError:
+            return False
+    return False
 
 
 def _optional_guild_id(value) -> Optional[int]:
@@ -744,82 +780,229 @@ class ComfyLustifyKrea2Model(BaseComfyWorkflowModel):
         )
 
 
-class ComfyKrea2IdentityEditModel(BaseComfyWorkflowModel):
-    """Krea 2 Identity Edit LoRA — instruction edit with source image.
+def _clamp_krea2_edit_dimensions(width: int, height: int) -> tuple[int, int]:
+    """Clamp Krea 2 edit dimensions to multiples of 64 within the hard 2 MP cap."""
+    w = max(64, (int(width) // 64) * 64)
+    h = max(64, (int(height) // 64) * 64)
+    if w * h > KREA2_EDIT_MAX_PIXELS:
+        scale = (KREA2_EDIT_MAX_PIXELS / (w * h)) ** 0.5
+        w = max(64, int(w * scale) // 64 * 64)
+        h = max(64, int(h * scale) // 64 * 64)
+    while w * h > KREA2_EDIT_MAX_PIXELS and (w > 64 or h > 64):
+        if w >= h and w > 64:
+            w = max(64, min(w - 64, (KREA2_EDIT_MAX_PIXELS // h) // 64 * 64))
+        elif h > 64:
+            h = max(64, min(h - 64, (KREA2_EDIT_MAX_PIXELS // w) // 64 * 64))
+        else:
+            break
+    return w, h
 
-    Requires custom nodes: comfyui-krea2edit v2.0.0 (Krea2EditModelPatch + GroundedEncode).
-    Turbo path: 8 steps, CFG 1, LoRA v2.0 @ strength 1.0, ref_boost 2.
-    ``ImageCreation.edit_strength``, when set, replaces ref_boost. Halloweenify
-    sets a higher value so every costume keeps more of the original. KSampler
-    denoise stays 1: the latent is empty, and lowering it would not keep the source.
+
+def _enforce_krea2_edit_pixel_cap(workflow: dict) -> None:
+    """Enforce the hard <= 2,000,000 pixel cap on all standard empty-latent nodes."""
+    for node in _workflow_nodes(workflow):
+        if _node_bypassed(node):
+            continue
+        if _node_class(node) not in _STANDARD_LATENT_CLASS_TYPES:
+            continue
+        inputs = node.get("inputs")
+        if not isinstance(inputs, dict):
+            continue
+        raw_w = _plain_int(inputs.get("width"))
+        raw_h = _plain_int(inputs.get("height"))
+        if raw_w is None or raw_h is None:
+            continue
+        if raw_w * raw_h > KREA2_EDIT_MAX_PIXELS or raw_w < 64 or raw_h < 64 or raw_w % 64 or raw_h % 64:
+            capped_w, capped_h = _clamp_krea2_edit_dimensions(raw_w, raw_h)
+            inputs["width"] = capped_w
+            inputs["height"] = capped_h
+
+
+def validate_krea2_edit_lora_stack(workflow: dict) -> None:
+    """Reject unsafe stacking of Krea 2 Identity + General edit LoRAs.
+
+    Inspects active (non-bypassed) ``LoraLoader`` and ``LoraLoaderModelOnly``
+    nodes. Single-LoRA workflows at 1.0 are valid. If both
+    ``krea2_identity_edit_v2`` and ``krea2_general_edit_v2`` are active in the
+    same workflow, either ``strength_model > 0.65`` raises ``ValueError``
+    (never allow 1.0 + 1.0 stacking; blended mode must stay <= 0.6 each).
     """
+    if not isinstance(workflow, dict):
+        return
+    identity_strength: float | None = None
+    general_strength: float | None = None
+    for node in _workflow_nodes(workflow):
+        if _node_bypassed(node):
+            continue
+        if _node_class(node) not in _LORA_LOADER_TYPES:
+            continue
+        inputs = _node_inputs(node)
+        stem = (_lora_stem(inputs.get("lora_name")) or "").lower()
+        if stem not in {_KREA2_IDENTITY_LORA_STEM, _KREA2_GENERAL_LORA_STEM}:
+            continue
+        strength = _numeric_cfg(inputs.get("strength_model"))
+        if strength is None:
+            strength = 1.0
+        if strength <= 0.0:
+            continue
+        if stem == _KREA2_IDENTITY_LORA_STEM:
+            identity_strength = max(identity_strength or 0.0, strength)
+        else:
+            general_strength = max(general_strength or 0.0, strength)
 
-    def __init__(self):
-        super().__init__(
-            name=Models.KREA2_IDENTITY_EDIT,
-            workflow_path=KREA2_IDENTITY_EDIT_WORKFLOW_PATH,
-            default_pos=NO_DEFAULT_POSITIVE,
-            default_neg=NO_DEFAULT_NEGATIVE,
-        )
-
-    def _apply_prompts_to_workflow(
-        self,
-        workflow: dict,
-        positive_prompt: str,
-        negative_prompt: str,
-        image: ImageCreation,
-    ) -> dict:
-        workflow = copy.deepcopy(workflow)
-        seed = _resolve_workflow_seed(image)
-
-        # Positive instruction (node 84)
-        if "84" in workflow and workflow["84"].get("class_type") == "Krea2EditGroundedEncode":
-            workflow["84"]["inputs"]["prompt"] = positive_prompt or ""
-
-        # Negative stays empty for Turbo CFG 1 (trained unconditional)
-        if "85" in workflow and workflow["85"].get("class_type") == "Krea2EditGroundedEncode":
-            workflow["85"]["inputs"]["prompt"] = negative_prompt or ""
-
-        if "53" in workflow and workflow["53"].get("class_type") == "KSampler":
-            workflow["53"]["inputs"]["seed"] = seed
-
-        # ref_boost is the preservation dial. Leave denoise and cfg on the
-        # workflow defaults: denoise 1 fills the empty latent, cfg 1 is Turbo.
-        strength = getattr(image, "edit_strength", None)
+    if identity_strength is not None and general_strength is not None:
         if (
-            strength is not None
-            and "79" in workflow
-            and workflow["79"].get("class_type") == "Krea2EditModelPatch"
+            identity_strength > KREA2_EDIT_LORA_STACK_MAX_STRENGTH
+            or general_strength > KREA2_EDIT_LORA_STACK_MAX_STRENGTH
         ):
-            workflow["79"]["inputs"]["ref_boost"] = float(strength)
+            raise ValueError(
+                "Unsafe Krea 2 edit LoRA stack: krea2_identity_edit_v2 "
+                f"(strength_model={identity_strength}) and krea2_general_edit_v2 "
+                f"(strength_model={general_strength}) cannot be stacked above "
+                f"{KREA2_EDIT_LORA_STACK_MAX_STRENGTH:.2f} each (use <= 0.6 each for blended mode)."
+            )
 
-        # Output resolution
-        if "82" in workflow and workflow["82"].get("class_type") == "EmptySD3LatentImage":
-            w = max(64, (int(image.edit_width) // 64) * 64)
-            h = max(64, (int(image.edit_height) // 64) * 64)
-            # Cap ~2MP for model training range
-            if w * h > 2_000_000:
-                scale = (2_000_000 / (w * h)) ** 0.5
-                w = max(64, int(w * scale) // 64 * 64)
-                h = max(64, int(h * scale) // 64 * 64)
-            workflow["82"]["inputs"]["width"] = w
-            workflow["82"]["inputs"]["height"] = h
 
-        apply_standard_latent_size(workflow, image)
-        return workflow
+def _is_local_comfy_host(host: str | None) -> bool:
+    if not host:
+        return True
+    return str(host).strip().lower() in _LOCAL_COMFY_HOSTS
+
+
+def _resolve_local_path(path: str | Path) -> Path:
+    direct = Path(path)
+    if direct.is_absolute() or direct.exists():
+        return direct
+    root = Path(__file__).resolve().parents[2]
+    parts = direct.parts
+    if parts and parts[0] == ".":
+        parts = parts[1:]
+    return root.joinpath(*parts)
+
+
+def resolve_comfy_loras_dirs(loras_dir: Path | str | None = None) -> list[Path]:
+    """Return local ComfyUI loras directories to verify workflow LoRA files against."""
+    if loras_dir is not None:
+        return [Path(loras_dir)]
+    if COMFY_LORAS_DIR != _DEFAULT_COMFY_LORAS_DIR:
+        return [_resolve_local_path(COMFY_LORAS_DIR)]
+    candidates: list[Path] = []
+    primary = _resolve_local_path(COMFY_LORAS_DIR)
+    if primary.is_dir():
+        candidates.append(primary)
+    try:
+        root_loras = Path(comfy_client.default_comfy_root()) / "models" / "loras"
+        if root_loras.is_dir() and root_loras.resolve() not in {p.resolve() for p in candidates}:
+            candidates.append(root_loras)
+    except Exception:
+        pass
+    return candidates
+
+
+def verify_workflow_loras_exist(
+    workflow: dict,
+    *,
+    comfy_host: str | None = None,
+    loras_dir: Path | str | None = None,
+) -> None:
+    """Verify active workflow LoRA files exist in local ComfyUI's loras directory.
+
+    Skips the check when targeting a non-local ComfyUI host (unless ``loras_dir``
+    is explicitly passed) or when no local loras directory is present on disk.
+    Raises ``RuntimeError`` with a clear message if an active LoRA file is missing.
+    """
+    if not isinstance(workflow, dict):
+        return
+    if loras_dir is None and not _is_local_comfy_host(comfy_host):
+        return
+
+    active_loras: list[str] = []
+    for node in _workflow_nodes(workflow):
+        if _node_bypassed(node):
+            continue
+        if _node_class(node) not in _LORA_LOADER_TYPES:
+            continue
+        lora_name = _node_inputs(node).get("lora_name")
+        if isinstance(lora_name, str) and lora_name.strip():
+            active_loras.append(lora_name.strip())
+
+    if not active_loras:
+        return
+
+    search_dirs = resolve_comfy_loras_dirs(loras_dir)
+    if not search_dirs:
+        return
+
+    for lora_name in active_loras:
+        rel_parts = [
+            part for part in PurePosixPath(lora_name.replace("\\", "/")).parts
+            if part not in {"", "."}
+        ]
+        if not rel_parts:
+            continue
+        rel_path = Path(*rel_parts)
+        if not any((base / rel_path).is_file() for base in search_dirs):
+            searched = ", ".join(str(base) for base in search_dirs)
+            raise RuntimeError(
+                f"Missing required LoRA file '{lora_name}' in ComfyUI loras directory ({searched}). "
+                "Download or install the LoRA before running this edit model."
+            )
+
+
+def _has_non_opaque_alpha(img: Image.Image) -> bool:
+    """True when ``img`` carries an alpha channel with at least one non-opaque pixel."""
+    if "A" in img.getbands():
+        lo, _hi = img.getchannel("A").getextrema()
+        return lo < 255
+    if img.mode == "P" and "transparency" in img.info:
+        rgba = img.convert("RGBA")
+        lo, _hi = rgba.getchannel("A").getextrema()
+        return lo < 255
+    return False
+
+
+class _BaseComfyEditWorkflowModel(BaseComfyWorkflowModel):
+    """Shared ephemeral-upload and privacy-cleanup flow for image-editing models."""
+
+    _log_label: str = "Image Edit"
+
+    def _validate_before_submit(self, workflow_api: dict) -> None:
+        return None
+
+    def _decode_output_image(self, data: bytes) -> Image.Image:
+        img = Image.open(BytesIO(data))
+        return img.convert("RGB")
+
+    def _patch_load_image_nodes(self, workflow_api: dict, load_name: str) -> None:
+        patched = False
+        if "72" in workflow_api and isinstance(workflow_api["72"], dict) and workflow_api["72"].get("class_type") == "LoadImage":
+            workflow_api["72"].setdefault("inputs", {})["image"] = load_name
+            patched = True
+        if not patched:
+            for node in workflow_api.values():
+                if isinstance(node, dict) and node.get("class_type") == "LoadImage":
+                    node.setdefault("inputs", {})["image"] = load_name
 
     @to_thread
     def generate(self, image: ImageCreation):
         if not image.source_image_bytes:
-            raise RuntimeError("Identity Edit requires a source image attachment")
+            raise RuntimeError(f"{self._log_label} requires a source image attachment")
 
         if self._ui_workflow_template is None:
-            raise RuntimeError("Identity Edit workflow not loaded; call load_pipeline first")
+            raise RuntimeError(f"{self._log_label} workflow not loaded; call load_pipeline first")
 
-        # Instruction only — do not append default quality tags for this model.
+        # Instruction only — do not append default quality tags for edit models.
         instruction = (image.prompt or "").strip()
         if image.nsfw != NsfwLevel.NOT_SPECIFIED:
             instruction = f"{instruction}, {image.nsfw}" if instruction else str(image.nsfw)
+
+        workflow_api = self._apply_prompts_to_workflow(
+            workflow=self._ui_workflow_template,
+            positive_prompt=instruction,
+            negative_prompt="",
+            image=image,
+        )
+        self._validate_before_submit(workflow_api)
 
         # Unique temp name so we can delete only this upload (privacy).
         upload_meta: Optional[dict] = None
@@ -834,22 +1017,15 @@ class ComfyKrea2IdentityEditModel(BaseComfyWorkflowModel):
                 port=self.comfy_port,
             )
             load_name = upload_meta["load_name"]
-
-            workflow_api = self._apply_prompts_to_workflow(
-                workflow=self._ui_workflow_template,
-                positive_prompt=instruction,
-                negative_prompt="",
-                image=image,
-            )
-            if "72" in workflow_api and workflow_api["72"].get("class_type") == "LoadImage":
-                workflow_api["72"]["inputs"]["image"] = load_name
+            self._patch_load_image_nodes(workflow_api, load_name)
 
             gen_start = time.time()
             settings = extract_generation_settings(workflow_api)
             image.generation_settings = settings
             self.log.info(format_generation_log(self.name, instruction, "", settings))
             self.log.info(
-                "Krea2 Identity Edit: instruction=%r size=%sx%s (upload ephemeral)",
+                "%s: instruction=%r size=%sx%s (upload ephemeral)",
+                self._log_label,
                 instruction[:120],
                 image.edit_width,
                 image.edit_height,
@@ -882,12 +1058,12 @@ class ComfyKrea2IdentityEditModel(BaseComfyWorkflowModel):
                     host=self.comfy_host,
                     port=self.comfy_port,
                 )
-                img = Image.open(BytesIO(data))
-                images.append(img.convert("RGB"))
+                images.append(self._decode_output_image(data))
 
             gen_time = time.time() - gen_start
             self.log.info(
-                "Identity Edit completed for instruction: %s in %.2f seconds",
+                "%s completed for instruction: %s in %.2f seconds",
+                self._log_label,
                 instruction,
                 gen_time,
             )
@@ -903,6 +1079,207 @@ class ComfyKrea2IdentityEditModel(BaseComfyWorkflowModel):
                 )
             if image_infos:
                 comfy_client.delete_media_files(image_infos)
+
+
+class _BaseComfyKrea2EditModel(_BaseComfyEditWorkflowModel):
+    """Shared Krea 2 v2.0 edit workflow patching, LoRA safety, and 2 MP cap."""
+
+    def _apply_prompts_to_workflow(
+        self,
+        workflow: dict,
+        positive_prompt: str,
+        negative_prompt: str,
+        image: ImageCreation,
+    ) -> dict:
+        workflow = copy.deepcopy(workflow)
+        validate_krea2_edit_lora_stack(workflow)
+        seed = _resolve_workflow_seed(image)
+
+        # Positive instruction (node 84)
+        if "84" in workflow and workflow["84"].get("class_type") == "Krea2EditGroundedEncode":
+            workflow["84"]["inputs"]["prompt"] = positive_prompt or ""
+
+        # Negative stays empty for Turbo CFG 1 (trained unconditional)
+        if "85" in workflow and workflow["85"].get("class_type") == "Krea2EditGroundedEncode":
+            workflow["85"]["inputs"]["prompt"] = negative_prompt or ""
+
+        if "53" in workflow and workflow["53"].get("class_type") == "KSampler":
+            workflow["53"]["inputs"]["seed"] = seed
+
+        # ref_boost is the preservation dial. Leave denoise and cfg on the
+        # workflow defaults: denoise 1 fills the empty latent, cfg 1 is Turbo.
+        strength = getattr(image, "edit_strength", None)
+        if (
+            strength is not None
+            and "79" in workflow
+            and workflow["79"].get("class_type") == "Krea2EditModelPatch"
+        ):
+            workflow["79"]["inputs"]["ref_boost"] = float(strength)
+
+        # Output resolution (clamped to <= 2 MP for Krea 2 edit training range)
+        if "82" in workflow and workflow["82"].get("class_type") == "EmptySD3LatentImage":
+            w, h = _clamp_krea2_edit_dimensions(image.edit_width, image.edit_height)
+            workflow["82"]["inputs"]["width"] = w
+            workflow["82"]["inputs"]["height"] = h
+
+        apply_standard_latent_size(workflow, image)
+        # Re-enforce the hard <= 2,000,000 pixel cap after explicit output_width/output_height.
+        _enforce_krea2_edit_pixel_cap(workflow)
+        return workflow
+
+    def _validate_before_submit(self, workflow_api: dict) -> None:
+        validate_krea2_edit_lora_stack(workflow_api)
+        verify_workflow_loras_exist(workflow_api, comfy_host=self.comfy_host)
+
+
+class ComfyKrea2IdentityEditModel(_BaseComfyKrea2EditModel):
+    """Krea 2 Identity Edit LoRA — instruction edit with source image.
+
+    Requires custom nodes: comfyui-krea2edit v2.0.0 (Krea2EditModelPatch + GroundedEncode).
+    Turbo path: 8 steps, CFG 1, LoRA v2.0 @ strength 1.0, ref_boost 2.
+    ``ImageCreation.edit_strength``, when set, replaces ref_boost. Halloweenify
+    sets a higher value so every costume keeps more of the original. KSampler
+    denoise stays 1: the latent is empty, and lowering it would not keep the source.
+    """
+
+    _log_label = "Krea2 Identity Edit"
+
+    def __init__(self):
+        super().__init__(
+            name=Models.KREA2_IDENTITY_EDIT,
+            workflow_path=KREA2_IDENTITY_EDIT_WORKFLOW_PATH,
+            default_pos=NO_DEFAULT_POSITIVE,
+            default_neg=NO_DEFAULT_NEGATIVE,
+        )
+
+
+class ComfyKrea2GeneralEditModel(_BaseComfyKrea2EditModel):
+    """Krea 2 General Edit LoRA v2 — objects, scenes, and restyle edits.
+
+    Shares the Krea 2 v2.0 pixel-space Krea2EditModelPatch graph with
+    ComfyKrea2IdentityEditModel, using ``krea2_general_edit_v2.safetensors``
+    at strength 1.0 and workflow default ``ref_boost=1.4``.
+    """
+
+    _log_label = "Krea2 General Edit"
+
+    def __init__(self):
+        super().__init__(
+            name=Models.KREA2_GENERAL_EDIT,
+            workflow_path=KREA2_GENERAL_EDIT_WORKFLOW_PATH,
+            default_pos=NO_DEFAULT_POSITIVE,
+            default_neg=NO_DEFAULT_NEGATIVE,
+        )
+
+
+class ComfyFlux3KleinEditModel(_BaseComfyEditWorkflowModel):
+    """FLUX 3 Image Klein distilled INT8 native image edit (ReferenceMultiLatent).
+
+    16 steps, CFG 1, euler/simple, zeroed negative conditioning, ephemeral upload
+    and privacy cleanup.
+    """
+
+    _log_label = "FLUX 3 Klein Edit"
+
+    def __init__(self):
+        super().__init__(
+            name=Models.FLUX3_KLEIN_EDIT,
+            workflow_path=FLUX3_KLEIN_EDIT_WORKFLOW_PATH,
+            default_pos=NO_DEFAULT_POSITIVE,
+            default_neg=NO_DEFAULT_NEGATIVE,
+        )
+
+    def _apply_prompts_to_workflow(
+        self,
+        workflow: dict,
+        positive_prompt: str,
+        negative_prompt: str,
+        image: ImageCreation,
+    ) -> dict:
+        workflow = copy.deepcopy(workflow)
+        seed = _resolve_workflow_seed(image)
+
+        if "6" in workflow and workflow["6"].get("class_type") == "CLIPTextEncode":
+            workflow["6"]["inputs"]["text"] = positive_prompt or ""
+        else:
+            for node in workflow.values():
+                if isinstance(node, dict) and node.get("class_type") == "CLIPTextEncode":
+                    inputs = node.setdefault("inputs", {})
+                    if not isinstance(inputs.get("text"), list):
+                        inputs["text"] = positive_prompt or ""
+                        break
+
+        if "3" in workflow and workflow["3"].get("class_type") == "KSampler":
+            workflow["3"]["inputs"]["seed"] = seed
+        else:
+            for node in workflow.values():
+                if isinstance(node, dict) and node.get("class_type") == "KSampler":
+                    node.setdefault("inputs", {})["seed"] = seed
+                    break
+
+        apply_standard_latent_size(workflow, image)
+        return workflow
+
+
+class ComfyQwenImage21EditModel(_BaseComfyEditWorkflowModel):
+    """Qwen-Image 2.1 Turbo INT8 native image edit (text / restore / cutout).
+
+    8 steps, CFG 1, euler/simple, TextEncodeQwenImage21 + QwenImage21Cache.
+    Preserves RGBA alpha channel when ComfyUI returns a 4-channel transparent PNG
+    (for native cutouts / background removal), converting opaque images to RGB.
+    """
+
+    _log_label = "Qwen-Image 2.1 Edit"
+
+    def __init__(self):
+        super().__init__(
+            name=Models.QWEN_IMAGE_21_EDIT,
+            workflow_path=QWEN_IMAGE_21_EDIT_WORKFLOW_PATH,
+            default_pos=NO_DEFAULT_POSITIVE,
+            default_neg=NO_DEFAULT_NEGATIVE,
+        )
+
+    def _apply_prompts_to_workflow(
+        self,
+        workflow: dict,
+        positive_prompt: str,
+        negative_prompt: str,
+        image: ImageCreation,
+    ) -> dict:
+        workflow = copy.deepcopy(workflow)
+        for node in workflow.values():
+            if not isinstance(node, dict):
+                continue
+            if node.get("class_type") != "TextEncodeQwenImage21":
+                continue
+            inputs = node.get("inputs")
+            if not isinstance(inputs, dict):
+                inputs = {}
+                node["inputs"] = inputs
+            inputs["prompt"] = positive_prompt or ""
+            inputs["negative_prompt"] = negative_prompt or ""
+
+        sampler = workflow.get("3")
+        if isinstance(sampler, dict) and sampler.get("class_type") == "KSampler":
+            sampler_inputs = sampler.get("inputs")
+            if not isinstance(sampler_inputs, dict):
+                sampler_inputs = {}
+                sampler["inputs"] = sampler_inputs
+            sampler_inputs["seed"] = _resolve_workflow_seed(image)
+        else:
+            for node in workflow.values():
+                if isinstance(node, dict) and node.get("class_type") == "KSampler":
+                    node.setdefault("inputs", {})["seed"] = _resolve_workflow_seed(image)
+                    break
+
+        apply_standard_latent_size(workflow, image)
+        return workflow
+
+    def _decode_output_image(self, data: bytes) -> Image.Image:
+        img = Image.open(BytesIO(data))
+        if _has_non_opaque_alpha(img):
+            return img.convert("RGBA")
+        return img.convert("RGB")
 
 
 # Sampler and LoRA nodes read for weekly stats. Values that are links, or
@@ -928,6 +1305,9 @@ def workflow_path_for(model, *, enhance: bool = False) -> str | None:
         Models.QWEN_IMAGE_21: QWEN_IMAGE_21_WORKFLOW_PATH,
         Models.LUSTIFY: LUSTIFY_KREA2_WORKFLOW_PATH,
         Models.KREA2_IDENTITY_EDIT: KREA2_IDENTITY_EDIT_WORKFLOW_PATH,
+        Models.KREA2_GENERAL_EDIT: KREA2_GENERAL_EDIT_WORKFLOW_PATH,
+        Models.FLUX3_KLEIN_EDIT: FLUX3_KLEIN_EDIT_WORKFLOW_PATH,
+        Models.QWEN_IMAGE_21_EDIT: QWEN_IMAGE_21_EDIT_WORKFLOW_PATH,
     }.get(model)
 
 

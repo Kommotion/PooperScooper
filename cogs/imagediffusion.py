@@ -39,11 +39,16 @@ from cogs.utils.image_models import (
     ComfyQwenImage21Model,
     ComfyLustifyKrea2Model,
     ComfyKrea2IdentityEditModel,
+    ComfyKrea2GeneralEditModel,
+    ComfyFlux3KleinEditModel,
+    ComfyQwenImage21EditModel,
+    is_edit_model,
     sample_facts_for_image,
     _optional_guild_id,
 )
 from cogs.utils.image_model_tips import (
     PICKER_MODELS,
+    get_model_card_style,
     get_model_tips,
     picker_description,
     picker_label,
@@ -295,8 +300,8 @@ def halloweenify_result_files(
 
 
 def release_source_bytes(image: ImageCreation) -> None:
-    """Drop Identity Edit uploads after the result exists. Halloweenify keeps them."""
-    if image.model == Models.KREA2_IDENTITY_EDIT and not image.retain_source:
+    """Drop image-edit uploads after the result exists. Halloweenify keeps them."""
+    if is_edit_model(image.model) and not image.retain_source:
         image.source_image_bytes = None
 
 
@@ -313,7 +318,7 @@ def generation_caption(image: ImageCreation, preview: str, attribution: str | No
         return f"{label} — {who}"
     if image.model == Models.KREA2_IDENTITY_EDIT and image.retain_source:
         return f"**Halloweenify** — {who}"
-    if image.model == Models.KREA2_IDENTITY_EDIT:
+    if is_edit_model(image.model):
         return f"**Edit:** {preview} — `{image.model}` — {who}"
     return f"**{preview} — `{image.model}` — {who}**"
 
@@ -391,6 +396,14 @@ def _record_stats(bot, method_name, *args, **kwargs) -> None:
         log.debug("weekly stats hook %s failed", method_name, exc_info=True)
 
 
+_EDIT_MODEL_STATS_MODE: dict[Models, str] = {
+    Models.KREA2_IDENTITY_EDIT: "identity_edit",
+    Models.KREA2_GENERAL_EDIT: "general_edit",
+    Models.FLUX3_KLEIN_EDIT: "flux3_klein_edit",
+    Models.QWEN_IMAGE_21_EDIT: "qwen_image_21_edit",
+}
+
+
 def _imagegen_stats_kwargs(image, *, seconds, success: bool) -> dict:
     """Counters for one generation. Prompt text is intentionally left out."""
     model = getattr(image, "model", None)
@@ -398,8 +411,8 @@ def _imagegen_stats_kwargs(image, *, seconds, success: bool) -> dict:
     width = getattr(image, "output_width", None)
     height = getattr(image, "output_height", None)
     edit_mode = None
-    if model == Models.KREA2_IDENTITY_EDIT:
-        edit_mode = "identity_edit"
+    if is_edit_model(model):
+        edit_mode = _EDIT_MODEL_STATS_MODE.get(model, "edit")
         if width is None:
             width = getattr(image, "edit_width", None)
         if height is None:
@@ -659,6 +672,25 @@ async def _send_frame_only(interaction, data: bytes, frame_key: str) -> None:
         for item in files:
             item.close()
 
+
+IMAGE_EDIT_MODEL_CHOICES = [
+    app_commands.Choice(
+        name="Krea 2 Identity (people / likeness)",
+        value=Models.KREA2_IDENTITY_EDIT.value,
+    ),
+    app_commands.Choice(
+        name="Krea 2 General (objects / scenes / restyle)",
+        value=Models.KREA2_GENERAL_EDIT.value,
+    ),
+    app_commands.Choice(
+        name="FLUX 3 Klein (fast general edit)",
+        value=Models.FLUX3_KLEIN_EDIT.value,
+    ),
+    app_commands.Choice(
+        name="Qwen-Image 2.1 Turbo (text / restore / cutout)",
+        value=Models.QWEN_IMAGE_21_EDIT.value,
+    ),
+]
 
 HALLOWEENIFY_COSTUME_CHOICES = [
     app_commands.Choice(name="None (frame only)", value="none"),
@@ -1240,10 +1272,11 @@ class PromptDetailButton(ui.LayoutView):
             if not await self._check_cooldown(interaction, consume=False):
                 return
 
-            if self.model == Models.KREA2_IDENTITY_EDIT:
+            if is_edit_model(self.model):
+                edit_label = get_model_card_style(self.model).display_name
                 await _respond_quietly(
                     interaction,
-                    "Option editing isn’t available for Identity Edit. "
+                    f"Option editing isn’t available for {edit_label}. "
                     "Use **Regenerate** for a new seed, or `/imagegen edit` with a new instruction.",
                     ephemeral=True,
                 )
@@ -1266,10 +1299,11 @@ class PromptDetailButton(ui.LayoutView):
         if not await self._check_cooldown(interaction, consume=True):
             return
 
-        if self.model == Models.KREA2_IDENTITY_EDIT:
+        if is_edit_model(self.model):
+            edit_label = get_model_card_style(self.model).display_name
             await _respond_quietly(
                 interaction,
-                "Option editing isn’t available for Identity Edit. "
+                f"Option editing isn’t available for {edit_label}. "
                 "Use **Regenerate** for a new seed, or `/imagegen edit` with a new instruction.",
                 ephemeral=True,
             )
@@ -1317,7 +1351,7 @@ class PromptDetailButton(ui.LayoutView):
             if not await self._check_cooldown(interaction, consume=False):
                 return
 
-            if self.model == Models.KREA2_IDENTITY_EDIT and not self.source_image_bytes:
+            if is_edit_model(self.model) and not self.source_image_bytes:
                 again = (
                     "`/halloweenify`"
                     if self.retain_source
@@ -1348,7 +1382,7 @@ class PromptDetailButton(ui.LayoutView):
         if not await self._check_cooldown(interaction, consume=True):
             return
 
-        if self.model == Models.KREA2_IDENTITY_EDIT and not self.source_image_bytes:
+        if is_edit_model(self.model) and not self.source_image_bytes:
             again = (
                 "`/halloweenify`"
                 if self.retain_source
@@ -1472,9 +1506,12 @@ class ImageDiffusion(Cog):
             Models.QWEN_IMAGE_21,
             Models.LUSTIFY,
             Models.KREA2_IDENTITY_EDIT,
+            Models.KREA2_GENERAL_EDIT,
+            Models.FLUX3_KLEIN_EDIT,
+            Models.QWEN_IMAGE_21_EDIT,
         ]
 
-        # Map front-end choices to ComfyUI workflows. Generate order, then Identity Edit.
+        # Map front-end choices to ComfyUI workflows. Generate order, then Edit models.
         self.models = {
             Models.ANIME_WAI_ILLUSTRIOUS: ComfyWaiIllustriousModel(),
             Models.ANIMA_AESTHETIC: ComfyAnimaAestheticModel(),
@@ -1486,6 +1523,9 @@ class ImageDiffusion(Cog):
             Models.QWEN_IMAGE_21: ComfyQwenImage21Model(),
             Models.LUSTIFY: ComfyLustifyKrea2Model(),
             Models.KREA2_IDENTITY_EDIT: ComfyKrea2IdentityEditModel(),
+            Models.KREA2_GENERAL_EDIT: ComfyKrea2GeneralEditModel(),
+            Models.FLUX3_KLEIN_EDIT: ComfyFlux3KleinEditModel(),
+            Models.QWEN_IMAGE_21_EDIT: ComfyQwenImage21EditModel(),
         }
 
         self.comfy_ready = asyncio.Event()
@@ -1606,18 +1646,21 @@ class ImageDiffusion(Cog):
 
     @imagegen_group.command(
         name="edit",
-        description="Edit an image with an instruction (Krea 2 Identity Edit LoRA).",
+        description="Edit an image with an instruction.",
     )
     @app_commands.describe(
         image="Source image to edit (attach a PNG/JPG).",
         instruction="Plain-English edit instruction, e.g. 'Change her jacket to red leather'.",
+        model="(Optional) Edit model to use (default: Krea 2 Identity).",
     )
+    @app_commands.choices(model=IMAGE_EDIT_MODEL_CHOICES)
     @app_commands.guild_only()
     async def edit_image(
         self,
         interaction: discord.Interaction,
         image: discord.Attachment,
         instruction: str,
+        model: str = Models.KREA2_IDENTITY_EDIT.value,
     ) -> None:
         if not self._is_allowed_channel(interaction.guild_id, interaction.channel_id):
             await interaction.response.send_message(
@@ -1628,6 +1671,20 @@ class ImageDiffusion(Cog):
         if not instruction or not instruction.strip():
             await interaction.response.send_message(
                 "Please provide an edit instruction.", ephemeral=True
+            )
+            return
+
+        try:
+            model_enum = model if isinstance(model, Models) else Models(model)
+        except ValueError:
+            await interaction.response.send_message(
+                "Invalid edit model selection.", ephemeral=True
+            )
+            return
+
+        if not is_edit_model(model_enum):
+            await interaction.response.send_message(
+                "Invalid edit model selection.", ephemeral=True
             )
             return
 
@@ -1642,20 +1699,24 @@ class ImageDiffusion(Cog):
             source,
             interaction,
             instruction.strip(),
+            model=model_enum,
         )
         edit_w = image_entry.edit_width
         edit_h = image_entry.edit_height
+        edit_label = get_model_card_style(model_enum).display_name
 
         if await self.enqueue_image(
             image_entry,
             interaction,
             queued_message=(
-                f"Queued Identity Edit ({edit_w}×{edit_h}). "
+                f"Queued {edit_label} ({edit_w}×{edit_h}). "
                 f"Instruction: {_preview_prompt(instruction, 80)}"
             ),
         ):
             log.info(
-                "Queued Identity Edit from user=%s size=%sx%s instruction=%r",
+                "Queued %s (%s) from user=%s size=%sx%s instruction=%r",
+                edit_label,
+                model_enum.value,
                 interaction.user.id,
                 edit_w,
                 edit_h,
@@ -1970,7 +2031,7 @@ class ImageDiffusion(Cog):
         if not images:
             raise RuntimeError("ComfyUI returned no image")
         img = images[0]
-        save_image = img if getattr(img, "mode", "RGB") == "RGB" else img.convert("RGB")
+        save_image = img if getattr(img, "mode", "RGB") in {"RGB", "RGBA"} else img.convert("RGB")
         buffer = BytesIO()
         try:
             save_image.save(buffer, format="PNG")

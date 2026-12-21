@@ -354,26 +354,30 @@ def build_identity_edit_creation(
     interaction,
     prompt: str,
     *,
+    model: Models = Models.KREA2_IDENTITY_EDIT,
     caption_label: str = "",
     retain_source: bool = False,
     preset: str = "",
     details: str = "",
     edit_strength: float | None = None,
 ) -> ImageCreation:
-    """Build a Krea 2 Identity Edit ``ImageCreation``.
+    """Build an image-edit ``ImageCreation`` (defaults to Krea 2 Identity Edit).
 
-    ``caption_label`` is the public caption prefix, for example
-    ``**Halloweenify** (Vampire)``. ``preset`` and ``details`` are shown on
-    the prompt-details button. ``retain_source`` keeps the bytes so Regenerate
-    can run again. ``edit_strength``, when set, is the conservative ref_boost
-    the workflow should use so the edit keeps more of the source.
+    ``model`` defaults to ``Models.KREA2_IDENTITY_EDIT`` so ``/halloweenify``
+    and existing callers stay backwards compatible. ``caption_label`` is the
+    public caption prefix, for example ``**Halloweenify** (Vampire)``.
+    ``preset`` and ``details`` are shown on the prompt-details button.
+    ``retain_source`` keeps the bytes so Regenerate can run again.
+    ``edit_strength``, when set, is the conservative ref_boost the workflow
+    should use so the edit keeps more of the source.
     """
     data, filename, width, height = source
     if not data:
         raise ValueError("identity edit requires source image bytes")
+    resolved_model = model if isinstance(model, Models) else Models(model)
     return ImageCreation(
         prompt,
-        Models.KREA2_IDENTITY_EDIT,
+        resolved_model,
         interaction=interaction,
         negative_prompt="",
         use_default_negative=False,

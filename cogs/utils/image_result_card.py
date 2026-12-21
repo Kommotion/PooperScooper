@@ -16,7 +16,7 @@ from cogs.utils.image_model_tips import (
     get_model_card_style,
     is_tag_style_model,
 )
-from cogs.utils.image_models import Models
+from cogs.utils.image_models import Models, is_edit_model
 
 PROMPT_CARD_PREVIEW_CHARS = 300
 DISCORD_V2_MAX_COMPONENTS = 40
@@ -325,7 +325,7 @@ def format_card_header(image, attribution: str | None = None) -> str:
     if _hides_prompt_quote(image):
         lead = f"**Halloweenify** — {requester}" if requester else "**Halloweenify**"
         return f"-# {lead} · {chip}"
-    if model == Models.KREA2_IDENTITY_EDIT:
+    if is_edit_model(model):
         lead = f"**Edit** — {requester}" if requester else "**Edit**"
         return f"-# {lead} · {chip}"
     return f"-# {requester} · {chip}" if requester else f"-# {chip}"

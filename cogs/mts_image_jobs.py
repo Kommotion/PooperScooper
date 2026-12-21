@@ -35,7 +35,7 @@ from discord.ext.commands import Cog
 
 from cogs.imagediffusion import post_generation_result
 from cogs.utils.config import MtsImageJobsConfig, load_config
-from cogs.utils.image_models import ImageCreation, Models
+from cogs.utils.image_models import EDIT_MODELS, ImageCreation, Models, is_edit_model
 
 log = logging.getLogger(__name__)
 
@@ -68,8 +68,9 @@ _IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".gif"})
 _GENERATE_KEYS = frozenset({"type", "prompts", "model", "width", "height", "title", "caption", "channel_id"})
 _UPLOAD_KEYS = frozenset({"type", "images", "title", "caption", "channel_id"})
 _GENERATE_MODEL_VALUES = frozenset(
-    member.value for member in Models if member is not Models.KREA2_IDENTITY_EDIT
+    member.value for member in Models if not is_edit_model(member)
 )
+_EDIT_MODEL_VALUES = frozenset(member.value for member in EDIT_MODELS)
 
 NO_MENTIONS = discord.AllowedMentions.none()
 # Plain text in the mention slot of an /imagegen-style generate post.
@@ -184,6 +185,8 @@ def parse_generate_model(value: object) -> Models:
     token = value.strip()
     if token == Models.KREA2_IDENTITY_EDIT.value:
         raise JobError("schema: identity-edit needs a source image and cannot be a generate model")
+    if token in _EDIT_MODEL_VALUES:
+        raise JobError(f"schema: edit model {token} needs a source image and cannot be a generate model")
     if token not in _GENERATE_MODEL_VALUES:
         raise JobError(f"schema: unknown model: {token}")
     return Models(token)
