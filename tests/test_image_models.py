@@ -47,6 +47,9 @@ _GENERATE_VALUES = (
     Models.ANIME_WAI_ILLUSTRIOUS,
     Models.ANIMA_AESTHETIC,
     Models.ONE_OBSESSION_ILLUSTRIOUS,
+    Models.MOSS_IMAGE_SFT,
+    Models.ANIMA_GEM_29B_V2,
+    Models.ANIMA_29B_P1_TURBO11,
     Models.KREA2_TURBO,
     Models.FLUX3_KLEIN_INT8,
     Models.REDCRAFT,
@@ -372,7 +375,7 @@ def test_generate_choices_and_pref_view_list_anime_then_realism():
     labels = [option.label for option in options]
     assert labels == list(_GENERATE_LABELS)
     assert [option.value for option in options] == list(_GENERATE_VALUES)
-    last_anime = labels.index(picker_label(Models.ONE_OBSESSION_ILLUSTRIOUS))
+    last_anime = labels.index(picker_label(Models.ANIMA_29B_P1_TURBO11))
     assert labels[last_anime + 1:last_anime + 6] == [
         picker_label(Models.KREA2_TURBO),
         picker_label(Models.FLUX3_KLEIN_INT8),

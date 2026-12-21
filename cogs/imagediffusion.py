@@ -33,6 +33,9 @@ from cogs.utils.image_models import (
     ComfyAnimaAestheticModel,
     ComfyOneObsessionIllustriousModel,
     ComfyOneObsessionAnimaModel,
+    ComfyMossImageSftModel,
+    ComfyAnimaGem29BV2Model,
+    ComfyAnima29BP1Turbo11Model,
     ComfyKrea2TurboModel,
     ComfyFlux3KleinInt8Model,
     ComfyRedCraftModel,
@@ -42,6 +45,7 @@ from cogs.utils.image_models import (
     ComfyKrea2GeneralEditModel,
     ComfyFlux3KleinEditModel,
     ComfyQwenImage21EditModel,
+    ComfyAnimaRefAdapterV2EditModel,
     is_edit_model,
     sample_facts_for_image,
     _optional_guild_id,
@@ -402,6 +406,7 @@ _EDIT_MODEL_STATS_MODE: dict[Models, str] = {
     Models.KREA2_GENERAL_EDIT: "general_edit",
     Models.FLUX3_KLEIN_EDIT: "flux3_klein_edit",
     Models.QWEN_IMAGE_21_EDIT: "qwen_image_21_edit",
+    Models.ANIMA_REF_ADAPTER_V2_EDIT: "anima_ref_adapter_v2_edit",
 }
 
 
@@ -690,6 +695,10 @@ IMAGE_EDIT_MODEL_CHOICES = [
     app_commands.Choice(
         name="Qwen-Image 2.1 Turbo (text / restore / cutout)",
         value=Models.QWEN_IMAGE_21_EDIT.value,
+    ),
+    app_commands.Choice(
+        name="Anima Ref Adapter v2 (anime character restage)",
+        value=Models.ANIMA_REF_ADAPTER_V2_EDIT.value,
     ),
 ]
 
@@ -1501,6 +1510,9 @@ class ImageDiffusion(Cog):
             Models.ANIMA_AESTHETIC,
             Models.ONE_OBSESSION_ILLUSTRIOUS,
             Models.ONE_OBSESSION_ANIMA,
+            Models.MOSS_IMAGE_SFT,
+            Models.ANIMA_GEM_29B_V2,
+            Models.ANIMA_29B_P1_TURBO11,
             Models.KREA2_TURBO,
             Models.FLUX3_KLEIN_INT8,
             Models.REDCRAFT,
@@ -1510,6 +1522,7 @@ class ImageDiffusion(Cog):
             Models.KREA2_GENERAL_EDIT,
             Models.FLUX3_KLEIN_EDIT,
             Models.QWEN_IMAGE_21_EDIT,
+            Models.ANIMA_REF_ADAPTER_V2_EDIT,
         ]
 
         # Map front-end choices to ComfyUI workflows. Generate order, then Edit models.
@@ -1518,6 +1531,9 @@ class ImageDiffusion(Cog):
             Models.ANIMA_AESTHETIC: ComfyAnimaAestheticModel(),
             Models.ONE_OBSESSION_ILLUSTRIOUS: ComfyOneObsessionIllustriousModel(),
             Models.ONE_OBSESSION_ANIMA: ComfyOneObsessionAnimaModel(),
+            Models.MOSS_IMAGE_SFT: ComfyMossImageSftModel(),
+            Models.ANIMA_GEM_29B_V2: ComfyAnimaGem29BV2Model(),
+            Models.ANIMA_29B_P1_TURBO11: ComfyAnima29BP1Turbo11Model(),
             Models.KREA2_TURBO: ComfyKrea2TurboModel(),
             Models.FLUX3_KLEIN_INT8: ComfyFlux3KleinInt8Model(),
             Models.REDCRAFT: ComfyRedCraftModel(),
@@ -1527,6 +1543,7 @@ class ImageDiffusion(Cog):
             Models.KREA2_GENERAL_EDIT: ComfyKrea2GeneralEditModel(),
             Models.FLUX3_KLEIN_EDIT: ComfyFlux3KleinEditModel(),
             Models.QWEN_IMAGE_21_EDIT: ComfyQwenImage21EditModel(),
+            Models.ANIMA_REF_ADAPTER_V2_EDIT: ComfyAnimaRefAdapterV2EditModel(),
         }
 
         self.comfy_ready = asyncio.Event()

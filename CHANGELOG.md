@@ -9,6 +9,8 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14‚Ä
 **PooperScooper v2.10.1 üê∂üí©**
 
 ### Changes
+- /imagegen generate adds MOSS-Image SFT (plain-English prompts, detailed backgrounds and text), Anima-Gem-2.9B v2 (pure 2D Pixiv-style anime, tags + natural language) and Anima-2.9B Turbo 1.1 (fast 8-step anime, tags + natural language).
+- /imagegen edit adds Anima Ref Adapter v2 for restaging anime characters from a reference image while keeping the pure 2D anime style.
 - /imagegen edit now has a required model picker (before instruction) with Krea 2 General listed first, choosing between four edit models:
   - Krea 2 General V2 (objects, scenes, outfits, restyles ‚Äî powered by Krea 2 Efficient Edit for faster local edits that keep untouched pixels steady)
   - Krea 2 Identity (people & likeness)
@@ -16,6 +18,7 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14‚Ä
   - Qwen-Image 2.1 Turbo (text edits, restorations, and native transparent PNG cutouts)
 
 ### Background
+- Added new ComfyUI anime weights and the ComfyUI-Anima-Ref-Adapter node; MOSS-Image SFT uses the OPD Fast-12 LoRA (12 steps) for speed. Existing models unchanged.
 - Added a hard <= 2 MP output cap and LoRA-stacking safety guard on Krea 2 edit workflows (never stacking Identity + General V2 at 1.0), plus graceful missing-LoRA checks.
 - Preserved the RGBA alpha channel on Qwen-Image 2.1 Turbo edit outputs for transparent cutouts, with ephemeral upload/output cleanup across all edit models.
 - Upgraded local ComfyUI to v0.49.3 and bench-tested comfyui-krea2-efficient-edit and comfyui-krea2edit-advanced in staging.

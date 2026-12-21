@@ -191,6 +191,7 @@ def test_edit_models_enum_helpers_and_workflow_paths():
         Models.KREA2_GENERAL_EDIT,
         Models.FLUX3_KLEIN_EDIT,
         Models.QWEN_IMAGE_21_EDIT,
+        Models.ANIMA_REF_ADAPTER_V2_EDIT,
     })
     for model in EDIT_MODELS:
         assert is_edit_model(model) is True
@@ -675,6 +676,7 @@ def test_imagegen_edit_choices_default_backcompat_and_privacy_cleanup():
         ("Krea 2 Identity (people / likeness)", Models.KREA2_IDENTITY_EDIT.value),
         ("FLUX 3 Klein (fast general edit)", Models.FLUX3_KLEIN_EDIT.value),
         ("Qwen-Image 2.1 Turbo (text / restore / cutout)", Models.QWEN_IMAGE_21_EDIT.value),
+        ("Anima Ref Adapter v2 (anime character restage)", Models.ANIMA_REF_ADAPTER_V2_EDIT.value),
     ]
     assert [(c.name, c.value) for c in IMAGE_EDIT_MODEL_CHOICES] == [
         (c.name, c.value) for c in model_param.choices

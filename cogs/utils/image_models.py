@@ -27,6 +27,9 @@ WAI_ILLUSTRIOUS_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\WAI-ILLUS
 ANIMA_AESTHETIC_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\ANIMA_AESTHETIC_API.json"
 ONE_OBSESSION_ILLUSTRIOUS_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\ONE_OBSESSION_ILLUSTRIOUS_API.json"
 ONE_OBSESSION_ANIMA_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\ONE_OBSESSION_ANIMA_API.json"
+MOSS_IMAGE_SFT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\MOSS_IMAGE_SFT_API.json"
+ANIMA_GEM_29B_V2_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\ANIMA_GEM_29B_V2_API.json"
+ANIMA_29B_P1_TURBO11_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\ANIMA_29B_P1_TURBO11_API.json"
 KREA2_TURBO_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KREA2_TURBO_INT8_API.json"
 KREA2_TURBO_ENHANCE_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KREA2_TURBO_INT8_API_ENHANCE.json"
 REDCRAFT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\REDCRAFT_KREA2_API.json"
@@ -35,6 +38,7 @@ KREA2_IDENTITY_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KREA2
 KREA2_GENERAL_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KREA2_GENERAL_EDIT_API.json"
 FLUX3_KLEIN_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\FLUX3_KLEIN_EDIT_API.json"
 QWEN_IMAGE_21_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\QWEN_IMAGE_21_EDIT_API.json"
+ANIMA_REF_ADAPTER_V2_EDIT_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\ANIMA_REF_ADAPTER_V2_EDIT_API.json"
 KLEIN_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\KLEIN_API.json"
 QWEN_IMAGE_21_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\QWEN_IMAGE_21_TURBO_INT8_API.json"
 LUSTIFY_KREA2_WORKFLOW_PATH = r".\ComfyUI_New\user\default\workflows\LUSTIFY_KREA2_API.json"
@@ -78,6 +82,20 @@ ONE_OBSESSION_ANIMA_NEGATIVE = "worst quality, low quality, score_1, score_2, sc
 # One Obsession Illustrious (SDXL).
 ONE_OBSESSION_ILLUSTRIOUS_POSITIVE = "masterpiece, best quality, amazing quality,"
 ONE_OBSESSION_ILLUSTRIOUS_NEGATIVE = "worst quality, bad hands, bad quality, bad anatomy, jpeg artifacts, signature, watermark,"
+# Anima-Gem-2.9B v2: pure 2D Pixiv style, hybrid tags + natural language; avoid score_ tags.
+ANIMA_GEM_29B_V2_POSITIVE = "masterpiece, best quality,"
+ANIMA_GEM_29B_V2_NEGATIVE = (
+    "worst quality, low quality, blurry, jpeg artifacts, watermark, signature, text, "
+    "3d, cgi, 2.5d, semi-realistic, photorealistic, plastic skin, bad anatomy, bad hands, "
+    "extra fingers, fused fingers, missing fingers, mutated hands, deformed eyes"
+)
+# Anima-2.9B-P1-Turbo1.1: fast 8-step distilled at CFG 1 (negatives ignored).
+ANIMA_29B_P1_TURBO11_POSITIVE = "masterpiece, best quality,"
+# Anima-Ref-Adapter v2 edit: trained with tag prompts; fixed negative prompt.
+ANIMA_REF_ADAPTER_V2_EDIT_POSITIVE_PREFIX = "masterpiece, best quality, safe,"
+ANIMA_REF_ADAPTER_V2_EDIT_NEGATIVE = (
+    "worst quality, low quality, artist name, blurry, jpeg artifacts, chromatic aberration"
+)
 
 NO_DEFAULT_POSITIVE = ""
 NO_DEFAULT_NEGATIVE = ""
@@ -113,6 +131,9 @@ class Models(StrEnum):
     ANIMA_AESTHETIC = "anima_aesthetic"
     ONE_OBSESSION_ILLUSTRIOUS = "one_obsession_illustrious"
     ONE_OBSESSION_ANIMA = "one_obsession_anima"
+    MOSS_IMAGE_SFT = "moss_image_sft"
+    ANIMA_GEM_29B_V2 = "anima_gem_29b_v2"
+    ANIMA_29B_P1_TURBO11 = "anima_29b_p1_turbo11"
     KREA2_TURBO = "krea2_turbo"
     FLUX3_KLEIN_INT8 = "flux3_klein_int8"
     REDCRAFT = "redcraft"
@@ -122,6 +143,7 @@ class Models(StrEnum):
     KREA2_GENERAL_EDIT = "krea2_general_edit"
     FLUX3_KLEIN_EDIT = "flux3_klein_edit"
     QWEN_IMAGE_21_EDIT = "qwen_image_21_edit"
+    ANIMA_REF_ADAPTER_V2_EDIT = "anima_ref_adapter_v2_edit"
 
     @classmethod
     def _missing_(cls, value):
@@ -147,6 +169,7 @@ EDIT_MODELS: frozenset[Models] = frozenset({
     Models.KREA2_GENERAL_EDIT,
     Models.FLUX3_KLEIN_EDIT,
     Models.QWEN_IMAGE_21_EDIT,
+    Models.ANIMA_REF_ADAPTER_V2_EDIT,
 })
 
 
@@ -535,6 +558,66 @@ class ComfyOneObsessionAnimaModel(BaseComfyWorkflowModel):
             workflow_path=ONE_OBSESSION_ANIMA_WORKFLOW_PATH,
             default_pos=ONE_OBSESSION_ANIMA_POSITIVE,
             default_neg=ONE_OBSESSION_ANIMA_NEGATIVE,
+        )
+
+
+class ComfyMossImageSftModel(BaseComfyWorkflowModel):
+    """MOSS-Image SFT INT8 + OPD Fast-12 LoRA (12 steps, CFG 1, euler/normal).
+
+    Plain-English prompts (empty default positive/negative); great for detailed
+    backgrounds, scenes, and quoted text. KSampler is node 4 in the workflow.
+    """
+
+    def __init__(self):
+        super().__init__(
+            name=Models.MOSS_IMAGE_SFT,
+            workflow_path=MOSS_IMAGE_SFT_WORKFLOW_PATH,
+            default_pos=NO_DEFAULT_POSITIVE,
+            default_neg=NO_DEFAULT_NEGATIVE,
+        )
+
+    def _apply_prompts_to_workflow(
+        self,
+        workflow: dict,
+        positive_prompt: str,
+        negative_prompt: str,
+        image: ImageCreation,
+    ) -> dict:
+        workflow = super()._apply_prompts_to_workflow(
+            workflow, positive_prompt, negative_prompt, image
+        )
+        if "4" in workflow and workflow["4"].get("class_type") == "KSampler":
+            workflow["4"]["inputs"]["seed"] = _resolve_workflow_seed(image)
+        return workflow
+
+
+class ComfyAnimaGem29BV2Model(BaseComfyWorkflowModel):
+    """Anima-Gem-2.9B v2 — pure 2D Pixiv-style anime (30 steps, CFG 4, er_sde/simple).
+
+    Hybrid Danbooru tags + natural language sentences; no score_ tags.
+    """
+
+    def __init__(self):
+        super().__init__(
+            name=Models.ANIMA_GEM_29B_V2,
+            workflow_path=ANIMA_GEM_29B_V2_WORKFLOW_PATH,
+            default_pos=ANIMA_GEM_29B_V2_POSITIVE,
+            default_neg=ANIMA_GEM_29B_V2_NEGATIVE,
+        )
+
+
+class ComfyAnima29BP1Turbo11Model(BaseComfyWorkflowModel):
+    """Anima-2.9B-P1-Turbo1.1 INT8 — fast 8-step anime (CFG 1, euler/sgm_uniform).
+
+    Hybrid Danbooru tags + natural language sentences; CFG 1 ignores negatives.
+    """
+
+    def __init__(self):
+        super().__init__(
+            name=Models.ANIMA_29B_P1_TURBO11,
+            workflow_path=ANIMA_29B_P1_TURBO11_WORKFLOW_PATH,
+            default_pos=ANIMA_29B_P1_TURBO11_POSITIVE,
+            default_neg=NO_DEFAULT_NEGATIVE,
         )
 
 
@@ -1330,6 +1413,67 @@ class ComfyQwenImage21EditModel(_BaseComfyEditWorkflowModel):
         return img.convert("RGB")
 
 
+class ComfyAnimaRefAdapterV2EditModel(_BaseComfyEditWorkflowModel):
+    """Anima-Ref-Adapter v2 (r64) character restage edit on Anima base v1.0 + turbo LoRA.
+
+    10 steps, CFG 1.0, er_sde/simple, fixed 832x1216 portrait output (workflow default).
+    Treats the user's instruction as the scene prompt and prepends quality tags unless
+    already prefixed with ``masterpiece``. Uses LoadImage node 72 with ephemeral cleanup.
+    """
+
+    _log_label = "Anima Ref Adapter v2 Edit"
+
+    def __init__(self):
+        super().__init__(
+            name=Models.ANIMA_REF_ADAPTER_V2_EDIT,
+            workflow_path=ANIMA_REF_ADAPTER_V2_EDIT_WORKFLOW_PATH,
+            default_pos=ANIMA_REF_ADAPTER_V2_EDIT_POSITIVE_PREFIX,
+            default_neg=ANIMA_REF_ADAPTER_V2_EDIT_NEGATIVE,
+        )
+
+    def _apply_prompts_to_workflow(
+        self,
+        workflow: dict,
+        positive_prompt: str,
+        negative_prompt: str,
+        image: ImageCreation,
+    ) -> dict:
+        workflow = copy.deepcopy(workflow)
+        seed = _resolve_workflow_seed(image)
+
+        scene_prompt = (positive_prompt or "").strip()
+        if not scene_prompt:
+            full_positive = ANIMA_REF_ADAPTER_V2_EDIT_POSITIVE_PREFIX
+        elif scene_prompt.lower().startswith("masterpiece"):
+            full_positive = scene_prompt
+        else:
+            full_positive = f"{ANIMA_REF_ADAPTER_V2_EDIT_POSITIVE_PREFIX} {scene_prompt}"
+
+        if "6" in workflow and workflow["6"].get("class_type") == "CLIPTextEncode":
+            workflow["6"]["inputs"]["text"] = full_positive
+        else:
+            for node in workflow.values():
+                if isinstance(node, dict) and node.get("class_type") == "CLIPTextEncode":
+                    inputs = node.setdefault("inputs", {})
+                    if not isinstance(inputs.get("text"), list):
+                        inputs["text"] = full_positive
+                        break
+
+        if "7" in workflow and workflow["7"].get("class_type") == "CLIPTextEncode":
+            workflow["7"]["inputs"]["text"] = ANIMA_REF_ADAPTER_V2_EDIT_NEGATIVE
+
+        if "3" in workflow and workflow["3"].get("class_type") == "KSampler":
+            workflow["3"]["inputs"]["seed"] = seed
+        else:
+            for node in workflow.values():
+                if isinstance(node, dict) and node.get("class_type") == "KSampler":
+                    node.setdefault("inputs", {})["seed"] = seed
+                    break
+
+        apply_standard_latent_size(workflow, image)
+        return workflow
+
+
 # Sampler and LoRA nodes read for weekly stats. Values that are links, or
 # that disagree across nodes, are left unknown instead of guessed.
 _PRIMARY_SAMPLER_TYPES = frozenset({"KSampler", "KSamplerAdvanced", "Krea2EfficientEdit"})
@@ -1349,6 +1493,9 @@ def workflow_path_for(model, *, enhance: bool = False) -> str | None:
         Models.ANIMA_AESTHETIC: ANIMA_AESTHETIC_WORKFLOW_PATH,
         Models.ONE_OBSESSION_ILLUSTRIOUS: ONE_OBSESSION_ILLUSTRIOUS_WORKFLOW_PATH,
         Models.ONE_OBSESSION_ANIMA: ONE_OBSESSION_ANIMA_WORKFLOW_PATH,
+        Models.MOSS_IMAGE_SFT: MOSS_IMAGE_SFT_WORKFLOW_PATH,
+        Models.ANIMA_GEM_29B_V2: ANIMA_GEM_29B_V2_WORKFLOW_PATH,
+        Models.ANIMA_29B_P1_TURBO11: ANIMA_29B_P1_TURBO11_WORKFLOW_PATH,
         Models.FLUX3_KLEIN_INT8: KLEIN_WORKFLOW_PATH,
         Models.QWEN_IMAGE_21: QWEN_IMAGE_21_WORKFLOW_PATH,
         Models.LUSTIFY: LUSTIFY_KREA2_WORKFLOW_PATH,
@@ -1356,6 +1503,7 @@ def workflow_path_for(model, *, enhance: bool = False) -> str | None:
         Models.KREA2_GENERAL_EDIT: KREA2_GENERAL_EDIT_WORKFLOW_PATH,
         Models.FLUX3_KLEIN_EDIT: FLUX3_KLEIN_EDIT_WORKFLOW_PATH,
         Models.QWEN_IMAGE_21_EDIT: QWEN_IMAGE_21_EDIT_WORKFLOW_PATH,
+        Models.ANIMA_REF_ADAPTER_V2_EDIT: ANIMA_REF_ADAPTER_V2_EDIT_WORKFLOW_PATH,
     }.get(model)
 
 

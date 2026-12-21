@@ -27,6 +27,9 @@ MODEL_STYLE: dict[Models, str] = {
     Models.ANIME_WAI_ILLUSTRIOUS: TAGS,
     Models.ANIMA_AESTHETIC: PLAIN,
     Models.ONE_OBSESSION_ILLUSTRIOUS: TAGS,
+    Models.MOSS_IMAGE_SFT: PLAIN,
+    Models.ANIMA_GEM_29B_V2: PLAIN,
+    Models.ANIMA_29B_P1_TURBO11: PLAIN,
     Models.KREA2_TURBO: PLAIN,
     Models.FLUX3_KLEIN_INT8: PLAIN,
     Models.REDCRAFT: PLAIN,
@@ -36,6 +39,7 @@ MODEL_STYLE: dict[Models, str] = {
     Models.KREA2_GENERAL_EDIT: PLAIN,
     Models.FLUX3_KLEIN_EDIT: PLAIN,
     Models.QWEN_IMAGE_21_EDIT: PLAIN,
+    Models.ANIMA_REF_ADAPTER_V2_EDIT: PLAIN,
 }
 
 MODEL_CARD_STYLES: dict[Models, ModelCardStyle] = {
@@ -62,6 +66,24 @@ MODEL_CARD_STYLES: dict[Models, ModelCardStyle] = {
         emoji="🟡",
         display_name="One Obsession Illustrious",
         short_name="OneObsession",
+    ),
+    Models.MOSS_IMAGE_SFT: ModelCardStyle(
+        accent_color=0x27AE60,
+        emoji="🟢",
+        display_name="MOSS-Image SFT",
+        short_name="MOSS",
+    ),
+    Models.ANIMA_GEM_29B_V2: ModelCardStyle(
+        accent_color=0xAB47BC,
+        emoji="🟣",
+        display_name="Anima-Gem-2.9B v2",
+        short_name="Anima-Gem v2",
+    ),
+    Models.ANIMA_29B_P1_TURBO11: ModelCardStyle(
+        accent_color=0xFFB300,
+        emoji="🟡",
+        display_name="Anima-2.9B Turbo 1.1",
+        short_name="Anima Turbo 1.1",
     ),
     Models.KREA2_TURBO: ModelCardStyle(
         accent_color=0x2ECC71,
@@ -117,6 +139,12 @@ MODEL_CARD_STYLES: dict[Models, ModelCardStyle] = {
         display_name="Qwen-Image 2.1 Edit",
         short_name="Qwen 2.1 Edit",
     ),
+    Models.ANIMA_REF_ADAPTER_V2_EDIT: ModelCardStyle(
+        accent_color=0x8E24AA,
+        emoji="🟣",
+        display_name="Anima Ref Adapter v2",
+        short_name="Anima Ref v2",
+    ),
 }
 
 DEFAULT_MODEL_CARD_STYLE = ModelCardStyle(
@@ -148,6 +176,21 @@ PICKER_MODELS: list[tuple[Models, str, str]] = [
         Models.ONE_OBSESSION_ILLUSTRIOUS,
         "[Anime][NSFW] One Obsession Illustrious",
         "One Obsession v24 Illustrious",
+    ),
+    (
+        Models.MOSS_IMAGE_SFT,
+        "[Anime] MOSS-Image SFT",
+        "Plain-English anime prompts; detailed backgrounds & text (12 steps)",
+    ),
+    (
+        Models.ANIMA_GEM_29B_V2,
+        "[Anime] Anima-Gem-2.9B v2 (tags + English)",
+        "Pure 2D Pixiv anime; hybrid tags + natural language (30 steps)",
+    ),
+    (
+        Models.ANIMA_29B_P1_TURBO11,
+        "[Anime] Anima-2.9B Turbo 1.1 (fast, tags + English)",
+        "Fast 8-step anime; hybrid tags + natural language",
     ),
     (
         Models.KREA2_TURBO,
@@ -224,6 +267,33 @@ MODEL_TIPS: dict[str, str] = {
         "• Negative prompts work (CFG 3.5) to steer away from styles or clutter you don't want.\n"
         "**Example:**\n"
         "> A lone witch reading by candlelight in a cozy wooden attic, soft pastel glow, rain on the window"
+    ),
+    Models.MOSS_IMAGE_SFT.value: (
+        "**Prompt Tips for MOSS-Image SFT**\n"
+        "Write **plain English sentences** — no tag soup needed! Great for detailed backgrounds, scenes, and **text in quotes**.\n"
+        "• Describe the scene, lighting, composition, and mood naturally; put visible text in `\"quotes\"`.\n"
+        "• Runs the 12-step Fast-12 path at CFG 1, so negative prompts are ignored — state what you want positively.\n"
+        "• No default quality tags are added, so specify the art style you want (e.g. anime illustration).\n"
+        "**Example:**\n"
+        "> Anime-style illustration of a girl with short silver hair and a blue scarf on a rainy neon street at night, holding a clear umbrella beside a glowing pink sign reading \"OPEN\""
+    ),
+    Models.ANIMA_GEM_29B_V2.value: (
+        "**Prompt Tips for Anima-Gem-2.9B v2**\n"
+        "Pure 2D Pixiv-style anime using **hybrid prompts** — tags plus natural language!\n"
+        "• Lead with lowercase Danbooru-style tags using **spaces** (not underscores), like `1girl`, `silver hair`, `blue scarf`.\n"
+        "• Follow with 1–2 natural-language sentences for pose, lighting, and background.\n"
+        "• `@artist` tags are supported; skip `score_` tags. Negative prompts work well here (30 steps, CFG 4).\n"
+        "**Example:**\n"
+        "> 1girl, solo, silver hair, blue scarf, rain, night, neon lights, she stands on a wet city street holding a clear umbrella with colorful reflections on the pavement"
+    ),
+    Models.ANIMA_29B_P1_TURBO11.value: (
+        "**Prompt Tips for Anima-2.9B Turbo 1.1**\n"
+        "Fast **8-step** anime model using **hybrid prompts** — tags plus natural language!\n"
+        "• Start with lowercase Danbooru-style tags using **spaces** (not underscores), then add 1–2 natural-language sentences.\n"
+        "• `@artist` tags are supported; skip `score_` tags — default quality tags are already wired in.\n"
+        "• Runs distilled at CFG 1, so negative prompts are ignored — describe what you want positively.\n"
+        "**Example:**\n"
+        "> 1girl, solo, red hoodie, rooftops, sunset, she leans on a railing overlooking a glowing city skyline with warm wind blowing her hair"
     ),
     Models.KREA2_TURBO.value: (
         "**Prompt Tips for Krea 2 Turbo**\n"
@@ -306,6 +376,15 @@ MODEL_TIPS: dict[str, str] = {
         "**Example:**\n"
         "> Change the shop sign text to \"OPEN LATE\" in warm neon letters, keeping the brick wall and lighting intact"
     ),
+    Models.ANIMA_REF_ADAPTER_V2_EDIT.value: (
+        "**Prompt Tips for Anima Ref Adapter v2**\n"
+        "Restages an **anime character** from your reference image while keeping the pure 2D anime style!\n"
+        "• Attach an anime character image as the reference, then describe **only the new scene and pose** in the instruction — no need to describe the character's look.\n"
+        "• Hybrid tags with spaces plus a short sentence work best; quality tags are prepended automatically.\n"
+        "• Runs 10-step turbo at CFG 1 (negative prompt is fixed) and outputs a portrait at 832×1216.\n"
+        "**Example:**\n"
+        "> 1girl, solo, full body, sitting at a sunny window cafe holding a warm mug of coffee, smiling at viewer"
+    ),
 }
 
 TIPS_FALLBACK = (
@@ -376,6 +455,8 @@ def get_model_tips(model: Models | str | None) -> str:
 def picker_label(model: Models) -> str:
     """Return the picker label with style suffix, truncated to Discord's 100-char limit."""
     base, _ = _PICKER_BY_MODEL[model]
+    if base.endswith(")"):
+        return base[:_DISCORD_LIMIT]
     suffix = " (tags)" if MODEL_STYLE.get(model) == TAGS else " (plain English)"
     return f"{base}{suffix}"[:_DISCORD_LIMIT]
 

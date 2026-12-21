@@ -225,12 +225,18 @@ def test_picker_labels_descriptions_and_prompt_describe_within_discord_limits():
     choices = generate.get_parameter("model").choices
     for choice in choices:
         assert len(choice.name) <= 100
-        assert "(tags)" in choice.name or "(plain English)" in choice.name
+        assert any(
+            token in choice.name
+            for token in ("(tags)", "(plain English)", "tags + English)")
+        )
 
     view = ImageGenPrefView(None)
     for option in view.model_select.options:
         assert len(option.label) <= 100
-        assert "(tags)" in option.label or "(plain English)" in option.label
+        assert any(
+            token in option.label
+            for token in ("(tags)", "(plain English)", "tags + English)")
+        )
         assert option.description is not None
         assert len(option.description) <= 100
 
