@@ -6,9 +6,12 @@ import asyncio
 import json
 import random
 from datetime import datetime, timezone
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 from zoneinfo import ZoneInfo
+
+import discord
 
 from cogs.eastereggs import (
     channel_or_parent_in,
@@ -285,3 +288,39 @@ def test_disabled_guild_stays_quiet(monkeypatch):
     asyncio.run(cog.on_easter_egg(message))
     message.add_reaction.assert_not_awaited()
     message.reply.assert_not_awaited()
+
+
+def _announcement_party_emoji_configs():
+    config_dir = Path(__file__).resolve().parent.parent / "server_configs"
+    configs = []
+    for path in sorted(config_dir.glob("*.json")):
+        if path.name == "example.json":
+            continue
+        data = json.loads(path.read_text(encoding="utf-8"))
+        emojis = (
+            data.get("easter_eggs", {})
+            .get("announcement_party", {})
+            .get("emojis")
+        )
+        if emojis is not None:
+            configs.append((path.name, emojis))
+    return configs
+
+
+def test_announcement_party_emojis_exclude_retired_id():
+    retired_id = 1378426713532399786
+    configs = _announcement_party_emoji_configs()
+    assert configs
+    for name, emojis in configs:
+        for entry in emojis:
+            assert str(retired_id) not in entry, f"{name} still references retired emoji {retired_id}"
+
+
+def test_announcement_party_emojis_are_unique_custom_emojis():
+    configs = _announcement_party_emoji_configs()
+    assert configs
+    for name, emojis in configs:
+        assert len(emojis) == len(set(emojis)), f"{name} has duplicate announcement_party emojis"
+        for entry in emojis:
+            emoji = discord.PartialEmoji.from_str(entry)
+            assert emoji.id is not None, f"{name} has non-custom emoji entry: {entry!r}"

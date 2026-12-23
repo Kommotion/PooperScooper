@@ -3,6 +3,7 @@
 This is the first versioned changelog for PooperScooper, covering about Oct 14–Nov 15, 2026.
 
 ## Unreleased
+- Fixed a removed party reaction emoji that was causing failed reactions on announcement posts.
 
 ## v2.10.1 — 2026-12-20
 
