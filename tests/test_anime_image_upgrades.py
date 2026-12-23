@@ -74,7 +74,7 @@ def _png_bytes(size: tuple[int, int] = (32, 32), color=(90, 140, 220)) -> bytes:
 
 
 def test_new_enum_members_workflow_paths_and_version_unchanged():
-    assert VERSION == "2.10.3"
+    assert VERSION == "2.10.4"
 
     assert Models.MOSS_IMAGE_SFT == "moss_image_sft"
     assert Models("moss_image_sft") is Models.MOSS_IMAGE_SFT

@@ -4,6 +4,17 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.10.4 — 2026-12-22
+
+**PooperScooper v2.10.4 🐶💩**
+
+### Changes
+- Music now retries a song that YouTube refuses with an HTTP 403 error, up to twice, even when the error reaches the bot just after the song stops. Before, that timing could make the retry get skipped and playback just end.
+
+### Background
+- The retry now waits briefly for a late 403 after an early track failure, retries a recorded 403 when the end reason is finished, and can replay the failed song if a matching 403 arrives within 5 seconds and nothing new has started.
+- Added INFO logs showing the track end reason and whether a 403 was recorded at each retry decision.
+
 ## v2.10.3 — 2026-12-22
 
 **PooperScooper v2.10.3 🐶💩**
