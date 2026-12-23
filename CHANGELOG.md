@@ -4,6 +4,16 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.10.5 — 2026-12-22
+
+**PooperScooper v2.10.5 🐶💩**
+
+### Changes
+- /play now plays the link you meant even if you typed !play or /play in front of it. Before, that made the bot search Spotify for the whole text and play the wrong song.
+
+### Background
+- /play and its suggestions strip a leading !play or /play, and a stray ! or / directly before a link. Searches that really start with !, like !Hero, are unchanged.
+
 ## v2.10.4 — 2026-12-22
 
 **PooperScooper v2.10.4 🐶💩**
