@@ -3,6 +3,12 @@
 This is the first versioned changelog for PooperScooper, covering about Oct 14–Nov 15, 2026.
 
 ## Unreleased
+
+## v2.10.2 — 2026-12-22
+
+**PooperScooper v2.10.2 🐶💩**
+
+### Changes
 - Fixed a removed party reaction emoji that was causing failed reactions on announcement posts.
 - Music now retries a song up to twice when YouTube rejects it with a temporary 403 error, instead of skipping it.
 
