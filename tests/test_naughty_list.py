@@ -20,6 +20,7 @@ from cogs.naughtylist import (
     CHRISTMAS_AVATAR_BACKUP_PATH,
     CHRISTMAS_AVATAR_PATH,
     DAILY_QUESTIONS,
+    MALFOID_REVERT_AVATAR_PATH,
     MTS_GENERAL_CHANNEL_ID,
     MTS_GUILD_ID,
     NAUGHTY_START_AT,
@@ -263,6 +264,7 @@ def test_registration_and_paths():
     assert NAUGHTY_START_AT == datetime(2026, 12, 5, 10, 0, tzinfo=LA)
     assert CHRISTMAS_AVATAR_PATH == PROJECT_ROOT / "assets" / "avatars" / "santa_shepherd.png"
     assert CHRISTMAS_AVATAR_BACKUP_PATH == DATA_DIR / "christmas_avatar_backup.png"
+    assert MALFOID_REVERT_AVATAR_PATH == PROJECT_ROOT / "assets" / "avatars" / "malfoid_shepherd.gif"
     assert AVATAR_REVERT_AT == datetime(2026, 12, 26, 10, 0, tzinfo=LA)
     assert "cogs.naughtylist" in initial_extensions
     assert "cogs.naughtylist" not in _HALLOWEEN_EXTENSIONS
@@ -1342,7 +1344,9 @@ def test_avatar_apply_once_revert_at_dec_26_and_restart_idempotence(tmp_path):
     db_path = tmp_path / "avatar_lifecycle.sqlite3"
     santa_path = tmp_path / "santa_shepherd.png"
     backup_path = tmp_path / "christmas_avatar_backup.png"
+    malfoid_path = tmp_path / "malfoid_shepherd.gif"
     santa_path.write_bytes(b"SANTA_PNG_BYTES")
+    malfoid_path.write_bytes(b"MALFOID_NO_HATS_GIF")
 
     store1 = NaughtyStore(db_path)
     store2 = None
@@ -1357,6 +1361,7 @@ def test_avatar_apply_once_revert_at_dec_26_and_restart_idempotence(tmp_path):
             store=store1,
             avatar_path=santa_path,
             avatar_backup_path=backup_path,
+            revert_avatar_path=malfoid_path,
         )
         _bind_cog_commands(cog1)
 
@@ -1382,6 +1387,7 @@ def test_avatar_apply_once_revert_at_dec_26_and_restart_idempotence(tmp_path):
                 store=store2,
                 avatar_path=santa_path,
                 avatar_backup_path=backup_path,
+                revert_avatar_path=malfoid_path,
             )
             assert await cog2.run_scheduler_tick(datetime(2026, 12, 15, 12, 0, tzinfo=LA)) is None
             assert bot_user.edit_calls == [b"SANTA_PNG_BYTES"]
@@ -1394,12 +1400,15 @@ def test_avatar_apply_once_revert_at_dec_26_and_restart_idempotence(tmp_path):
             assert await cog2.run_scheduler_tick(AVATAR_REVERT_AT - timedelta(minutes=1)) is None
             assert bot_user.edit_calls == [b"SANTA_PNG_BYTES"]
 
-            # At Dec 26 10 AM (even after reveal) -> reverts once using backed-up bytes
+            # At Dec 26 10 AM (even after reveal) -> switches once to Malfoid (no Christmas hats)
             assert await cog2.run_scheduler_tick(AVATAR_REVERT_AT) == "avatar_revert"
-            assert bot_user.edit_calls == [b"SANTA_PNG_BYTES", b"ORIGINAL_AVATAR_BYTES"]
+            assert bot_user.edit_calls == [b"SANTA_PNG_BYTES", b"MALFOID_NO_HATS_GIF"]
             reverted_state = store2.state(MTS_GUILD_ID)
             assert reverted_state is not None
             assert reverted_state.avatar_revert_attempted is True
+            assert reverted_state.avatar_backup == str(backup_path)
+            assert backup_path.exists()
+            assert backup_path.read_bytes() == b"ORIGINAL_AVATAR_BYTES"
 
             # Subsequent tick and fresh cog after restart do not revert again
             assert await cog2.run_scheduler_tick(AVATAR_REVERT_AT + timedelta(minutes=5)) is None
@@ -1410,10 +1419,11 @@ def test_avatar_apply_once_revert_at_dec_26_and_restart_idempotence(tmp_path):
                 store=store3,
                 avatar_path=santa_path,
                 avatar_backup_path=backup_path,
+                revert_avatar_path=malfoid_path,
             )
             _bind_cog_commands(cog3)
             assert await cog3.run_scheduler_tick(AVATAR_REVERT_AT + timedelta(days=1)) is None
-            assert bot_user.edit_calls == [b"SANTA_PNG_BYTES", b"ORIGINAL_AVATAR_BYTES"]
+            assert bot_user.edit_calls == [b"SANTA_PNG_BYTES", b"MALFOID_NO_HATS_GIF"]
 
             # !naughty avatar reports persisted state without making any changes
             avatar_cmd = cog3.naughty.get_command("avatar")
@@ -1425,7 +1435,7 @@ def test_avatar_apply_once_revert_at_dec_26_and_restart_idempotence(tmp_path):
             assert "had_global_avatar: `True`" in reply
             assert "avatar_revert_attempted: `True`" in reply
             assert str(backup_path) in reply
-            assert bot_user.edit_calls == [b"SANTA_PNG_BYTES", b"ORIGINAL_AVATAR_BYTES"]
+            assert bot_user.edit_calls == [b"SANTA_PNG_BYTES", b"MALFOID_NO_HATS_GIF"]
 
         asyncio.run(run())
     finally:
@@ -1489,11 +1499,13 @@ def test_avatar_missing_file_skips_then_applies_later(tmp_path, caplog):
         store.close()
 
 
-def test_avatar_revert_to_none_when_no_global_avatar_and_catchup(tmp_path):
+def test_avatar_revert_to_malfoid_when_no_global_avatar_and_catchup(tmp_path):
     store = NaughtyStore(tmp_path / "avatar_none.sqlite3")
     santa_path = tmp_path / "santa_shepherd.png"
     backup_path = tmp_path / "christmas_avatar_backup.png"
+    malfoid_path = tmp_path / "malfoid_shepherd.gif"
     santa_path.write_bytes(b"SANTA_PNG")
+    malfoid_path.write_bytes(b"MALFOID_NO_HATS_GIF")
     try:
         general = FakeTextChannel(MTS_GENERAL_CHANNEL_ID, "general")
         guild = FakeGuild(text_channels=[general])
@@ -1506,6 +1518,7 @@ def test_avatar_revert_to_none_when_no_global_avatar_and_catchup(tmp_path):
             now_fn=lambda: launch_time,
             avatar_path=santa_path,
             avatar_backup_path=backup_path,
+            revert_avatar_path=malfoid_path,
         )
         _bind_cog_commands(cog)
 
@@ -1522,14 +1535,86 @@ def test_avatar_revert_to_none_when_no_global_avatar_and_catchup(tmp_path):
             assert state.had_global_avatar is False
             assert state.avatar_backup is None
 
-            # Catch-up revert on first tick after Dec 26 10 AM passes avatar=None
+            # Catch-up revert on first tick after Dec 26 10 AM switches to Malfoid GIF
             assert await cog.run_scheduler_tick(datetime(2026, 12, 27, 15, 0, tzinfo=LA)) == "avatar_revert"
-            assert bot_user.edit_calls == [b"SANTA_PNG", None]
-            assert store.state(MTS_GUILD_ID).avatar_revert_attempted is True
+            assert bot_user.edit_calls == [b"SANTA_PNG", b"MALFOID_NO_HATS_GIF"]
+            reverted_state = store.state(MTS_GUILD_ID)
+            assert reverted_state is not None
+            assert reverted_state.avatar_revert_attempted is True
+            assert reverted_state.avatar_backup is None
+            assert not backup_path.exists()
 
             # Second tick does not call edit again
             assert await cog.run_scheduler_tick(datetime(2026, 12, 27, 15, 5, tzinfo=LA)) is None
-            assert bot_user.edit_calls == [b"SANTA_PNG", None]
+            assert bot_user.edit_calls == [b"SANTA_PNG", b"MALFOID_NO_HATS_GIF"]
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_avatar_revert_missing_file_skips_then_applies_later(tmp_path, caplog):
+    store = NaughtyStore(tmp_path / "avatar_revert_missing.sqlite3")
+    santa_path = tmp_path / "santa_shepherd.png"
+    backup_path = tmp_path / "christmas_avatar_backup.png"
+    malfoid_path = tmp_path / "malfoid_shepherd.gif"
+    santa_path.write_bytes(b"SANTA_PNG")
+    try:
+        general = FakeTextChannel(MTS_GENERAL_CHANNEL_ID, "general")
+        guild = FakeGuild(text_channels=[general])
+        bot_user = FakeBotUser(b"ORIGINAL_AVATAR_BYTES")
+        bot = FakeBot(guild=guild, channels={MTS_GENERAL_CHANNEL_ID: general}, user=bot_user)
+        cog = NaughtyList(
+            bot,
+            store=store,
+            avatar_path=santa_path,
+            avatar_backup_path=backup_path,
+            revert_avatar_path=malfoid_path,
+        )
+
+        async def run():
+            assert await cog.run_scheduler_tick(NAUGHTY_START_AT) == "launch"
+            assert bot_user.edit_calls == [b"SANTA_PNG"]
+            assert backup_path.read_bytes() == b"ORIGINAL_AVATAR_BYTES"
+
+            with caplog.at_level(logging.WARNING, logger="cogs.naughtylist"):
+                # First tick at Dec 26 while Malfoid file is missing -> warning logged once, not claimed
+                assert await cog.run_scheduler_tick(AVATAR_REVERT_AT) is None
+                assert bot_user.edit_calls == [b"SANTA_PNG"]
+                state = store.state(MTS_GUILD_ID)
+                assert state is not None
+                assert state.avatar_revert_attempted is False
+                assert state.avatar_backup == str(backup_path)
+                missing_warnings = [
+                    r for r in caplog.records if "malfoid revert avatar missing" in r.getMessage().lower()
+                ]
+                assert len(missing_warnings) == 1
+
+                # Second tick while still missing -> skips without repeating warning
+                assert await cog.run_scheduler_tick(AVATAR_REVERT_AT + timedelta(minutes=5)) is None
+                assert bot_user.edit_calls == [b"SANTA_PNG"]
+                state = store.state(MTS_GUILD_ID)
+                assert state is not None
+                assert state.avatar_revert_attempted is False
+                missing_warnings = [
+                    r for r in caplog.records if "malfoid revert avatar missing" in r.getMessage().lower()
+                ]
+                assert len(missing_warnings) == 1
+
+            # Create the Malfoid file -> next tick switches once and preserves backup
+            malfoid_path.write_bytes(b"MALFOID_NO_HATS_GIF")
+            assert await cog.run_scheduler_tick(AVATAR_REVERT_AT + timedelta(minutes=10)) == "avatar_revert"
+            assert bot_user.edit_calls == [b"SANTA_PNG", b"MALFOID_NO_HATS_GIF"]
+            reverted_state = store.state(MTS_GUILD_ID)
+            assert reverted_state is not None
+            assert reverted_state.avatar_revert_attempted is True
+            assert reverted_state.avatar_backup == str(backup_path)
+            assert backup_path.exists()
+            assert backup_path.read_bytes() == b"ORIGINAL_AVATAR_BYTES"
+
+            # Later ticks do not edit again
+            assert await cog.run_scheduler_tick(AVATAR_REVERT_AT + timedelta(minutes=15)) is None
+            assert bot_user.edit_calls == [b"SANTA_PNG", b"MALFOID_NO_HATS_GIF"]
 
         asyncio.run(run())
     finally:

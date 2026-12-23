@@ -55,6 +55,7 @@ REVEAL_HOUR = 17  # 5 PM America/Los_Angeles
 NAUGHTY_START_AT = datetime(2026, 12, 5, 10, 0, tzinfo=LA)
 CHRISTMAS_AVATAR_PATH = PROJECT_ROOT / "assets" / "avatars" / "santa_shepherd.png"
 CHRISTMAS_AVATAR_BACKUP_PATH = DATA_DIR / "christmas_avatar_backup.png"
+MALFOID_REVERT_AVATAR_PATH = PROJECT_ROOT / "assets" / "avatars" / "malfoid_shepherd.gif"
 AVATAR_REVERT_AT = datetime(2026, 12, 26, 10, 0, tzinfo=LA)
 
 # Tuesday=1, Saturday=5.
@@ -394,6 +395,7 @@ class NaughtyList(commands.Cog):
         now_fn: Callable[[], datetime] | None = None,
         avatar_path: str | Path | None = None,
         avatar_backup_path: str | Path | None = None,
+        revert_avatar_path: str | Path | None = None,
     ) -> None:
         self.bot = bot
         self._owns_store = store is None
@@ -403,7 +405,11 @@ class NaughtyList(commands.Cog):
         self.avatar_backup_path = Path(
             CHRISTMAS_AVATAR_BACKUP_PATH if avatar_backup_path is None else avatar_backup_path
         )
+        self.revert_avatar_path = Path(
+            MALFOID_REVERT_AVATAR_PATH if revert_avatar_path is None else revert_avatar_path
+        )
         self._avatar_missing_logged = False
+        self._revert_avatar_missing_logged = False
         # user_id -> deque of recent Unix timestamps for burst detection only.
         self._bursts: dict[int, deque[float]] = {}
 
@@ -659,7 +665,7 @@ class NaughtyList(commands.Cog):
         return True
 
     async def revert_avatar(self) -> bool:
-        """Restore the snapshotted global avatar (or clear it when there was none). At most once."""
+        """Switch to the Malfoid (no Christmas hats) avatar. At most once."""
         state = self.store.state(MTS_GUILD_ID)
         if state is None or not state.avatar_applied or state.avatar_revert_attempted:
             return False
@@ -668,19 +674,32 @@ class NaughtyList(commands.Cog):
         if not callable(edit):
             log.info("Naughty list avatar revert skipped reason=no_user")
             return False
+        if not self.revert_avatar_path.is_file():
+            if not self._revert_avatar_missing_logged:
+                self._revert_avatar_missing_logged = True
+                log.warning(
+                    "Naughty list Malfoid revert avatar missing path=%s; skipping avatar switch",
+                    self.revert_avatar_path,
+                )
+            return False
+        try:
+            data = self.revert_avatar_path.read_bytes()
+        except OSError:
+            if not self._revert_avatar_missing_logged:
+                self._revert_avatar_missing_logged = True
+                log.warning(
+                    "Naughty list Malfoid revert avatar unreadable path=%s; skipping avatar switch",
+                    self.revert_avatar_path,
+                )
+            return False
         if not self.store.claim_avatar_revert(MTS_GUILD_ID):
             return False
         try:
-            if state.had_global_avatar:
-                backup = Path(state.avatar_backup) if state.avatar_backup else self.avatar_backup_path
-                data = backup.read_bytes()
-                await edit(avatar=data)
-            else:
-                await edit(avatar=None)
+            await edit(avatar=data)
         except Exception:
-            log.exception("Naughty list avatar revert failed")
+            log.exception("Naughty list Malfoid revert avatar switch failed")
             return False
-        log.info("Reverted naughty list Christmas avatar")
+        log.info("Switched naughty list avatar to Malfoid (no Christmas hats)")
         return True
 
     async def _do_launch(self, now: datetime | None = None) -> LaunchResult:

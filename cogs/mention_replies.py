@@ -53,6 +53,7 @@ RECENT_MESSAGE_LIMIT = 10
 RECENT_CONTENT_MAX_CHARS = 300
 HISTORY_SCAN_LIMIT = 300
 HISTORY_SCAN_TIMEOUT_SECONDS = 2.5
+THREAD_MALFOYD_LOOKBACK_LIMIT = 50
 HISTORY_SNIPPET_LIMIT = 6
 HISTORY_SNIPPET_MAX_CHARS = 250
 PROMPT_MAX_CHARS = 6000
@@ -101,12 +102,14 @@ SYSTEM_INSTRUCTION = (
     "drinks, drinking, bars, hangovers, or being drunk at all; roast using other material instead: "
     "the person's message and the chat context, dog behavior (sniffing, chewing, shedding, chasing, "
     "squirrels, the mailman, eating poop), your hatred of cats, and laziness. "
-    "You are paranoid that Malfoyd (the meme, sometimes spelled malfoid) is sneaking around to steal "
-    "or replace your profile picture. When the final lines say MALFOYD PARANOIA: yes, or when someone "
-    "brings up Malfoyd, your profile picture, pfp, or avatar, work in a funny, paranoid bit about "
-    "Malfoyd creeping up to steal or replace your profile picture: act defensive, suspicious, or "
-    "fiercely protective of your German shepherd face. When the final lines say MALFOYD PARANOIA: no, "
-    "do NOT mention Malfoyd or your profile picture unless the user brought it up. "
+    "Malfoyd (the meme, sometimes spelled Malfoid) is a she—always refer to her as she/her, never "
+    "he/him. She has ALREADY stolen your profile picture, so you are no longer guarding or protecting "
+    "it from being stolen; instead, you are terrified and paranoid about what she will do to you next "
+    "(even more). When the final lines say MALFOYD PARANOIA: yes, or when someone brings up Malfoyd, "
+    "your profile picture, pfp, or avatar, treat the theft as already-known background and work in "
+    "a funny bit focused on being terrified of what she'll do next rather than announcing "
+    "the theft every time. When the final lines say "
+    "MALFOYD PARANOIA: no, do NOT mention Malfoyd or your profile picture unless the user brought it up. "
     "Never joke about race, ethnicity, religion, nationality, gender, sexuality, disability, or other "
     "protected traits, and never use slurs—roast people for their choices and behavior instead. "
     "No threats of violence, torture, or harm, including jokey ones. Insults and roasts are fine. "
@@ -196,6 +199,14 @@ _MALFOYD_OR_PFP_RE = re.compile(
     r"profile\s+pictures?|"
     r"avatars?"
     r")\b",
+    re.IGNORECASE,
+)
+_STOLEN_VERB_RE = re.compile(
+    r"\b(?:stolen|snatched|jacked|missing|vanished)\b",
+    re.IGNORECASE,
+)
+_PICTURE_NOUN_RE = re.compile(
+    r"\b(?:avatar|profile|pfp|picture|face|mug|likeness|portrait)s?\b",
     re.IGNORECASE,
 )
 
@@ -299,6 +310,35 @@ def malfoyd_paranoia(
         return True
     source = random if rng is None else rng
     return source.random() < MALFOYD_PARANOIA_CHANCE
+
+
+def _bot_reply_doing_malfoyd_bit(text: str) -> bool:
+    """Return True when a bot reply mentions Malfoyd/pfp or clearly refers to the stolen picture."""
+    if not text or not isinstance(text, str):
+        return False
+    if mentions_malfoyd_or_pfp(text):
+        return True
+    return bool(_STOLEN_VERB_RE.search(text) and _PICTURE_NOUN_RE.search(text))
+
+
+def should_continue_malfoyd_bit(
+    paranoia_active: bool,
+    own_recent_replies: Sequence[str],
+    *,
+    is_thread: bool = False,
+    replied_to_own_bot: bool = False,
+    replied_to_text: str = "",
+) -> bool:
+    """Continue the Malfoyd bit in a thread or when replying to the bot's own bit reply."""
+    if paranoia_active:
+        return True
+    if not any(_bot_reply_doing_malfoyd_bit(reply) for reply in own_recent_replies):
+        return False
+    if is_thread:
+        return True
+    if replied_to_own_bot and _bot_reply_doing_malfoyd_bit(replied_to_text):
+        return True
+    return False
 
 
 def pick_reply_length(rng: Any = None) -> int:
@@ -799,6 +839,7 @@ def build_gemini_request(
     reply_length: int | None = None,
     mention_context: str = "",
     malfoyd_paranoia: bool | None = None,
+    own_recent_replies: Sequence[str] = (),
 ) -> dict[str, Any]:
     """Build the Gemini generateContent JSON request payload."""
     cleaned_question = strip_bot_mention(question, bot_id) if bot_id is not None else " ".join((question or "").split())
@@ -857,7 +898,41 @@ def build_gemini_request(
     length_unit = "sentence" if chosen_length == 1 else "sentences"
     length_line = f"LENGTH: {chosen_length} {length_unit}"
     malfoyd_line = "MALFOYD PARANOIA: yes" if paranoia_active else "MALFOYD PARANOIA: no"
-    meta_block = f"{malfoyd_line}\n{drinking_line}\n{booze_line}\n{length_line}"
+    variety_block = ""
+    if paranoia_active:
+        own_lines: list[str] = []
+        for raw_reply in own_recent_replies:
+            if not isinstance(raw_reply, str):
+                continue
+            cleaned = " ".join(raw_reply.split())
+            if not cleaned:
+                continue
+            own_lines.append(f"- {_truncate_text(cleaned, 300)}")
+        own_lines = own_lines[-5:]
+        variety_instruction = (
+            "MALFOYD BIT VARIETY: Keep the Malfoyd bit going—Malfoid (she/her) has already "
+            "stolen your profile picture, and you are terrified of what she'll do next. "
+            "The theft is already known to everyone in the chat, so do NOT restate or announce "
+            "that she stole, snatched, or took the profile picture; assume it and spend the reply "
+            "on your fear of what she might do next, on reacting to the person's actual message, "
+            "and on a new joke. Vary how (and whether) the theft is referenced. Every phrase you "
+            "already used above is BANNED for this reply: do not reuse descriptions of Malfoyd, "
+            "descriptions of your pfp, nicknames for the person, punchlines, or your old endings. "
+            "Use different words, a new sentence structure, and a new closing joke."
+        )
+        if own_lines:
+            variety_block = (
+                "YOUR OWN RECENT REPLIES (you already said these):\n"
+                + "\n".join(own_lines)
+                + "\n"
+                + variety_instruction
+            )
+        else:
+            variety_block = variety_instruction
+    if variety_block:
+        meta_block = f"{variety_block}\n{malfoyd_line}\n{drinking_line}\n{booze_line}\n{length_line}"
+    else:
+        meta_block = f"{malfoyd_line}\n{drinking_line}\n{booze_line}\n{length_line}"
     ctx = mention_context.strip() if isinstance(mention_context, str) else ""
     avail_for_body = max(0, max_prompt_chars - len(meta_block) - 1)
     if ctx:
@@ -1121,6 +1196,24 @@ def _is_human_message(item: object, bot_id: int | None = None) -> bool:
     return True
 
 
+def _is_own_bot_message(item: object, bot_id: int | None) -> bool:
+    """Return True when item was sent by this bot (not a webhook or another user/bot)."""
+    if item is None or bot_id is None:
+        return False
+    if getattr(item, "webhook_id", None) is not None:
+        return False
+    author = getattr(item, "author", None)
+    if author is None:
+        return False
+    author_id = getattr(author, "id", None)
+    if author_id is None or isinstance(author_id, bool):
+        return False
+    try:
+        return int(author_id) == int(bot_id)
+    except (TypeError, ValueError):
+        return False
+
+
 async def _fetch_recent_message_items(message: discord.Message) -> list[object]:
     """Fetch up to 10 channel message objects before the trigger, returned oldest-first."""
     channel = getattr(message, "channel", None)
@@ -1347,6 +1440,46 @@ async def _scan_channel_history(
     return collected
 
 
+async def _thread_has_recent_human_malfoyd_mention(
+    message: discord.Message,
+    *,
+    limit: int = THREAD_MALFOYD_LOOKBACK_LIMIT,
+    timeout: float | None = None,
+    bot_id: int | None = None,
+) -> bool:
+    """Return True if a human message in the last `limit` thread messages before trigger mentions Malfoyd/pfp."""
+    channel = getattr(message, "channel", None)
+    history = getattr(channel, "history", None)
+    if not callable(history):
+        return False
+
+    guild = getattr(message, "guild", None)
+    trigger_id = getattr(message, "id", None)
+    budget = HISTORY_SCAN_TIMEOUT_SECONDS if timeout is None else timeout
+    found = False
+
+    async def _scan() -> None:
+        nonlocal found
+        async for item in history(limit=limit, before=message):
+            if trigger_id is not None and getattr(item, "id", None) == trigger_id:
+                continue
+            if not _is_human_message(item, bot_id):
+                continue
+            text = _clean_message_text(item, guild)
+            if mentions_malfoyd_or_pfp(text):
+                found = True
+                return
+
+    try:
+        await asyncio.wait_for(_scan(), timeout=budget)
+    except asyncio.TimeoutError:
+        log.debug("Thread Malfoyd lookback timed out before finding a match.")
+    except Exception as exc:
+        log.debug("Thread Malfoyd lookback failed (%s).", type(exc).__name__)
+
+    return found
+
+
 async def _record_sent_reply_id(sent: object) -> None:
     sent_id = getattr(sent, "id", None)
     if isinstance(sent_id, bool) or not isinstance(sent_id, int) or sent_id <= 0:
@@ -1545,6 +1678,7 @@ class MentionReplies(commands.Cog):
             recent_items = await _fetch_recent_message_items(message)
             recent: list[tuple[str, str]] = []
             human_recent_texts: list[str] = []
+            own_recent_replies: list[str] = []
             guild = getattr(message, "guild", None)
             for item in recent_items:
                 text = _clean_message_text(item, guild)
@@ -1554,12 +1688,20 @@ class MentionReplies(commands.Cog):
                 recent.append((_display_name(getattr(item, "author", None)), truncated))
                 if _is_human_message(item, bot_user.id):
                     human_recent_texts.append(truncated)
+                elif _is_own_bot_message(item, bot_user.id):
+                    own_recent_replies.append(truncated)
             replied_target = (
                 pre_resolved_target
                 if pre_resolved_target is not None
                 else await _resolve_replied_target(message, bot=self.bot)
             )
             replied_to = _format_replied_target(replied_target, guild)
+            if (
+                replied_to is not None
+                and _is_own_bot_message(replied_target, bot_user.id)
+                and replied_to[1] not in own_recent_replies
+            ):
+                own_recent_replies.append(replied_to[1])
             stripped_question = strip_bot_mention(content, bot_user.id)
             cleaned_question = _resolve_mentions(stripped_question, message, message.guild)
             guild_members = getattr(message.guild, "members", None) or ()
@@ -1591,6 +1733,23 @@ class MentionReplies(commands.Cog):
                 paranoia_context.append(replied_to[1])
             paranoia_context.extend(content for _, _, content in history_snippets)
 
+            is_thread = isinstance(getattr(message, "channel", None), discord.Thread)
+            paranoia_active = malfoyd_paranoia(cleaned_question, paranoia_context)
+            paranoia_active = should_continue_malfoyd_bit(
+                paranoia_active,
+                own_recent_replies,
+                is_thread=is_thread,
+                replied_to_own_bot=(
+                    replied_to is not None and _is_own_bot_message(replied_target, bot_user.id)
+                ),
+                replied_to_text=replied_to[1] if replied_to is not None else "",
+            )
+            if not paranoia_active and is_thread:
+                paranoia_active = await _thread_has_recent_human_malfoyd_mention(
+                    message,
+                    bot_id=bot_user.id,
+                )
+
             payload = build_gemini_request(
                 asker_name=_display_name(author),
                 question=cleaned_question,
@@ -1601,7 +1760,8 @@ class MentionReplies(commands.Cog):
                 drinking_allowed=drinking_allowed(cleaned_question),
                 reply_length=pick_reply_length(),
                 mention_context=mention_context,
-                malfoyd_paranoia=malfoyd_paranoia(cleaned_question, paranoia_context),
+                malfoyd_paranoia=paranoia_active,
+                own_recent_replies=own_recent_replies,
             )
             session = self._get_session()
             call_kwargs: dict[str, Any] = {"timeout": GEMINI_TIMEOUT_SECONDS}

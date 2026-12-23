@@ -4,6 +4,20 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.10.3 — 2026-12-22
+
+**PooperScooper v2.10.3 🐶💩**
+
+### Changes
+- Mention replies now keep the Malfoyd bit going while people are still playing along, even when a reply doesn't name Malfoid, and they avoid reusing the bot's own recent comeback phrases.
+- New Malfoyd lore: Malfoid is a she, she has already stolen PooperScooper's profile picture, and the bot is terrified of what she'll do next.
+- PooperScooper no longer brings up Malfoyd just because its own earlier replies mentioned her, and the random Malfoyd paranoia chance is lower.
+- When replying to members, the bot rotates through their profile facts instead of always bringing up the same one.
+- On December 26 at 10 AM PT, the bot's profile picture switches to the Malfoid picture without Christmas hats.
+
+### Background
+- Added the Malfoid avatar files used for the December 26 profile picture switch.
+
 ## v2.10.2 — 2026-12-22
 
 **PooperScooper v2.10.2 🐶💩**

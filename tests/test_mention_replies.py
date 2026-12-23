@@ -46,6 +46,7 @@ from cogs.mention_replies import (
     pool_uses_today,
     record_mention_reply_id,
     record_pool_use,
+    should_continue_malfoyd_bit,
     strip_bot_mention,
     today_in_la,
     user_mentions_drinking,
@@ -879,6 +880,12 @@ def test_build_gemini_request_payload_structure_and_ordering():
     assert "MALFOYD PARANOIA: yes" in sys_text
     assert "MALFOYD PARANOIA: no" in sys_text
     assert "Malfoyd" in sys_text
+    assert "is a she" in sys_text
+    assert "she/her" in sys_text
+    assert "never he/him" in sys_text
+    assert "ALREADY stolen your profile picture" in sys_text
+    assert "what she will do to you next" in sys_text
+    assert "what she'll do next" in sys_text
     assert "profile picture" in sys_text
     assert "LENGTH" in sys_text
     assert "400 characters" in sys_text
@@ -2091,7 +2098,7 @@ def test_malfoyd_paranoia_ignores_bot_and_webhook_messages_but_triggers_for_huma
             assert "PooperScooper: Hands off my profile picture!" in prompt1
             assert "MALFOYD PARANOIA: no" in prompt1.splitlines()[-4]
 
-            # 2) Replying to a bot-authored message mentioning Malfoyd does NOT trigger paranoia.
+            # 2) Replying directly to this bot's own bit reply continues the bit.
             bot_target = _bot_reply_target(
                 message_id=7001,
                 content="Malfoyd is trying to steal my profile picture!",
@@ -2107,7 +2114,7 @@ def test_malfoyd_paranoia_ignores_bot_and_webhook_messages_but_triggers_for_huma
             await cog.on_message(msg2)
             prompt2 = captured_payloads[-1]["contents"][0]["parts"][0]["text"]
             assert "Replying to PooperScooper: Malfoyd is trying to steal my profile picture!" in prompt2
-            assert prompt2.splitlines()[-4] == "MALFOYD PARANOIA: no"
+            assert prompt2.splitlines()[-4] == "MALFOYD PARANOIA: yes"
 
             # 3) Replying to a human message mentioning pfp/Malfoyd DOES trigger paranoia.
             human_target = _bot_reply_target(
@@ -2145,5 +2152,464 @@ def test_malfoyd_paranoia_ignores_bot_and_webhook_messages_but_triggers_for_huma
             await cog.on_message(msg4)
             prompt4 = captured_payloads[-1]["contents"][0]["parts"][0]["text"]
             assert prompt4.splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    asyncio.run(scenario())
+
+
+def test_build_gemini_request_malfoyd_variety_block():
+    replies = [
+        f"Old reply {i} guarding my gorgeous German shepherd pfp"
+        for i in range(7)
+    ]
+
+    # Active paranoia with own_recent_replies includes variety instruction and last 5 replies.
+    active = build_gemini_request(
+        asker_name="Alice",
+        question="say hi",
+        recent_messages=[("Alice", "watch out for Malfoyd")],
+        drinking_allowed=False,
+        reply_length=2,
+        malfoyd_paranoia=True,
+        own_recent_replies=replies,
+    )
+    active_prompt = active["contents"][0]["parts"][0]["text"]
+    assert "YOUR OWN RECENT REPLIES (you already said these):" in active_prompt
+    assert "MALFOYD BIT VARIETY:" in active_prompt
+    variety_part = active_prompt.split("MALFOYD BIT VARIETY:", 1)[1]
+    assert "Keep the Malfoyd bit going" in variety_part
+    assert "Malfoid (she/her) has already stolen your profile picture" in variety_part
+    assert "terrified of what she'll do next" in variety_part
+    assert "already known" in variety_part
+    assert "do NOT restate" in variety_part
+    assert "greasy/blond snake" not in variety_part
+    assert "gorgeous German shepherd pfp" not in variety_part
+    assert "Ex Champion" not in variety_part
+    assert "protective" not in active_prompt
+    assert "Every phrase you already used above is BANNED for this reply:" in variety_part
+    assert "Old reply 0" not in active_prompt
+    assert "Old reply 1" not in active_prompt
+    for i in range(2, 7):
+        assert f"- Old reply {i} guarding my gorgeous German shepherd pfp" in active_prompt
+    assert active_prompt.splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    # Active paranoia with empty own_recent_replies adds only the variety line.
+    active_empty = build_gemini_request(
+        asker_name="Alice",
+        question="say hi",
+        drinking_allowed=False,
+        reply_length=2,
+        malfoyd_paranoia=True,
+        own_recent_replies=[],
+    )
+    active_empty_prompt = active_empty["contents"][0]["parts"][0]["text"]
+    assert "YOUR OWN RECENT REPLIES" not in active_empty_prompt
+    assert "MALFOYD BIT VARIETY:" in active_empty_prompt
+    empty_variety_part = active_empty_prompt.split("MALFOYD BIT VARIETY:", 1)[1]
+    assert "Keep the Malfoyd bit going" in empty_variety_part
+    assert "Malfoid (she/her) has already stolen your profile picture" in empty_variety_part
+    assert "terrified of what she'll do next" in empty_variety_part
+    assert "already known" in empty_variety_part
+    assert "do NOT restate" in empty_variety_part
+    assert "greasy/blond snake" not in empty_variety_part
+    assert "gorgeous German shepherd pfp" not in empty_variety_part
+    assert "Ex Champion" not in empty_variety_part
+    assert "protective" not in active_empty_prompt
+    assert "Every phrase you already used above is BANNED for this reply:" in empty_variety_part
+    assert active_empty_prompt.splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    # Active paranoia truncates long own replies to 300 chars.
+    long_reply = "x" * 400
+    active_long = build_gemini_request(
+        asker_name="Alice",
+        question="say hi",
+        drinking_allowed=False,
+        reply_length=2,
+        malfoyd_paranoia=True,
+        own_recent_replies=[long_reply],
+    )
+    active_long_prompt = active_long["contents"][0]["parts"][0]["text"]
+    bullet_lines = [line for line in active_long_prompt.splitlines() if line.startswith("- ")]
+    assert len(bullet_lines) == 1
+    assert len(bullet_lines[0]) <= 302  # "- " + 300 chars
+
+    # Inactive paranoia omits both the own-replies list and variety instruction (byte-identical).
+    inactive_with = build_gemini_request(
+        asker_name="Alice",
+        question="say hi",
+        drinking_allowed=False,
+        reply_length=2,
+        malfoyd_paranoia=False,
+        own_recent_replies=replies,
+    )
+    inactive_without = build_gemini_request(
+        asker_name="Alice",
+        question="say hi",
+        drinking_allowed=False,
+        reply_length=2,
+        malfoyd_paranoia=False,
+    )
+    inactive_prompt = inactive_with["contents"][0]["parts"][0]["text"]
+    assert "YOUR OWN RECENT REPLIES" not in inactive_prompt
+    assert "MALFOYD BIT VARIETY:" not in inactive_prompt
+    assert inactive_prompt == inactive_without["contents"][0]["parts"][0]["text"]
+
+
+def test_on_message_passes_only_own_bot_replies_to_variety_block(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.99)
+        captured_payloads: list[dict] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10, on_usage=None):
+            captured_payloads.append(payload)
+            return "Woof!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        t1 = datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc)
+        t2 = datetime(2026, 6, 15, 19, 1, tzinfo=timezone.utc)
+        t3 = datetime(2026, 6, 15, 19, 2, tzinfo=timezone.utc)
+        t4 = datetime(2026, 6, 15, 19, 3, tzinfo=timezone.utc)
+
+        recent_msgs = [
+            SimpleNamespace(
+                id=4,
+                author=_fake_author(user_id=900, display_name="Hook", bot=False),
+                content="Webhook impostor reply",
+                created_at=t4,
+                mentions=[],
+                webhook_id=5555,
+            ),
+            SimpleNamespace(
+                id=3,
+                author=_fake_author(user_id=888, display_name="OtherBot", bot=True),
+                content="Other bot reply",
+                created_at=t3,
+                mentions=[],
+                webhook_id=None,
+            ),
+            SimpleNamespace(
+                id=2,
+                author=_fake_author(user_id=BOT_ID, display_name="PooperScooper", bot=True),
+                content="Hands off my gorgeous German shepherd pfp!",
+                created_at=t2,
+                mentions=[],
+                webhook_id=None,
+            ),
+            SimpleNamespace(
+                id=1,
+                author=_fake_author(user_id=42, display_name="Alice", bot=False),
+                content="Malfoyd is plotting again",
+                created_at=t1,
+                mentions=[],
+                webhook_id=None,
+            ),
+        ]
+
+        async with _managed_cog(is_owner=True) as cog:
+            replied_target = _bot_reply_target(
+                message_id=7010,
+                content="Back off, greasy blond snake!",
+                author_id=BOT_ID,
+                bot=True,
+            )
+            msg = _fake_message(
+                content=f"<@{BOT_ID}> stop repeating yourself",
+                channel=_fake_channel(history_messages=recent_msgs),
+                message_id=9310,
+                reference=_reply_reference(message_id=7010, resolved=replied_target),
+            )
+            await cog.on_message(msg)
+            prompt = captured_payloads[-1]["contents"][0]["parts"][0]["text"]
+            assert "YOUR OWN RECENT REPLIES (you already said these):" in prompt
+            assert "- Hands off my gorgeous German shepherd pfp!" in prompt
+            assert "- Back off, greasy blond snake!" in prompt
+            assert "- Other bot reply" not in prompt
+            assert "- Webhook impostor reply" not in prompt
+            assert "PooperScooper: Hands off my gorgeous German shepherd pfp!" in prompt
+            assert prompt.splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+    asyncio.run(scenario())
+
+
+def test_should_continue_malfoyd_bit_helper():
+    # Already active stays active.
+    assert should_continue_malfoyd_bit(True, [], is_thread=False) is True
+
+    # In a thread, bit off by normal rules but own recent replies did the bit -> active.
+    assert should_continue_malfoyd_bit(
+        False,
+        ["Malfoid is coming for my account next!"],
+        is_thread=True,
+    ) is True
+    assert should_continue_malfoyd_bit(
+        False,
+        ["she already snatched my avatar right off my account"],
+        is_thread=True,
+    ) is True
+    assert should_continue_malfoyd_bit(
+        False,
+        ["still mad she jacked that picture"],
+        is_thread=True,
+    ) is True
+    assert should_continue_malfoyd_bit(
+        False,
+        ["she is turning my stolen face into a throw pillow"],
+        is_thread=True,
+    ) is True
+    assert should_continue_malfoyd_bit(
+        False,
+        ["my missing mug is haunting me"],
+        is_thread=True,
+    ) is True
+    assert should_continue_malfoyd_bit(
+        False,
+        ["still freaked out about that vanished likeness"],
+        is_thread=True,
+    ) is True
+    assert should_continue_malfoyd_bit(
+        False,
+        ["who knows what she is doing with my stolen portrait"],
+        is_thread=True,
+    ) is True
+
+    # In a normal text channel, bit off by normal rules and own recent replies mentioned
+    # Malfoyd, not a reply to the bot -> stays inactive.
+    assert should_continue_malfoyd_bit(
+        False,
+        ["Malfoyd took my pfp!"],
+        is_thread=False,
+        replied_to_own_bot=False,
+    ) is False
+
+    # In a normal channel, replying to the bot's own bit reply -> active.
+    assert should_continue_malfoyd_bit(
+        False,
+        ["Malfoyd took my pfp!"],
+        is_thread=False,
+        replied_to_own_bot=True,
+        replied_to_text="Malfoyd took my pfp!",
+    ) is True
+
+    # In a normal channel, replying to a bot message NOT doing the bit -> stays inactive.
+    assert should_continue_malfoyd_bit(
+        False,
+        ["Malfoyd took my pfp!"],
+        is_thread=False,
+        replied_to_own_bot=True,
+        replied_to_text="Good morning, crew!",
+    ) is False
+
+    # In a thread where own recent replies did NOT do the bit -> stays inactive.
+    assert should_continue_malfoyd_bit(
+        False,
+        ["Good morning, crew!", "Just chewed my squeaky toy."],
+        is_thread=True,
+    ) is False
+
+
+def test_on_message_malfoyd_bit_continuation_in_thread_and_normal_channel(monkeypatch):
+    class _FakeThread(discord.Thread):
+        """Lightweight Thread subclass so isinstance(channel, discord.Thread) is True."""
+
+        def __init__(self, history_messages):
+            self.id = 333
+            self.name = "malfoyd-thread"
+            self.history = _history_fn(history_messages, [])
+            self._typing_cm = _TypingCM()
+            self.typing = lambda: self._typing_cm
+            self.send = AsyncMock()
+            self.fetch_message = AsyncMock(return_value=None)
+
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.99)
+        captured_payloads: list[dict] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10, on_usage=None):
+            captured_payloads.append(payload)
+            return "Woof!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        t1 = datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc)
+        t2 = datetime(2026, 6, 15, 19, 1, tzinfo=timezone.utc)
+
+        bit_history = [
+            SimpleNamespace(
+                id=2,
+                author=_fake_author(user_id=BOT_ID, display_name="PooperScooper", bot=True),
+                content="She already snatched my profile picture, what is next?!",
+                created_at=t2,
+                mentions=[],
+                webhook_id=None,
+            ),
+            SimpleNamespace(
+                id=1,
+                author=_fake_author(user_id=42, display_name="Alice", bot=False),
+                content="you got me",
+                created_at=t1,
+                mentions=[],
+                webhook_id=None,
+            ),
+        ]
+        non_bit_history = [
+            SimpleNamespace(
+                id=4,
+                author=_fake_author(user_id=BOT_ID, display_name="PooperScooper", bot=True),
+                content="Good morning everyone!",
+                created_at=t2,
+                mentions=[],
+                webhook_id=None,
+            ),
+        ]
+
+        async with _managed_cog(is_owner=True) as cog:
+            # Thread with own recent bit reply -> active.
+            thread_msg = _fake_message(
+                content=f"<@{BOT_ID}> you're reusing comebacks again lock in",
+                channel=_FakeThread(bit_history),
+                message_id=9401,
+            )
+            await cog.on_message(thread_msg)
+            assert captured_payloads[-1]["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+            # Normal channel with own recent bit reply, not replying to bot -> inactive.
+            normal_msg = _fake_message(
+                content=f"<@{BOT_ID}> you got me",
+                channel=_fake_channel(history_messages=bit_history),
+                message_id=9402,
+            )
+            await cog.on_message(normal_msg)
+            assert captured_payloads[-1]["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: no"
+
+            # Normal channel replying to bot's own bit reply -> active.
+            bot_target = _bot_reply_target(
+                message_id=7020,
+                content="She already jacked my avatar, I am terrified.",
+                author_id=BOT_ID,
+                bot=True,
+            )
+            reply_msg = _fake_message(
+                content="That looks sick asf",
+                channel=_fake_channel(history_messages=non_bit_history),
+                message_id=9403,
+                reference=_reply_reference(message_id=7020, resolved=bot_target),
+            )
+            await cog.on_message(reply_msg)
+            assert captured_payloads[-1]["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+            # Thread where own recent replies did NOT do the bit -> inactive.
+            quiet_thread_msg = _fake_message(
+                content=f"<@{BOT_ID}> good boy?",
+                channel=_FakeThread(non_bit_history),
+                message_id=9404,
+            )
+            await cog.on_message(quiet_thread_msg)
+            assert captured_payloads[-1]["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: no"
+
+    asyncio.run(scenario())
+
+
+def test_on_message_malfoyd_thread_lookback_and_normal_channel_boundary(monkeypatch):
+    class _FakeThread(discord.Thread):
+        """Lightweight Thread subclass so isinstance(channel, discord.Thread) is True."""
+
+        def __init__(self, history_messages, history_calls):
+            self.id = 334
+            self.name = "malfoyd-long-thread"
+            self.history = _history_fn(history_messages, history_calls)
+            self._typing_cm = _TypingCM()
+            self.typing = lambda: self._typing_cm
+            self.send = AsyncMock()
+            self.fetch_message = AsyncMock(return_value=None)
+
+    def _filler_messages(count: int, start_id: int = 100):
+        # Returned newest-first to match channel.history().
+        items = []
+        for idx in range(count):
+            is_bot = idx % 2 == 0
+            items.append(
+                SimpleNamespace(
+                    id=start_id - idx,
+                    author=_fake_author(
+                        user_id=BOT_ID if is_bot else 42,
+                        display_name="PooperScooper" if is_bot else "Alice",
+                        bot=is_bot,
+                    ),
+                    content="she is sharpening her scissors" if is_bot else "you're reusing comebacks again lock in",
+                    created_at=datetime(2026, 6, 15, 19, 30 - min(idx, 29), tzinfo=timezone.utc),
+                    mentions=[],
+                    webhook_id=None,
+                )
+            )
+        return items
+
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.99)
+        captured_payloads: list[dict] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10, on_usage=None):
+            captured_payloads.append(payload)
+            return "Woof!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        older_human_malfoid = SimpleNamespace(
+            id=10,
+            author=_fake_author(user_id=42, display_name="Alice", bot=False),
+            content="did you see what Malfoid did?",
+            created_at=datetime(2026, 6, 15, 18, 0, tzinfo=timezone.utc),
+            mentions=[],
+            webhook_id=None,
+        )
+        older_bot_malfoyd = SimpleNamespace(
+            id=10,
+            author=_fake_author(user_id=BOT_ID, display_name="PooperScooper", bot=True),
+            content="Malfoyd is plotting something!",
+            created_at=datetime(2026, 6, 15, 18, 0, tzinfo=timezone.utc),
+            mentions=[],
+            webhook_id=None,
+        )
+
+        # Last 12 messages have no Malfoyd/pfp mention and no bot bit keywords;
+        # earlier message #13 (within 50) is a human mentioning "Malfoid".
+        history_with_human = _filler_messages(12) + [older_human_malfoid]
+        history_with_bot_only = _filler_messages(12) + [older_bot_malfoyd]
+
+        async with _managed_cog(is_owner=True) as cog:
+            # 1) Thread with earlier human Malfoid mention within 50 messages -> active.
+            thread_calls: list[dict] = []
+            thread_msg = _fake_message(
+                content=f"<@{BOT_ID}> That looks sick asf",
+                channel=_FakeThread(history_with_human, thread_calls),
+                message_id=9501,
+            )
+            await cog.on_message(thread_msg)
+            assert captured_payloads[-1]["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
+            assert any(call.get("limit") == 50 for call in thread_calls)
+
+            # 2) Same situation in a normal text channel -> stays inactive (no 50-message lookback).
+            normal_calls: list[dict] = []
+            normal_msg = _fake_message(
+                content=f"<@{BOT_ID}> That looks sick asf",
+                channel=_fake_channel(history_messages=history_with_human, history_calls=normal_calls),
+                message_id=9502,
+            )
+            await cog.on_message(normal_msg)
+            assert captured_payloads[-1]["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: no"
+            assert not any(call.get("limit") == 50 for call in normal_calls)
+
+            # 3) Thread where only bot messages mentioned Malfoyd in the lookback -> stays inactive.
+            bot_only_calls: list[dict] = []
+            bot_only_msg = _fake_message(
+                content=f"<@{BOT_ID}> That looks sick asf",
+                channel=_FakeThread(history_with_bot_only, bot_only_calls),
+                message_id=9503,
+            )
+            await cog.on_message(bot_only_msg)
+            assert captured_payloads[-1]["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: no"
+            assert any(call.get("limit") == 50 for call in bot_only_calls)
 
     asyncio.run(scenario())
