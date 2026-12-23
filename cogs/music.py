@@ -57,6 +57,8 @@ TRACK_FINISHED_SHORT_RATIO = 0.25
 TRACK_CONSECUTIVE_FAILURE_CAP = 3
 TRACK_FAILURE_BACKOFF_SECONDS = 1.5
 TRACK_HTTP_403_MAX_RETRIES = 2
+TRACK_HTTP_403_EXCEPTION_WAIT_SECONDS = 0.5
+TRACK_HTTP_403_LATE_CANDIDATE_TTL_SECONDS = 5.0
 _TRACK_HTTP_403_CAUSE_MARKER = "Not success status code: 403"
 MAX_QUEUE = 2000
 FLOW_PLAYLIST_LOAD_CONCURRENCY = 4
@@ -1279,6 +1281,32 @@ def is_rapid_track_failure(
     return True
 
 
+def looks_like_possible_early_failure(
+    *,
+    end_reason: str | None,
+    played_for: float,
+    length_ms: int | None,
+    user_skipped: bool,
+    resumed_track: bool = False,
+    resumed_from_pause: bool = False,
+) -> bool:
+    """True when a track end may be an early failure whose HTTP 403 exception is still in flight."""
+    if user_skipped:
+        return False
+    if end_reason == "loadFailed":
+        return True
+    if end_reason == "finished":
+        if resumed_track or resumed_from_pause:
+            return False
+        return is_rapid_track_failure(
+            end_reason=end_reason,
+            played_for=played_for,
+            length_ms=length_ms,
+            user_skipped=user_skipped,
+        )
+    return False
+
+
 def is_http_403_track_exception(exception: object) -> bool:
     """True when a Lavalink TrackException was caused by an upstream HTTP 403."""
     if exception is None:
@@ -1384,6 +1412,32 @@ class _NodeRecovery:
     active_lavalink_track: object = None
 
 
+@dataclass
+class _Late403RetryCandidate:
+    """Snapshot of the track that just ended without retrying, in case a late 403 arrives."""
+
+    entry: MusicEntry
+    lavalink_track: object
+    token: int
+    retry_count: int
+    requeued: bool
+    mode_generation: int
+    end_reason: str | None
+    created_at: float
+    failure_count_key: object = None
+    prev_failure_count: int | None = None
+    had_failure_count_incremented: bool = False
+
+
+@dataclass
+class _PendingLate403Retry:
+    """Retry scheduled by a late HTTP 403 after the track-end decision already ran."""
+
+    entry: MusicEntry
+    retry_count: int
+    requeued: bool
+
+
 class GuildSession:
     """Playback state for one Discord server.
 
@@ -1436,10 +1490,18 @@ class GuildSession:
         self.carried_load_failed_tracks: deque = deque(maxlen=TRACK_HTTP_403_MAX_RETRIES)
         self.suppressed_stopped_tracks: tuple = ()
         self.suppressed_stopped_token = 0
+        self.http_403_wait_event = asyncio.Event()
+        self.late_403_retry_event = asyncio.Event()
+        self.late_403_candidate: _Late403RetryCandidate | None = None
+        self.pending_late_403_retry: _PendingLate403Retry | None = None
 
     @property
     def consecutive_failures(self) -> int:
         return max(self.track_failure_counts.values(), default=0)
+
+    def clear_late_403_state(self) -> None:
+        self.late_403_candidate = None
+        self.pending_late_403_retry = None
 
     def reset_modes(self) -> None:
         self.repeat_enabled = False
@@ -1453,6 +1515,7 @@ class GuildSession:
 
     def put(self, entry) -> None:
         """Queue a track and wake the player. Caller holds the session lock."""
+        self.late_403_candidate = None
         self.music_queue.put_nowait(entry)
         self.queue_ready.set()
 
@@ -2685,6 +2748,126 @@ class Music(Cog):
         session.active_lavalink_track = None
 
     @staticmethod
+    def _unretire_candidate_tracks_locked(
+        session: GuildSession,
+        candidate: _Late403RetryCandidate,
+    ) -> None:
+        """Remove a candidate's track(s) from retired_tracks before replaying it as a retry."""
+        kept = [
+            old
+            for old in session.retired_tracks
+            if not tracks_match(old, candidate.entry.track)
+            and (
+                candidate.lavalink_track is None
+                or not tracks_match(old, candidate.lavalink_track)
+            )
+        ]
+        session.retired_tracks.clear()
+        session.retired_tracks.extend(kept)
+
+    async def _try_schedule_late_403_retry(
+        self,
+        session: GuildSession,
+        player,
+        track,
+    ) -> bool:
+        """Schedule a retry when a matching HTTP 403 arrives after the track-end decision ran."""
+        if track is None or getattr(self, "_unloading", False):
+            return False
+        async with session.lock:
+            if session.current_entry is not None:
+                return False
+            candidate = session.late_403_candidate
+            if candidate is None:
+                return False
+            if (self._clock() - candidate.created_at) >= TRACK_HTTP_403_LATE_CANDIDATE_TTL_SECONDS:
+                session.late_403_candidate = None
+                return False
+            matched = tracks_match(track, candidate.entry.track) or (
+                candidate.lavalink_track is not None
+                and tracks_match(track, candidate.lavalink_track)
+            )
+            if not matched:
+                return False
+
+            guild = getattr(candidate.entry.ctx, "guild", None)
+            active_player = self._get_player(guild) if guild is not None else None
+            if active_player is None:
+                active_player = player
+            radio_active = session.radio is not None and not session.radio.stopping
+            paused = bool(getattr(active_player, "paused", False)) if active_player is not None else False
+            playing = bool(getattr(active_player, "playing", False)) if active_player is not None else False
+            voice_dead = (
+                self._voice_is_dead(guild, active_player)
+                if guild is not None
+                else active_player is None
+            )
+            blocked = (
+                session.halt
+                or session.node_disconnected
+                or session.user_skipped
+                or session.resume_entry is not None
+                or session.pending_late_403_retry is not None
+                or radio_active
+                or paused
+                or playing
+                or voice_dead
+                or session.mode_generation != candidate.mode_generation
+            )
+            if blocked:
+                session.late_403_candidate = None
+                log.info(
+                    "Skipping late HTTP 403 retry for %r in guild %s "
+                    "(halt=%s, node_lost=%s, skipped=%s, radio=%s, paused=%s, playing=%s, voice_dead=%s)",
+                    entry_display_title(candidate.entry),
+                    session.guild_id,
+                    session.halt,
+                    session.node_disconnected,
+                    session.user_skipped,
+                    radio_active,
+                    paused,
+                    playing,
+                    voice_dead,
+                )
+                return True
+
+            if candidate.retry_count >= TRACK_HTTP_403_MAX_RETRIES:
+                session.late_403_candidate = None
+                log.warning(
+                    "HTTP 403 retries exhausted (%d/%d) for %r in guild %s; not replaying late 403",
+                    candidate.retry_count,
+                    TRACK_HTTP_403_MAX_RETRIES,
+                    entry_display_title(candidate.entry),
+                    session.guild_id,
+                )
+                return True
+
+            session.late_403_candidate = None
+            if candidate.had_failure_count_incremented and candidate.failure_count_key is not None:
+                if candidate.prev_failure_count:
+                    session.track_failure_counts[candidate.failure_count_key] = candidate.prev_failure_count
+                else:
+                    session.track_failure_counts.pop(candidate.failure_count_key, None)
+            self._unretire_candidate_tracks_locked(session, candidate)
+            next_retry_count = candidate.retry_count + 1
+            session.pending_late_403_retry = _PendingLate403Retry(
+                entry=candidate.entry,
+                retry_count=next_retry_count,
+                requeued=candidate.requeued,
+            )
+            session.late_403_retry_event.set()
+            log.info(
+                "Retrying %r after late HTTP 403 (retry %d/%d) in guild %s (end_reason=%s)",
+                entry_display_title(candidate.entry),
+                next_retry_count,
+                TRACK_HTTP_403_MAX_RETRIES,
+                session.guild_id,
+                candidate.end_reason,
+            )
+            self._ensure_player_task(session)
+            return True
+
+    @staticmethod
     def _guild_id_from_player(player) -> int | None:
         guild = getattr(player, "guild", None)
         if guild is None:
@@ -3738,6 +3921,9 @@ class Music(Cog):
                         session.mode_generation += 1
                         radio_gen = session.mode_generation
                         session.radio = radio
+                        session.clear_late_403_state()
+                    session.http_403_wait_event.set()
+                    session.late_403_retry_event.set()
 
         if aborted_before_play:
             await self._finish_aborted_interaction(ctx, interaction=interaction)
@@ -4062,18 +4248,53 @@ class Music(Cog):
         if self._signal_radio(guild_id, track, check_track=True):
             return
         session = self._sessions.get(guild_id) if guild_id is not None else None
+        is_403 = is_http_403_track_exception(getattr(payload, "exception", None))
         token: int | None = None
         if session is not None:
-            if self._is_late_end_for_old_track(session, track):
-                log.debug("Ignoring late track exception for old track in guild %s", guild_id)
+            if session.current_entry is not None:
+                if self._is_late_end_for_old_track(session, track):
+                    current_track = session.current_entry.track
+                    log.info(
+                        "Ignoring late track exception for old track in guild %s "
+                        "(exception=%r [%s], current=%r [%s])",
+                        guild_id,
+                        getattr(track, "title", None),
+                        getattr(track, "identifier", None),
+                        getattr(current_track, "title", None),
+                        getattr(current_track, "identifier", None),
+                    )
+                    return
+                token = session.active_playback_token or None
+                session.had_track_exception = True
+                if is_403:
+                    session.had_http_403_exception = True
+                session.http_403_wait_event.set()
+                if (
+                    track is not None
+                    and session.active_playback_token > 0
+                    and session.last_end_reason is None
+                ):
+                    session.suppressed_load_failed_track = track
+                    session.suppressed_load_failed_token = session.active_playback_token
+                self._signal_guild(guild_id, token=token)
                 return
-            token = session.active_playback_token or None
-            session.had_track_exception = True
-            if is_http_403_track_exception(getattr(payload, "exception", None)):
-                session.had_http_403_exception = True
-            if track is not None and session.active_playback_token > 0:
-                session.suppressed_load_failed_track = track
-                session.suppressed_load_failed_token = session.active_playback_token
+
+            if is_403 and await self._try_schedule_late_403_retry(session, payload.player, track):
+                return
+
+            current_track = (
+                session.current_entry.track if session.current_entry is not None else None
+            )
+            log.info(
+                "Ignoring late track exception for old track in guild %s "
+                "(exception=%r [%s], current=%r [%s])",
+                guild_id,
+                getattr(track, "title", None),
+                getattr(track, "identifier", None),
+                getattr(current_track, "title", None),
+                getattr(current_track, "identifier", None),
+            )
+            return
         self._signal_guild(guild_id, token=token)
 
     @commands.Cog.listener()
@@ -4278,6 +4499,7 @@ class Music(Cog):
                 if session.pending_node_recovery is None:
                     session.pending_node_recovery = self._snapshot_guild_recovery(gid, guild, player)
                 session.node_disconnected = True
+                session.clear_late_403_state()
                 radio = session.radio
                 if radio is not None:
                     radio.disconnect_on_exit = False
@@ -4286,6 +4508,8 @@ class Music(Cog):
                     radio.resume_event.set()
                 self._cancel_radio_title_task_nowait(session, radio)
                 session.next_song.set()
+                session.http_403_wait_event.set()
+                session.late_403_retry_event.set()
                 session.queue_ready.set()
             except Exception:
                 log.exception("Failed handling node loss for guild %s", gid)
@@ -4606,10 +4830,14 @@ class Music(Cog):
             session.suppressed_load_failed_token = 0
             self._clear_carried_load_failed_locked(session)
             session.task = None
-            pending = not session.music_queue.empty() or (
-                session.repeat_enabled and session.repeated_entry is not None
-            )
             cancelling = current is not None and current.cancelling()
+            if cancelling or session.node_disconnected:
+                session.clear_late_403_state()
+            pending = (
+                not session.music_queue.empty()
+                or (session.repeat_enabled and session.repeated_entry is not None)
+                or session.pending_late_403_retry is not None
+            )
             if pending and not cancelling and not session.node_disconnected:
                 self._ensure_player_task(session)
             elif not cancelling and not session.node_disconnected:
@@ -4642,16 +4870,24 @@ class Music(Cog):
         retry_entry: MusicEntry | None = None
         retry_count = 0
         retry_requeued = False
+        current_task = asyncio.current_task()
+        async with session.lock:
+            if session.task is None and current_task is not None:
+                session.task = current_task
+            session.running = True
         try:
             while True:
                 resumed_track = False
                 play_started_at: float | None = None
                 is_retry = False
+                is_late_retry = False
                 async with session.lock:
                     pending_resume = session.resume_entry
                     pending_resume_lavalink = session.resume_lavalink_track
                     session.resume_entry = None
                     session.resume_lavalink_track = None
+                    if pending_resume is not None:
+                        session.clear_late_403_state()
                 if pending_resume is not None:
                     retry_entry = None
                     retry_count = 0
@@ -4695,6 +4931,8 @@ class Music(Cog):
                             session.suppressed_load_failed_token = 0
                             session.suppressed_stopped_tracks = ()
                             session.suppressed_stopped_token = 0
+                            session.http_403_wait_event.clear()
+                            session.late_403_candidate = None
                             session.next_song.clear()
                     if stopped:
                         await self.invalidate_current_np(session.guild_id, entry)
@@ -4714,17 +4952,34 @@ class Music(Cog):
                         retry_requeued = False
                         is_retry = True
                     else:
-                        retry_count = 0
-                        requeued = False
+                        pending_late_retry: _PendingLate403Retry | None = None
                         async with session.lock:
-                            self._clear_carried_load_failed_locked(session)
-                            if session.node_disconnected:
-                                return
-                            repeating = session.repeat_enabled and session.repeated_entry is not None
-                            if session.music_queue.empty() and not repeating:
-                                return
+                            pending_late_retry = session.pending_late_403_retry
+                            if pending_late_retry is not None:
+                                session.pending_late_403_retry = None
+                                session.late_403_retry_event.clear()
+                        if pending_late_retry is not None:
+                            entry = pending_late_retry.entry
+                            retry_count = pending_late_retry.retry_count
+                            requeued = pending_late_retry.requeued
+                            is_retry = True
+                            is_late_retry = True
+                        else:
+                            retry_count = 0
+                            requeued = False
+                            async with session.lock:
+                                self._clear_carried_load_failed_locked(session)
+                                if session.node_disconnected:
+                                    return
+                                if session.pending_late_403_retry is not None:
+                                    continue
+                                repeating = session.repeat_enabled and session.repeated_entry is not None
+                                if session.music_queue.empty() and not repeating:
+                                    return
+                                # Queue is legitimately advancing to a new track: drop any old late-403 candidate.
+                                session.late_403_candidate = None
 
-                        entry = await self._get_entry(session)
+                            entry = await self._get_entry(session)
 
                     skipped_retry = False
                     radio_started = False
@@ -4922,6 +5177,8 @@ class Music(Cog):
                                     self._clear_carried_load_failed_locked(session)
                                 session.suppressed_stopped_tracks = ()
                                 session.suppressed_stopped_token = 0
+                                session.http_403_wait_event.clear()
+                                session.late_403_candidate = None
                                 session.next_song.clear()
                         if radio_started:
                             retry_count = 0
@@ -4966,7 +5223,9 @@ class Music(Cog):
                                 if requeued:
                                     _discard_queued(session, entry)
                                     requeued = False
-                        if not is_retry:
+                        if is_late_retry:
+                            await self._refresh_live_card(entry.ctx.guild)
+                        if not is_retry or is_late_retry:
                             await self.refresh_music_presence()
                             async with session.lock:
                                 # halt is set before the status is cleared. This read
@@ -5009,6 +5268,32 @@ class Music(Cog):
                     player,
                     play_started_at=play_started_at,
                 )
+                async with session.lock:
+                    should_wait_for_403 = (
+                        not session.had_http_403_exception
+                        and not session.had_track_exception
+                        and not session.halt
+                        and not session.node_disconnected
+                        and not session.user_skipped
+                        and not (session.radio is not None and not session.radio.stopping)
+                        and not bool(getattr(player, "paused", False))
+                        and retry_count < TRACK_HTTP_403_MAX_RETRIES
+                        and looks_like_possible_early_failure(
+                            end_reason=session.last_end_reason,
+                            played_for=session.last_play_elapsed,
+                            length_ms=getattr(entry.track, "length", None),
+                            user_skipped=session.user_skipped,
+                            resumed_track=resumed_track,
+                            resumed_from_pause=session.resumed_from_pause,
+                        )
+                    )
+                    if should_wait_for_403:
+                        session.http_403_wait_event.clear()
+                if should_wait_for_403:
+                    await self._wait_event_or_watch(
+                        session.http_403_wait_event,
+                        TRACK_HTTP_403_EXCEPTION_WAIT_SECONDS,
+                    )
                 backoff_delay = 0.0
                 failure_notice_reason: str | None = None
                 should_retry_403 = False
@@ -5025,6 +5310,8 @@ class Music(Cog):
                     played_for = session.last_play_elapsed
                     radio_active = session.radio is not None and not session.radio.stopping
                     paused = bool(getattr(player, "paused", False))
+                    active_ll_before_retire = session.active_lavalink_track
+                    token_before_retire = session.active_playback_token
                     pending_load_failed = (
                         session.suppressed_load_failed_track
                         if (
@@ -5042,7 +5329,7 @@ class Music(Cog):
                         and not user_skipped
                         and not radio_active
                         and not paused
-                        and end_reason in (None, "loadFailed")
+                        and end_reason in (None, "loadFailed", "finished")
                     ):
                         if retry_count < TRACK_HTTP_403_MAX_RETRIES:
                             should_retry_403 = True
@@ -5056,11 +5343,15 @@ class Music(Cog):
                         session.suppressed_load_failed_token = 0
                         session.active_playback_token = 0
                         session.active_lavalink_track = None
+                        session.late_403_candidate = None
                     else:
                         self._clear_carried_load_failed_locked(session)
                         self._retire_active_track_locked(session, entry)
                         session.current_entry = None
 
+                    failure_count_key = None
+                    prev_failure_count: int | None = None
+                    had_failure_count_incremented = False
                     if not should_retry_403 and not stopped and not node_lost:
                         length_ms = getattr(entry.track, "length", None)
                         rapid_end = (
@@ -5079,8 +5370,11 @@ class Music(Cog):
                         entry_key = track_identity(entry.track) or id(entry.track)
                         will_replay = session.repeat_enabled or requeued
                         if failed and will_replay:
-                            failures = session.track_failure_counts.get(entry_key, 0) + 1
+                            prev_failure_count = session.track_failure_counts.get(entry_key, 0)
+                            failures = prev_failure_count + 1
                             session.track_failure_counts[entry_key] = failures
+                            failure_count_key = entry_key
+                            had_failure_count_incremented = True
                             if failures >= TRACK_CONSECUTIVE_FAILURE_CAP:
                                 disabled_repeat = False
                                 dropped_loop = False
@@ -5092,6 +5386,7 @@ class Music(Cog):
                                     _discard_queued(session, entry)
                                     dropped_loop = True
                                 session.track_failure_counts.pop(entry_key, None)
+                                had_failure_count_incremented = False
                                 if dropped_loop and session.music_queue.empty():
                                     session.loop_enabled = False
                                 if disabled_repeat:
@@ -5102,6 +5397,55 @@ class Music(Cog):
                                 backoff_delay = TRACK_FAILURE_BACKOFF_SECONDS * failures
                         else:
                             session.track_failure_counts.pop(entry_key, None)
+
+                    if (
+                        not should_retry_403
+                        and not exhausted_403_retries
+                        and not had_http_403
+                        and not had_exception
+                        and not stopped
+                        and not node_lost
+                        and not user_skipped
+                        and not radio_active
+                        and not paused
+                        and retry_count < TRACK_HTTP_403_MAX_RETRIES
+                        and failure_notice_reason is None
+                        and looks_like_possible_early_failure(
+                            end_reason=end_reason,
+                            played_for=played_for,
+                            length_ms=getattr(entry.track, "length", None),
+                            user_skipped=user_skipped,
+                            resumed_track=resumed_track,
+                            resumed_from_pause=session.resumed_from_pause,
+                        )
+                    ):
+                        session.late_403_candidate = _Late403RetryCandidate(
+                            entry=entry,
+                            lavalink_track=active_ll_before_retire,
+                            token=token_before_retire,
+                            retry_count=retry_count,
+                            requeued=requeued,
+                            mode_generation=session.mode_generation,
+                            end_reason=end_reason,
+                            created_at=self._clock(),
+                            failure_count_key=failure_count_key,
+                            prev_failure_count=prev_failure_count,
+                            had_failure_count_incremented=had_failure_count_incremented,
+                        )
+                        session.late_403_retry_event.clear()
+                    elif not should_retry_403:
+                        session.late_403_candidate = None
+
+                log.info(
+                    "Track end decision for %r in guild %s: end_reason=%s, had_http_403=%s, retry=%s (retry_count=%d/%d)",
+                    entry_display_title(entry),
+                    session.guild_id,
+                    end_reason,
+                    had_http_403,
+                    should_retry_403,
+                    retry_count,
+                    TRACK_HTTP_403_MAX_RETRIES,
+                )
 
                 if node_lost:
                     return
@@ -5131,7 +5475,7 @@ class Music(Cog):
                 if stopped or not self._playback_will_continue(session):
                     await self.invalidate_current_np(session.guild_id, entry)
                 elif backoff_delay > 0:
-                    await self._sleep(backoff_delay)
+                    await self._wait_event_or_watch(session.late_403_retry_event, backoff_delay)
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -5146,9 +5490,12 @@ class Music(Cog):
             session.drain()
             session.halt = False
             session.current_entry = None
+            session.clear_late_403_state()
             session.alone_notice_sent = False
             session.queue_ready.set()
         session.next_song.set()
+        session.http_403_wait_event.set()
+        session.late_403_retry_event.set()
         await self.invalidate_current_np(session.guild_id, entry)
         await self.refresh_music_presence()
         try:
@@ -5172,9 +5519,12 @@ class Music(Cog):
             session.drain()
             session.halt = False
             session.current_entry = None
+            session.clear_late_403_state()
             already_sent = session.alone_notice_sent
             session.alone_notice_sent = True
             session.queue_ready.set()
+        session.http_403_wait_event.set()
+        session.late_403_retry_event.set()
         if not already_sent:
             embed = discord.Embed(
                 title='Disconnecting to save my owner some bandwidth',
@@ -5212,11 +5562,14 @@ class Music(Cog):
             async with session.lock:
                 session.reset_modes()
                 session.drain()
+                session.clear_late_403_state()
                 session.alone_notice_sent = False
                 in_flight = session.current_entry is not None
                 session.halt = in_flight
                 session.queue_ready.set()
             session.next_song.set()
+            session.http_403_wait_event.set()
+            session.late_403_retry_event.set()
             player = self._get_player(guild)
             channel = getattr(player, "channel", None) if player is not None else None
             if channel is None:
@@ -5250,10 +5603,13 @@ class Music(Cog):
                 async with session.lock:
                     session.reset_modes()
                     session.drain()
+                    session.clear_late_403_state()
                     session.alone_notice_sent = False
                     session.halt = session.current_entry is not None
                     session.queue_ready.set()
                 session.next_song.set()
+                session.http_403_wait_event.set()
+                session.late_403_retry_event.set()
         await self._drop_voice_client(guild)
         await self.invalidate_current_np(guild.id)
         await self.refresh_music_presence()
@@ -5378,6 +5734,9 @@ class Music(Cog):
         if session is not None:
             token = session.active_playback_token or None
             session.user_skipped = True
+            session.clear_late_403_state()
+            session.http_403_wait_event.set()
+            session.late_403_retry_event.set()
             self._suppress_stopped_track(
                 session,
                 extra_track=getattr(player, "current", None),
@@ -5411,6 +5770,9 @@ class Music(Cog):
         player = self._get_player(interaction.guild)
         if player and player.playing:
             await player.pause(True)
+            session = self._sessions.get(interaction.guild.id)
+            if session is not None:
+                session.http_403_wait_event.set()
             await interaction.response.defer()
         else:
             await interaction.response.send_message("Nothing is playing.", ephemeral=True)
@@ -6290,6 +6652,9 @@ class Music(Cog):
         player = self._get_player(ctx.guild)
         if player and player.playing:
             await player.pause(True)
+            session = self._sessions.get(ctx.guild.id)
+            if session is not None:
+                session.http_403_wait_event.set()
             await self._refresh_live_card(ctx.guild)
 
     @commands.command()
@@ -6423,6 +6788,9 @@ class Music(Cog):
             session.resume_entry = None
             session.resume_lavalink_track = None
             session.node_disconnected = False
+            session.clear_late_403_state()
+            session.http_403_wait_event.set()
+            session.late_403_retry_event.set()
             if session.task is not None and not session.task.done():
                 session.task.cancel()
                 pending.append(session.task)

@@ -14,6 +14,8 @@ from cogs.music import (
     DEFAULT_RADIO_STATIONS,
     TRACK_CONSECUTIVE_FAILURE_CAP,
     TRACK_END_GRACE_SECONDS,
+    TRACK_HTTP_403_EXCEPTION_WAIT_SECONDS,
+    TRACK_HTTP_403_LATE_CANDIDATE_TTL_SECONDS,
     TRACK_HTTP_403_MAX_RETRIES,
     MusicEntry,
     RadioState,
@@ -1296,5 +1298,894 @@ def test_retry_own_non_403_exception_and_plain_load_failed_advance_normally(capl
         assert player2.played == [track_c, track_c, track_d]
         assert player2.stopped == 0
         _assert_no_track_end_timeout(caplog)
+
+    asyncio.run(scenario())
+
+
+def test_sequence_4_finished_end_before_403_exception_retries(caplog):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        _use_real_sleep(music)
+        guild, vc_chan, player = _setup_voice(guild_id=42)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+
+        track_a = playable("seq4-a", "Sequence 4 Track", length=3 * 3600 * 1000)
+        session = music._session(guild.id)
+        session.put(MusicEntry(track_a, ctx))
+
+        orig_play = player.play
+        attempts = 0
+
+        async def scripted_play(track, **kwargs):
+            nonlocal attempts
+            await orig_play(track, **kwargs)
+
+            async def emit():
+                nonlocal attempts
+                await asyncio.sleep(0)
+                attempts += 1
+                if attempts == 1:
+                    await music.on_wavelink_track_start(
+                        wavelink.TrackStartEventPayload(player=player, track=track)
+                    )
+                    clock.now += 2.6
+                    player._current = None
+                    player._playing = False
+                    # TrackEnd("finished") handled first, then 403 TrackException before decision.
+                    t_end = asyncio.create_task(
+                        music.on_wavelink_track_end(
+                            wavelink.TrackEndEventPayload(
+                                player=player, track=track, reason="finished"
+                            )
+                        )
+                    )
+                    t_exc = asyncio.create_task(
+                        music.on_wavelink_track_exception(
+                            wavelink.TrackExceptionEventPayload(
+                                player=player, track=track, exception=HTTP_403_EXCEPTION
+                            )
+                        )
+                    )
+                    await asyncio.gather(t_end, t_exc)
+                else:
+                    clock.now += 60.0
+                    player._current = None
+                    player._playing = False
+                    await music.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player, track=track, reason="finished"
+                        )
+                    )
+
+            asyncio.create_task(emit())
+
+        player.play = scripted_play
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            await asyncio.wait_for(music._run_guild_player(session), timeout=1.5)
+
+        assert player.played == [track_a, track_a]
+        assert player.stopped == 0
+        assert len(ctx.channel.sent) == 1
+        _assert_no_track_end_timeout(caplog)
+        assert any(
+            "end_reason=finished" in rec.message
+            and "had_http_403=True" in rec.message
+            and "retry=True" in rec.message
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("end_reason", ["loadFailed", "finished"])
+def test_sequences_6a_and_6b_end_then_delayed_403_exception_retries(caplog, end_reason):
+    """Covers both brief-wait wake-up and post-decision late-403 during card invalidation."""
+
+    async def scenario():
+        # Subcase 1: 403 arrives shortly after TrackEnd while the loop is waiting briefly
+        # before the decision (wakes early without sleeping the full wait).
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        _use_real_sleep(music)
+        guild, vc_chan, player = _setup_voice(guild_id=42)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+
+        track_a = playable(f"seq6-{end_reason}-a", "Delayed 403 Track", length=3 * 3600 * 1000)
+        session = music._session(guild.id)
+        session.put(MusicEntry(track_a, ctx))
+
+        orig_play = player.play
+        attempts = 0
+
+        async def scripted_play(track, **kwargs):
+            nonlocal attempts
+            await orig_play(track, **kwargs)
+
+            async def emit():
+                nonlocal attempts
+                await asyncio.sleep(0)
+                attempts += 1
+                if attempts == 1:
+                    await music.on_wavelink_track_start(
+                        wavelink.TrackStartEventPayload(player=player, track=track)
+                    )
+                    clock.now += 2.6
+                    player._current = None
+                    player._playing = False
+                    await music.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player, track=track, reason=end_reason
+                        )
+                    )
+                    # Let the player loop wake from _wait_for_track_end and enter the brief wait.
+                    for _ in range(15):
+                        await asyncio.sleep(0)
+                    await music.on_wavelink_track_exception(
+                        wavelink.TrackExceptionEventPayload(
+                            player=player, track=track, exception=HTTP_403_EXCEPTION
+                        )
+                    )
+                else:
+                    clock.now += 60.0
+                    player._current = None
+                    player._playing = False
+                    await music.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player, track=track, reason="finished"
+                        )
+                    )
+
+            asyncio.create_task(emit())
+
+        player.play = scripted_play
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            await asyncio.wait_for(music._run_guild_player(session), timeout=1.5)
+
+        assert player.played == [track_a, track_a]
+        assert player.stopped == 0
+        assert len(ctx.channel.sent) == 1
+        _assert_no_track_end_timeout(caplog)
+        assert any(
+            f"end_reason={end_reason}" in rec.message
+            and "had_http_403=True" in rec.message
+            and "retry=True" in rec.message
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+
+        # Subcase 2: 403 arrives AFTER the brief wait already expired and the decision ran
+        # (while invalidate_current_np is in flight).
+        clock2 = _Clock(1000.0)
+        music2 = _music(clock2)
+        _use_real_sleep(music2)
+        guild2, vc_chan2, player2 = _setup_voice(guild_id=43)
+        ctx2 = _FakeCtx(guild2, voice_channel=vc_chan2)
+
+        track_b = playable(f"seq6-late-{end_reason}", "Post-Decision 403 Track", length=3 * 3600 * 1000)
+        session2 = music2._session(guild2.id)
+        session2.put(MusicEntry(track_b, ctx2))
+
+        in_invalidate = asyncio.Event()
+        release_invalidate = asyncio.Event()
+        invalidate_calls = 0
+
+        async def slow_invalidate(gid, entry=None):
+            nonlocal invalidate_calls
+            invalidate_calls += 1
+            if invalidate_calls == 2:
+                # 1st call is inside present_now_playing; 2nd call is after decision chose not to retry.
+                in_invalidate.set()
+                await release_invalidate.wait()
+
+        music2.invalidate_current_np = slow_invalidate
+
+        orig_play2 = player2.play
+        attempts2 = 0
+
+        async def scripted_play2(track, **kwargs):
+            nonlocal attempts2
+            await orig_play2(track, **kwargs)
+
+            async def emit():
+                nonlocal attempts2
+                await asyncio.sleep(0)
+                attempts2 += 1
+                if attempts2 == 1:
+                    await music2.on_wavelink_track_start(
+                        wavelink.TrackStartEventPayload(player=player2, track=track)
+                    )
+                    clock2.now += 2.6
+                    player2._current = None
+                    player2._playing = False
+                    await music2.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player2, track=track, reason=end_reason
+                        )
+                    )
+                    # Wait until the brief wait expires, decision runs, and card edit starts.
+                    await in_invalidate.wait()
+                    assert session2.current_entry is None
+                    await music2.on_wavelink_track_exception(
+                        wavelink.TrackExceptionEventPayload(
+                            player=player2, track=track, exception=HTTP_403_EXCEPTION
+                        )
+                    )
+                    release_invalidate.set()
+                else:
+                    clock2.now += 60.0
+                    player2._current = None
+                    player2._playing = False
+                    await music2.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player2, track=track, reason="finished"
+                        )
+                    )
+
+            asyncio.create_task(emit())
+
+        player2.play = scripted_play2
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            await asyncio.wait_for(music2._run_guild_player(session2), timeout=2.0)
+
+        assert player2.played == [track_b, track_b]
+        assert player2.stopped == 0
+        assert len(ctx2.channel.sent) == 1
+        _assert_no_track_end_timeout(caplog)
+        assert any(
+            "after late HTTP 403 (retry 1/2)" in rec.message
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+
+    asyncio.run(scenario())
+
+
+def test_late_403_after_player_task_finished_retries_once_without_double_play(caplog, monkeypatch):
+    monkeypatch.setattr(music_module, "TRACK_HTTP_403_EXCEPTION_WAIT_SECONDS", 0.05)
+
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        _use_real_sleep(music)
+        guild, vc_chan, player = _setup_voice(guild_id=42)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+
+        track_a = playable("late-empty-a", "Empty Queue 403 Track", length=3 * 3600 * 1000)
+        unrelated = playable("unrelated-old", "Unrelated Old Track", length=180_000)
+        session = music._session(guild.id)
+        session.put(MusicEntry(track_a, ctx))
+
+        orig_play = player.play
+        attempts = 0
+        retry_finished = asyncio.Event()
+
+        async def scripted_play(track, **kwargs):
+            nonlocal attempts
+            await orig_play(track, **kwargs)
+
+            async def emit():
+                nonlocal attempts
+                await asyncio.sleep(0)
+                attempts += 1
+                if attempts == 1:
+                    await music.on_wavelink_track_start(
+                        wavelink.TrackStartEventPayload(player=player, track=track)
+                    )
+                    clock.now += 2.6
+                    player._current = None
+                    player._playing = False
+                    await music.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player, track=track, reason="loadFailed"
+                        )
+                    )
+                else:
+                    clock.now += 60.0
+                    player._current = None
+                    player._playing = False
+                    await music.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player, track=track, reason="finished"
+                        )
+                    )
+                    retry_finished.set()
+
+            asyncio.create_task(emit())
+
+        player.play = scripted_play
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            async with session.lock:
+                music._ensure_player_task(session)
+            assert session.task is not None
+            await asyncio.wait_for(session.task, timeout=1.5)
+
+            # Player task has completely finished with an empty queue.
+            assert session.task is None
+            assert session.running is False
+            assert session.current_entry is None
+            assert player.played == [track_a]
+
+            # A 403 for an unrelated old track must NOT trigger a replay or clear the candidate.
+            await music.on_wavelink_track_exception(
+                wavelink.TrackExceptionEventPayload(
+                    player=player, track=unrelated, exception=HTTP_403_EXCEPTION
+                )
+            )
+            assert session.task is None
+            assert player.played == [track_a]
+
+            # Now two matching late 403 exceptions arrive back-to-back -> must retry ONCE, never double-play.
+            await asyncio.gather(
+                music.on_wavelink_track_exception(
+                    wavelink.TrackExceptionEventPayload(
+                        player=player, track=track_a, exception=HTTP_403_EXCEPTION
+                    )
+                ),
+                music.on_wavelink_track_exception(
+                    wavelink.TrackExceptionEventPayload(
+                        player=player, track=track_a, exception=HTTP_403_EXCEPTION
+                    )
+                ),
+            )
+            await asyncio.wait_for(retry_finished.wait(), timeout=1.5)
+            if session.task is not None:
+                await asyncio.wait_for(session.task, timeout=1.5)
+
+        assert player.played == [track_a, track_a]
+        assert player.stopped == 0
+        assert len(ctx.channel.sent) == 1
+        _assert_no_track_end_timeout(caplog)
+        assert any(
+            "Ignoring late track exception for old track in guild 42" in rec.message
+            and "Unrelated Old Track" in rec.message
+            and "unrelated-old" in rec.message
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+        assert any(
+            "Retrying 'Empty Queue 403 Track' after late HTTP 403 (retry 1/2) in guild 42" in rec.message
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+
+    asyncio.run(scenario())
+
+
+def test_late_403_after_queue_advanced_to_different_track_does_not_replay_old_track(caplog, monkeypatch):
+    monkeypatch.setattr(music_module, "TRACK_HTTP_403_EXCEPTION_WAIT_SECONDS", 0.05)
+
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        _use_real_sleep(music)
+        guild, vc_chan, player = _setup_voice(guild_id=42)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+
+        track_a = playable("adv-a", "Old Track A", length=180_000)
+        track_b = playable("adv-b", "New Track B", length=180_000)
+        entry_b = MusicEntry(track_b, ctx)
+        session = music._session(guild.id)
+        session.put(MusicEntry(track_a, ctx))
+        session.put(entry_b)
+
+        b_playing = asyncio.Event()
+        allow_b_finish = asyncio.Event()
+        orig_play = player.play
+
+        async def scripted_play(track, **kwargs):
+            await orig_play(track, **kwargs)
+            if track is track_a:
+                async def fail_a():
+                    await asyncio.sleep(0)
+                    await music.on_wavelink_track_start(
+                        wavelink.TrackStartEventPayload(player=player, track=track_a)
+                    )
+                    clock.now += 2.0
+                    player._current = None
+                    player._playing = False
+                    await music.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player, track=track_a, reason="loadFailed"
+                        )
+                    )
+
+                asyncio.create_task(fail_a())
+            else:
+                async def play_b():
+                    await asyncio.sleep(0)
+                    await music.on_wavelink_track_start(
+                        wavelink.TrackStartEventPayload(player=player, track=track_b)
+                    )
+                    b_playing.set()
+                    await allow_b_finish.wait()
+                    clock.now += 60.0
+                    player._current = None
+                    player._playing = False
+                    await music.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player, track=track_b, reason="finished"
+                        )
+                    )
+
+                asyncio.create_task(play_b())
+
+        player.play = scripted_play
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            runner = asyncio.create_task(music._run_guild_player(session))
+            await asyncio.wait_for(b_playing.wait(), timeout=1.5)
+            assert session.current_entry is entry_b
+            assert session.late_403_candidate is None
+
+            # Late 403 for old Track A arrives while Track B is playing -> must be ignored at INFO.
+            await music.on_wavelink_track_exception(
+                wavelink.TrackExceptionEventPayload(
+                    player=player, track=track_a, exception=HTTP_403_EXCEPTION
+                )
+            )
+            for _ in range(5):
+                await asyncio.sleep(0)
+            assert session.current_entry is entry_b
+            assert not session.next_song.is_set()
+            assert player.played == [track_a, track_b]
+
+            allow_b_finish.set()
+            await asyncio.wait_for(runner, timeout=1.5)
+
+        assert player.played == [track_a, track_b]
+        assert player.stopped == 0
+        _assert_no_track_end_timeout(caplog)
+        assert any(
+            "Ignoring late track exception for old track in guild 42" in rec.message
+            and "Old Track A" in rec.message
+            and "adv-a" in rec.message
+            and "New Track B" in rec.message
+            and "adv-b" in rec.message
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+
+    asyncio.run(scenario())
+
+
+def test_normal_full_length_finish_is_not_delayed_and_not_retried(caplog):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        _use_real_sleep(music)
+        guild, vc_chan, player = _setup_voice(guild_id=42)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+
+        track_a = playable("full-a", "Normal Full Track", length=180_000)
+        session = music._session(guild.id)
+        session.put(MusicEntry(track_a, ctx))
+
+        orig_play = player.play
+
+        async def scripted_play(track, **kwargs):
+            await orig_play(track, **kwargs)
+
+            async def emit():
+                await asyncio.sleep(0)
+                await music.on_wavelink_track_start(
+                    wavelink.TrackStartEventPayload(player=player, track=track)
+                )
+                clock.now += 180.0
+                player._current = None
+                player._playing = False
+                await music.on_wavelink_track_end(
+                    wavelink.TrackEndEventPayload(
+                        player=player, track=track, reason="finished"
+                    )
+                )
+
+            asyncio.create_task(emit())
+
+        player.play = scripted_play
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            await asyncio.wait_for(music._run_guild_player(session), timeout=1.0)
+
+        assert player.played == [track_a]
+        assert player.stopped == 0
+        # No brief 403 wait was scheduled for a normal full-length finish.
+        assert TRACK_HTTP_403_EXCEPTION_WAIT_SECONDS not in music._slept
+        assert all(s >= TRACK_END_GRACE_SECONDS for s in music._slept)
+        _assert_no_track_end_timeout(caplog)
+        assert any(
+            "end_reason=finished" in rec.message
+            and "had_http_403=False" in rec.message
+            and "retry=False" in rec.message
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+
+    asyncio.run(scenario())
+
+
+def test_late_403_path_respects_all_guards_and_retry_cap(caplog, monkeypatch):
+    monkeypatch.setattr(music_module, "TRACK_HTTP_403_EXCEPTION_WAIT_SECONDS", 0.02)
+
+    async def _run_until_idle(music, guild_id: int, track):
+        guild, vc_chan, player = _setup_voice(guild_id=guild_id)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+        session = music._session(guild.id)
+        session.put(MusicEntry(track, ctx))
+        orig_play = player.play
+
+        async def fail_once(t, **kwargs):
+            await orig_play(t, **kwargs)
+
+            async def emit():
+                await asyncio.sleep(0)
+                await music.on_wavelink_track_start(
+                    wavelink.TrackStartEventPayload(player=player, track=t)
+                )
+                music._clock.now += 2.0
+                player._current = None
+                player._playing = False
+                await music.on_wavelink_track_end(
+                    wavelink.TrackEndEventPayload(player=player, track=t, reason="loadFailed")
+                )
+
+            asyncio.create_task(emit())
+
+        player.play = fail_once
+        async with session.lock:
+            music._ensure_player_task(session)
+        await asyncio.wait_for(session.task, timeout=1.0)
+        assert session.task is None
+        assert player.played == [track]
+        return guild, ctx, player, session
+
+    async def scenario():
+        # 1. User skip after idle -> late 403 must NOT replay.
+        music1 = _music(_Clock(1000.0))
+        _use_real_sleep(music1)
+        t1 = playable("guard-skip", "Guard Skip")
+        guild1, _ctx1, player1, session1 = await _run_until_idle(music1, 51, t1)
+        await music1._skip_playing(guild1)
+        await music1.on_wavelink_track_exception(
+            wavelink.TrackExceptionEventPayload(player=player1, track=t1, exception=HTTP_403_EXCEPTION)
+        )
+        await asyncio.sleep(0.02)
+        assert session1.task is None
+        assert player1.played == [t1]
+
+        # 2. User stop after idle -> late 403 must NOT replay.
+        music2 = _music(_Clock(1000.0))
+        _use_real_sleep(music2)
+        t2 = playable("guard-stop", "Guard Stop")
+        guild2, _ctx2, player2, session2 = await _run_until_idle(music2, 52, t2)
+        await music2._stop_session(guild2)
+        await music2.on_wavelink_track_exception(
+            wavelink.TrackExceptionEventPayload(player=player2, track=t2, exception=HTTP_403_EXCEPTION)
+        )
+        await asyncio.sleep(0.02)
+        assert session2.task is None
+        assert player2.played == [t2]
+
+        # 3. Paused player -> late 403 must NOT replay.
+        music3 = _music(_Clock(1000.0))
+        _use_real_sleep(music3)
+        t3 = playable("guard-pause", "Guard Pause")
+        _guild3, _ctx3, player3, session3 = await _run_until_idle(music3, 53, t3)
+        await player3.pause(True)
+        await music3.on_wavelink_track_exception(
+            wavelink.TrackExceptionEventPayload(player=player3, track=t3, exception=HTTP_403_EXCEPTION)
+        )
+        await asyncio.sleep(0.02)
+        assert session3.task is None
+        assert player3.played == [t3]
+
+        # 4. Radio active -> late 403 must NOT replay.
+        music4 = _music(_Clock(1000.0))
+        _use_real_sleep(music4)
+        t4 = playable("guard-radio", "Guard Radio")
+        _guild4, ctx4, player4, session4 = await _run_until_idle(music4, 54, t4)
+        session4.radio = RadioState(DEFAULT_RADIO_STATIONS[0], ctx4, idle_seconds=120.0)
+        await music4.on_wavelink_track_exception(
+            wavelink.TrackExceptionEventPayload(player=player4, track=t4, exception=HTTP_403_EXCEPTION)
+        )
+        await asyncio.sleep(0.02)
+        assert session4.task is None
+        assert player4.played == [t4]
+
+        # 5. Node lost -> late 403 must NOT replay.
+        music5 = _music(_Clock(1000.0))
+        _use_real_sleep(music5)
+        t5 = playable("guard-node", "Guard Node")
+        _guild5, _ctx5, player5, session5 = await _run_until_idle(music5, 55, t5)
+        session5.node_disconnected = True
+        await music5.on_wavelink_track_exception(
+            wavelink.TrackExceptionEventPayload(player=player5, track=t5, exception=HTTP_403_EXCEPTION)
+        )
+        await asyncio.sleep(0.02)
+        assert session5.task is None
+        assert player5.played == [t5]
+
+        # 6. Retry cap of 2 still enforced across late-403 retries.
+        music6 = _music(_Clock(1000.0))
+        _use_real_sleep(music6)
+        t6 = playable("guard-cap", "Guard Cap")
+        _guild6, _ctx6, player6, session6 = await _run_until_idle(music6, 56, t6)
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            # Late 403 #1 -> retry 1/2 (also fails with loadFailed, then finishes idle).
+            await music6.on_wavelink_track_exception(
+                wavelink.TrackExceptionEventPayload(player=player6, track=t6, exception=HTTP_403_EXCEPTION)
+            )
+            assert session6.task is not None
+            await asyncio.wait_for(session6.task, timeout=1.0)
+            assert player6.played == [t6, t6]
+
+            # Late 403 #2 -> retry 2/2 (also fails with loadFailed, then finishes idle).
+            await music6.on_wavelink_track_exception(
+                wavelink.TrackExceptionEventPayload(player=player6, track=t6, exception=HTTP_403_EXCEPTION)
+            )
+            assert session6.task is not None
+            await asyncio.wait_for(session6.task, timeout=1.0)
+            assert player6.played == [t6, t6, t6]
+
+            # Late 403 #3 -> cap of 2 already reached, must NOT retry a 3rd time!
+            await music6.on_wavelink_track_exception(
+                wavelink.TrackExceptionEventPayload(player=player6, track=t6, exception=HTTP_403_EXCEPTION)
+            )
+            await asyncio.sleep(0.02)
+            assert session6.task is None
+            assert player6.played == [t6, t6, t6]
+
+        _assert_no_track_end_timeout(caplog)
+
+    asyncio.run(scenario())
+
+
+def test_late_403_after_normal_full_length_finish_does_not_replay(caplog):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        _use_real_sleep(music)
+        guild, vc_chan, player = _setup_voice(guild_id=42)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+
+        track_a = playable("full-idle-a", "Normal Full Track", length=180_000)
+        session = music._session(guild.id)
+        session.put(MusicEntry(track_a, ctx))
+
+        orig_play = player.play
+
+        async def scripted_play(track, **kwargs):
+            await orig_play(track, **kwargs)
+
+            async def emit():
+                await asyncio.sleep(0)
+                await music.on_wavelink_track_start(
+                    wavelink.TrackStartEventPayload(player=player, track=track)
+                )
+                clock.now += 180.0
+                player._current = None
+                player._playing = False
+                await music.on_wavelink_track_end(
+                    wavelink.TrackEndEventPayload(
+                        player=player, track=track, reason="finished"
+                    )
+                )
+
+            asyncio.create_task(emit())
+
+        player.play = scripted_play
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            async with session.lock:
+                music._ensure_player_task(session)
+            assert session.task is not None
+            await asyncio.wait_for(session.task, timeout=1.0)
+
+            assert session.task is None
+            assert session.running is False
+            assert session.current_entry is None
+            assert session.late_403_candidate is None
+            assert player.played == [track_a]
+
+            await music.on_wavelink_track_exception(
+                wavelink.TrackExceptionEventPayload(
+                    player=player, track=track_a, exception=HTTP_403_EXCEPTION
+                )
+            )
+            await asyncio.sleep(0.02)
+
+        assert session.task is None
+        assert session.running is False
+        assert session.pending_late_403_retry is None
+        assert player.played == [track_a]
+        assert player.stopped == 0
+        _assert_no_track_end_timeout(caplog)
+        assert any(
+            "Ignoring late track exception for old track in guild 42" in rec.message
+            and "Normal Full Track" in rec.message
+            and "full-idle-a" in rec.message
+            for rec in caplog.records
+            if rec.levelno == logging.INFO
+        )
+
+    asyncio.run(scenario())
+
+
+def test_late_403_after_track_end_timeout_reason_none_does_not_replay(caplog):
+    async def scenario():
+        clock = _Clock(1000.0)
+        music = _music(clock)
+        guild, vc_chan, player = _setup_voice(guild_id=42)
+        ctx = _FakeCtx(guild, voice_channel=vc_chan)
+
+        track_a = playable("timeout-none-a", "Timed Out Track", length=30_000)
+        session = music._session(guild.id)
+        session.put(MusicEntry(track_a, ctx))
+
+        orig_play = player.play
+
+        async def scripted_play(track, **kwargs):
+            await orig_play(track, **kwargs)
+            await music.on_wavelink_track_start(
+                wavelink.TrackStartEventPayload(player=player, track=track)
+            )
+
+        player.play = scripted_play
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            async with session.lock:
+                music._ensure_player_task(session)
+            assert session.task is not None
+            await asyncio.wait_for(session.task, timeout=1.0)
+
+            assert session.task is None
+            assert session.running is False
+            assert session.current_entry is None
+            assert session.last_end_reason is None
+            assert session.late_403_candidate is None
+            assert player.played == [track_a]
+
+            await music.on_wavelink_track_exception(
+                wavelink.TrackExceptionEventPayload(
+                    player=player, track=track_a, exception=HTTP_403_EXCEPTION
+                )
+            )
+            await asyncio.sleep(0.02)
+
+        assert session.task is None
+        assert session.running is False
+        assert session.pending_late_403_retry is None
+        assert player.played == [track_a]
+        assert any(
+            "No track-end event" in rec.message for rec in caplog.records
+        )
+
+    asyncio.run(scenario())
+
+
+def test_late_403_candidate_expires_after_ttl(caplog, monkeypatch):
+    monkeypatch.setattr(music_module, "TRACK_HTTP_403_EXCEPTION_WAIT_SECONDS", 0.02)
+
+    async def scenario():
+        # 1. Past TTL -> candidate expires and late 403 does not replay.
+        clock1 = _Clock(1000.0)
+        music1 = _music(clock1)
+        _use_real_sleep(music1)
+        guild1, vc_chan1, player1 = _setup_voice(guild_id=61)
+        ctx1 = _FakeCtx(guild1, voice_channel=vc_chan1)
+        track1 = playable("ttl-expired", "Expired Candidate", length=180_000)
+        session1 = music1._session(guild1.id)
+        session1.put(MusicEntry(track1, ctx1))
+
+        orig_play1 = player1.play
+
+        async def fail_early1(track, **kwargs):
+            await orig_play1(track, **kwargs)
+
+            async def emit():
+                await asyncio.sleep(0)
+                await music1.on_wavelink_track_start(
+                    wavelink.TrackStartEventPayload(player=player1, track=track)
+                )
+                clock1.now += 2.0
+                player1._current = None
+                player1._playing = False
+                await music1.on_wavelink_track_end(
+                    wavelink.TrackEndEventPayload(
+                        player=player1, track=track, reason="loadFailed"
+                    )
+                )
+
+            asyncio.create_task(emit())
+
+        player1.play = fail_early1
+
+        with caplog.at_level(logging.INFO, logger=music_module.__name__):
+            async with session1.lock:
+                music1._ensure_player_task(session1)
+            assert session1.task is not None
+            await asyncio.wait_for(session1.task, timeout=1.0)
+            assert session1.late_403_candidate is not None
+
+            clock1.now += TRACK_HTTP_403_LATE_CANDIDATE_TTL_SECONDS
+            await music1.on_wavelink_track_exception(
+                wavelink.TrackExceptionEventPayload(
+                    player=player1, track=track1, exception=HTTP_403_EXCEPTION
+                )
+            )
+            await asyncio.sleep(0.02)
+
+        assert session1.task is None
+        assert session1.running is False
+        assert session1.late_403_candidate is None
+        assert player1.played == [track1]
+        _assert_no_track_end_timeout(caplog)
+
+        # 2. Within TTL -> late 403 still retries.
+        clock2 = _Clock(2000.0)
+        music2 = _music(clock2)
+        _use_real_sleep(music2)
+        guild2, vc_chan2, player2 = _setup_voice(guild_id=62)
+        ctx2 = _FakeCtx(guild2, voice_channel=vc_chan2)
+        track2 = playable("ttl-valid", "Valid Candidate", length=180_000)
+        session2 = music2._session(guild2.id)
+        session2.put(MusicEntry(track2, ctx2))
+
+        orig_play2 = player2.play
+        attempts2 = 0
+
+        async def fail_then_ok(track, **kwargs):
+            nonlocal attempts2
+            await orig_play2(track, **kwargs)
+
+            async def emit():
+                nonlocal attempts2
+                await asyncio.sleep(0)
+                attempts2 += 1
+                await music2.on_wavelink_track_start(
+                    wavelink.TrackStartEventPayload(player=player2, track=track)
+                )
+                player2._current = None
+                player2._playing = False
+                if attempts2 == 1:
+                    clock2.now += 2.0
+                    await music2.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player2, track=track, reason="finished"
+                        )
+                    )
+                else:
+                    clock2.now += 180.0
+                    await music2.on_wavelink_track_end(
+                        wavelink.TrackEndEventPayload(
+                            player=player2, track=track, reason="finished"
+                        )
+                    )
+
+            asyncio.create_task(emit())
+
+        player2.play = fail_then_ok
+
+        async with session2.lock:
+            music2._ensure_player_task(session2)
+        assert session2.task is not None
+        await asyncio.wait_for(session2.task, timeout=1.0)
+        assert session2.late_403_candidate is not None
+
+        clock2.now += TRACK_HTTP_403_LATE_CANDIDATE_TTL_SECONDS - 0.1
+        await music2.on_wavelink_track_exception(
+            wavelink.TrackExceptionEventPayload(
+                player=player2, track=track2, exception=HTTP_403_EXCEPTION
+            )
+        )
+        assert session2.task is not None
+        await asyncio.wait_for(session2.task, timeout=1.0)
+        assert player2.played == [track2, track2]
 
     asyncio.run(scenario())
