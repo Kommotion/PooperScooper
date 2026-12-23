@@ -494,6 +494,18 @@ def _plain(text: str | None) -> str:
     return discord.utils.escape_mentions(discord.utils.escape_markdown(cleaned))
 
 
+_PLAY_COMMAND_PREFIX = re.compile(r"^(?:!play|/play)(?=\s|$)", re.IGNORECASE)
+_URL_COMMAND_PREFIX = re.compile(r"^[!/]\s*(?=https?://)", re.IGNORECASE)
+
+
+def strip_play_command_prefix(query: str | None) -> str:
+    """Remove a pasted !play or /play command prefix, or a stray ! / before a URL."""
+    text = (query or "").strip()
+    text = _PLAY_COMMAND_PREFIX.sub("", text, count=1).strip()
+    text = _URL_COMMAND_PREFIX.sub("", text, count=1).strip()
+    return text
+
+
 def canonical_youtube_url(query: str) -> str:
     """A YouTube link with the tracking and radio-mix query removed.
 
@@ -6178,7 +6190,7 @@ class Music(Cog):
         current: str,
     ) -> list[app_commands.Choice[str]]:
         started = self._clock()
-        query = (current or "").strip()
+        query = strip_play_command_prefix((current or "").strip())
         if (
             len(query) < AUTOCOMPLETE_MIN_CHARS
             or self._is_url(query)
@@ -6395,7 +6407,7 @@ class Music(Cog):
         flow_song: FlowSongMetadata | None = None,
         flow_result: FlowResolveResult | None = None,
     ) -> TrackResolve:
-        query = canonical_youtube_url(query.strip())
+        query = canonical_youtube_url(strip_play_command_prefix(query))
         if flow_song is None and flow_result is None:
             flow_result = await resolve_flow_url(query)
             if flow_result is not None and flow_result.status != "success":

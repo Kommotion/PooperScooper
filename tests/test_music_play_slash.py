@@ -20,6 +20,7 @@ from cogs.music import (
     Music,
     autocomplete_label,
     format_track_length,
+    strip_play_command_prefix,
 )
 
 
@@ -501,3 +502,111 @@ def test_slash_command_shape():
     assert command.guild_only
     # The prefix group is still a prefix command.
     assert isinstance(Music.play, commands.Group)
+
+
+# --- pasted !play / /play prefixes -----------------------------------------
+
+
+def test_strip_play_command_prefix_cases():
+    url = "https://www.youtube.com/watch?v=Yh3izPU8xZI"
+    assert strip_play_command_prefix(None) == ""
+    assert strip_play_command_prefix("") == ""
+    assert strip_play_command_prefix("   ") == ""
+    assert strip_play_command_prefix("!play") == ""
+    assert strip_play_command_prefix("/play") == ""
+    assert strip_play_command_prefix("  !PLAY  ") == ""
+    assert strip_play_command_prefix(f"!play {url}") == url
+    assert strip_play_command_prefix(f"/play {url}") == url
+    assert strip_play_command_prefix(f"!PLAY {url}") == url
+    assert strip_play_command_prefix(f"/Play {url}") == url
+    assert strip_play_command_prefix(f"! {url}") == url
+    assert strip_play_command_prefix(f"!{url}") == url
+    assert strip_play_command_prefix(f"/ {url}") == url
+    assert strip_play_command_prefix(f"/{url}") == url
+    assert strip_play_command_prefix("!HTTP://example.com/a") == "HTTP://example.com/a"
+    assert strip_play_command_prefix("!player one") == "!player one"
+    assert strip_play_command_prefix("!playlist x") == "!playlist x"
+    assert strip_play_command_prefix("!Hero") == "!Hero"
+    assert strip_play_command_prefix("! player one") == "! player one"
+    assert strip_play_command_prefix("wonderwall") == "wonderwall"
+
+
+@pytest.mark.parametrize(
+    "raw_query",
+    [
+        "!play https://www.youtube.com/watch?v=Yh3izPU8xZI",
+        "/play https://www.youtube.com/watch?v=Yh3izPU8xZI",
+        "! https://www.youtube.com/watch?v=Yh3izPU8xZI",
+        "!https://www.youtube.com/watch?v=Yh3izPU8xZI",
+        "!PLAY https://www.youtube.com/watch?v=Yh3izPU8xZI",
+    ],
+)
+def test_play_slash_strips_command_prefix_before_url(raw_query, monkeypatch):
+    url = "https://www.youtube.com/watch?v=Yh3izPU8xZI"
+    music = _music()
+    calls = []
+
+    async def fake_search(query, source=None):
+        calls.append((query, source))
+        return [playable("Yh3izPU8xZI", "Linked")]
+
+    music._search = fake_search
+    _run_slash(music, raw_query, monkeypatch)
+
+    assert calls == [(url, None)]
+    assert all(source not in ("spsearch", "ytsearch") for _, source in calls)
+    assert [entry.track.identifier for entry in _queued(music)] == ["Yh3izPU8xZI"]
+
+
+@pytest.mark.parametrize("raw_query", ["!player one", "!Hero"])
+def test_play_slash_keeps_non_command_bang_queries_as_search(raw_query, monkeypatch):
+    music = _music()
+    calls = []
+
+    async def fake_search(query, source=None):
+        calls.append((query, source))
+        return [playable("aaaaaaaaaaa", raw_query)]
+
+    music._search = fake_search
+    _run_slash(music, raw_query, monkeypatch)
+
+    assert calls[0] == (raw_query, "spsearch")
+
+
+def test_play_slash_bare_play_prefix_does_not_raise(monkeypatch):
+    music = _music()
+    calls = []
+
+    async def fake_search(query, source=None):
+        calls.append((query, source))
+        return None
+
+    music._search = fake_search
+    _run_slash(music, "!play", monkeypatch)
+
+
+def test_autocomplete_skips_prefixed_url_without_searching():
+    music = _music()
+    calls = []
+
+    async def fake_search(query, source=None):
+        calls.append((query, source))
+        raise AssertionError("no search expected for prefixed URL")
+
+    music._search = fake_search
+    assert _complete(music, "!play https://www.youtube.com/watch?v=Yh3izPU8xZI") == []
+    assert calls == []
+
+
+def test_autocomplete_keeps_player_one_as_search():
+    music = _music()
+    calls = []
+
+    async def fake_search(query, source=None):
+        calls.append((query, source))
+        return [playable("aaaaaaaaaaa", "Player One")]
+
+    music._search = fake_search
+    choices = _complete(music, "!player one")
+    assert calls == [("!player one", "spsearch")]
+    assert [c.name for c in choices] == ["Artist \u2013 Player One, 3:45"]
