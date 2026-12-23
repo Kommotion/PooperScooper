@@ -41,6 +41,8 @@ from cogs.utils.mention_context import (
     MentionContextStore,
     build_mention_context,
     get_default_store,
+    select_profile_facts,
+    split_profile_facts,
 )
 
 BOT_ID = 394432249598312459
@@ -995,5 +997,196 @@ def test_on_message_injects_context_and_records_tokens_including_owner(tmp_path,
         assert "Testy" not in raw_tokens_text
         assert "111999" not in raw_tokens_text
         assert "222999" not in raw_tokens_text
+
+    asyncio.run(scenario())
+
+
+# ---------------------------------------------------------------------------
+# Profile fact splitting and rotation
+# ---------------------------------------------------------------------------
+
+
+def test_split_profile_facts_preserves_identity_and_handles_punctuation():
+    prefix, facts = split_profile_facts(
+        "Kommotion (Nick, Kom): plays COD in secret. Runs the server! Loves spicy wings? "
+        "Collects rare mugs; hates Mondays (especially early; rainy ones).",
+        label="Kommotion",
+        names=("kommotion", "nick"),
+    )
+    assert prefix == "Kommotion (Nick, Kom):"
+    assert facts == (
+        "plays COD in secret.",
+        "Runs the server!",
+        "Loves spicy wings?",
+        "Collects rare mugs",
+        "hates Mondays (especially early; rainy ones).",
+    )
+
+    # Common abbreviations do not split sentences mid-fact.
+    prefix_abbr, facts_abbr = split_profile_facts(
+        "Dr. Pepper fan from St. Louis. Plays e.g. Halo and checkers.",
+        label="Steve",
+        names=("steve",),
+    )
+    assert prefix_abbr == ""
+    assert facts_abbr == (
+        "Dr. Pepper fan from St. Louis.",
+        "Plays e.g. Halo and checkers.",
+    )
+
+    # Single-fact profile stays intact.
+    prefix_one, facts_one = split_profile_facts(
+        "Professor Pickle (Pickleman): undefeated at Uno.",
+        label="Professor Pickle",
+        names=(),
+    )
+    assert prefix_one == "Professor Pickle (Pickleman):"
+    assert facts_one == ("undefeated at Uno.",)
+
+
+def test_profile_fact_rotation_limits_to_one_or_two_facts_and_preserves_avoid(tmp_path):
+    fact_list = [
+        "secretly plays COD late at night.",
+        "always forgets to ready up in lobbies.",
+        "blames lag whenever losing a match.",
+        "hoards every health potion in the party.",
+    ]
+    store = _make_store(
+        tmp_path,
+        profiles={
+            "111": {
+                "names": ["testy", "nick"],
+                "summary": "Testy (Nick): " + " ".join(fact_list),
+                "avoid": ["work", "family"],
+            },
+            "222": {
+                "names": ["duet"],
+                "summary": "Duet Dan (Dan): loves tacos; hates Mondays.",
+                "avoid": ["dentist"],
+            },
+            "333": {
+                "names": ["solo"],
+                "summary": "Solo Sam only has one fact.",
+                "avoid": ["taxes"],
+            },
+        },
+    )
+
+    # For a 4-fact profile, each reply gets exactly 2 facts, rotates across seeds,
+    # keeps the identity prefix, and preserves the avoid list every time.
+    seen_subsets: list[frozenset[str]] = []
+    for seed in (1001, 1002, 1003, 1004):
+        ctx = build_mention_context(
+            store,
+            author_id=111,
+            text="hello",
+            rotation_seed=seed,
+        )
+        about_lines = [line for line in ctx.splitlines() if line.startswith("About testy:")]
+        assert len(about_lines) == 1
+        line = about_lines[0]
+        assert "Testy (Nick):" in line
+        assert line.endswith("(Never bring up: work, family)")
+        present = frozenset(fact for fact in fact_list if fact in line)
+        assert len(present) == 2
+        seen_subsets.append(present)
+
+    # Consecutive replies rotate to different fact subsets and cover all facts across 4 replies.
+    assert seen_subsets[0] != seen_subsets[1]
+    assert seen_subsets[1] != seen_subsets[2]
+    assert set().union(*seen_subsets) == set(fact_list)
+
+    # Same seed is deterministic.
+    ctx_a = build_mention_context(store, author_id=111, text="hello", rotation_seed=1001)
+    ctx_b = build_mention_context(store, author_id=111, text="hello", rotation_seed=1001)
+    assert ctx_a == ctx_b
+
+    # Realistic Discord snowflake IDs (low bits often 0) still rotate across messages.
+    snowflakes = [
+        (1700000000000 << 22),
+        (1700000000001 << 22),
+        (1700000000002 << 22),
+    ]
+    sf_outputs = [
+        build_mention_context(store, author_id=111, text="hello", rotation_seed=sf)
+        for sf in snowflakes
+    ]
+    assert sf_outputs[0] != sf_outputs[1]
+
+    # 2-fact profile includes 1 fact per reply, rotates between both, and keeps avoid list.
+    duet_a = build_mention_context(store, author_id=222, text="hello", rotation_seed=10)
+    duet_b = build_mention_context(store, author_id=222, text="hello", rotation_seed=11)
+    assert duet_a != duet_b
+    for line in (duet_a, duet_b):
+        assert "Duet Dan (Dan):" in line
+        assert "(Never bring up: dentist)" in line
+        assert ("loves tacos" in line) ^ ("hates Mondays." in line)
+
+    # 1-fact profile always includes its single fact and avoid list.
+    solo_ctx = build_mention_context(store, author_id=333, text="hello", rotation_seed=99)
+    assert "About solo: Solo Sam only has one fact. (Never bring up: taxes)" in solo_ctx
+
+    # Direct helper check for 3-fact and 5-fact summaries.
+    three = ("F1.", "F2.", "F3.")
+    picked_three = [select_profile_facts(three, user_id="u", rotation_seed=i) for i in range(3)]
+    assert all(len(p) == 1 for p in picked_three)
+    assert {p[0] for p in picked_three} == set(three)
+
+    five = ("F1.", "F2.", "F3.", "F4.", "F5.")
+    picked_five = [select_profile_facts(five, user_id="u", rotation_seed=i) for i in range(5)]
+    assert all(len(p) == 2 and p[0] != p[1] for p in picked_five)
+    for idx in range(4):
+        assert set(picked_five[idx]).isdisjoint(set(picked_five[idx + 1]))
+
+
+def test_on_message_rotates_profile_facts_across_message_ids(tmp_path, monkeypatch):
+    async def scenario():
+        monkeypatch.setattr("cogs.mention_replies.MENTION_USAGE_PATH", tmp_path / "usage.json")
+        monkeypatch.setattr("cogs.mention_replies.MENTION_TOKENS_PATH", tmp_path / "tokens.json")
+        monkeypatch.setattr("cogs.mention_replies.load_config", lambda: _config())
+
+        facts = [
+            "plays COD in secret.",
+            "always picks support.",
+            "never reloads before a boss fight.",
+            "loves jalapeno poppers.",
+        ]
+        store = _make_store(
+            tmp_path,
+            profiles={
+                "111999": {
+                    "names": ["testy"],
+                    "summary": "Testy (T-Bone): " + " ".join(facts),
+                    "avoid": ["work"],
+                }
+            },
+        )
+        monkeypatch.setattr("cogs.mention_replies.get_default_store", lambda: store)
+
+        captured_prompts: list[str] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10, on_usage=None):
+            captured_prompts.append(payload["contents"][0]["parts"][0]["text"])
+            return "Woof!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        async with _managed_cog(is_owner=True) as owner_cog:
+            author = _fake_author(user_id=111999, display_name="Testy", roles=[])
+            await owner_cog.on_message(
+                _fake_message(content=f"<@{BOT_ID}> hi", author=author, message_id=50001)
+            )
+            await owner_cog.on_message(
+                _fake_message(content=f"<@{BOT_ID}> hi again", author=author, message_id=50002)
+            )
+
+        assert len(captured_prompts) == 2
+        present_1 = {f for f in facts if f in captured_prompts[0]}
+        present_2 = {f for f in facts if f in captured_prompts[1]}
+        assert len(present_1) == 2
+        assert len(present_2) == 2
+        assert present_1 != present_2
+        assert "(Never bring up: work)" in captured_prompts[0]
+        assert "(Never bring up: work)" in captured_prompts[1]
 
     asyncio.run(scenario())

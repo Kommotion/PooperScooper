@@ -59,7 +59,7 @@ PROMPT_MAX_CHARS = 6000
 MAX_MEMBER_KEYWORD_CHECKS = 500
 MAX_FACT_KEYWORDS = 5
 DRINKING_JOKE_CHANCE = 0.30
-MALFOYD_PARANOIA_CHANCE = 0.12
+MALFOYD_PARANOIA_CHANCE = 0.03
 REPLY_LENGTH_CHOICES = (1, 2, 3)
 REPLY_LENGTH_WEIGHTS = (30, 45, 25)
 
@@ -1099,13 +1099,34 @@ def _format_snippet_date(created_at: object) -> str:
     return today_in_la(created_at)
 
 
-async def _fetch_recent_messages(message: discord.Message) -> list[tuple[str, str]]:
-    """Fetch up to 10 channel messages before the trigger, returned oldest-first."""
+def _is_human_message(item: object, bot_id: int | None = None) -> bool:
+    """Return True only when item is authored by a human (not a bot, this bot, system, or webhook)."""
+    if item is None:
+        return False
+    if getattr(item, "webhook_id", None) is not None:
+        return False
+    author = getattr(item, "author", None)
+    if author is None:
+        return False
+    if getattr(author, "bot", False) or getattr(author, "system", False):
+        return False
+    if bot_id is not None:
+        author_id = getattr(author, "id", None)
+        if author_id is not None and not isinstance(author_id, bool):
+            try:
+                if int(author_id) == int(bot_id):
+                    return False
+            except (TypeError, ValueError):
+                pass
+    return True
+
+
+async def _fetch_recent_message_items(message: discord.Message) -> list[object]:
+    """Fetch up to 10 channel message objects before the trigger, returned oldest-first."""
     channel = getattr(message, "channel", None)
     history = getattr(channel, "history", None)
     if not callable(history):
         return []
-    guild = getattr(message, "guild", None)
     try:
         # Omit oldest_first so discord.py fetches the newest window before the trigger.
         fetched = [
@@ -1117,6 +1138,13 @@ async def _fetch_recent_messages(message: discord.Message) -> list[tuple[str, st
         return []
 
     fetched.sort(key=_message_sort_key)
+    return fetched
+
+
+async def _fetch_recent_messages(message: discord.Message) -> list[tuple[str, str]]:
+    """Fetch up to 10 channel messages before the trigger, returned oldest-first."""
+    guild = getattr(message, "guild", None)
+    fetched = await _fetch_recent_message_items(message)
     results: list[tuple[str, str]] = []
     for item in fetched:
         text = _clean_message_text(item, guild)
@@ -1274,6 +1302,7 @@ async def _scan_channel_history(
     keywords: Sequence[str],
     *,
     timeout: float | None = None,
+    bot_id: int | None = None,
 ) -> list[tuple[str, str, str]]:
     """Bounded single scan over recent channel history for keyword matches."""
     keywords_cf = [kw.casefold() for kw in keywords if kw and kw.strip()]
@@ -1294,11 +1323,9 @@ async def _scan_channel_history(
         async for item in history(limit=HISTORY_SCAN_LIMIT, before=message):
             if trigger_id is not None and getattr(item, "id", None) == trigger_id:
                 continue
+            if not _is_human_message(item, bot_id):
+                continue
             author = getattr(item, "author", None)
-            if author is None or getattr(author, "bot", False):
-                continue
-            if getattr(item, "webhook_id", None) is not None:
-                continue
             text = _clean_message_text(item, guild)
             if not text:
                 continue
@@ -1515,19 +1542,30 @@ class MentionReplies(commands.Cog):
         mention_context = ""
         captured_usage: list[dict[str, int]] = []
         async with message.channel.typing():
-            recent = await _fetch_recent_messages(message)
+            recent_items = await _fetch_recent_message_items(message)
+            recent: list[tuple[str, str]] = []
+            human_recent_texts: list[str] = []
+            guild = getattr(message, "guild", None)
+            for item in recent_items:
+                text = _clean_message_text(item, guild)
+                if not text:
+                    continue
+                truncated = _truncate_text(text, RECENT_CONTENT_MAX_CHARS)
+                recent.append((_display_name(getattr(item, "author", None)), truncated))
+                if _is_human_message(item, bot_user.id):
+                    human_recent_texts.append(truncated)
             replied_target = (
                 pre_resolved_target
                 if pre_resolved_target is not None
                 else await _resolve_replied_target(message, bot=self.bot)
             )
-            replied_to = _format_replied_target(replied_target, getattr(message, "guild", None))
+            replied_to = _format_replied_target(replied_target, guild)
             stripped_question = strip_bot_mention(content, bot_user.id)
             cleaned_question = _resolve_mentions(stripped_question, message, message.guild)
             guild_members = getattr(message.guild, "members", None) or ()
             keywords = find_history_keywords(cleaned_question, guild_members)
             history_snippets = (
-                await _scan_channel_history(message, keywords)
+                await _scan_channel_history(message, keywords, bot_id=bot_user.id)
                 if keywords
                 else []
             )
@@ -1542,13 +1580,14 @@ class MentionReplies(commands.Cog):
                     mentioned_ids=mentioned_ids,
                     replied_author_id=replied_uid,
                     text=context_text,
+                    rotation_seed=getattr(message, "id", None),
                 )
             except Exception as exc:
                 log.warning("Failed to build mention context (%s).", type(exc).__name__)
                 mention_context = ""
 
-            paranoia_context = [content for _, content in recent]
-            if replied_to is not None:
+            paranoia_context = list(human_recent_texts)
+            if replied_to is not None and _is_human_message(replied_target, bot_user.id):
                 paranoia_context.append(replied_to[1])
             paranoia_context.extend(content for _, _, content in history_snippets)
 

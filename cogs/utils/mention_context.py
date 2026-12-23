@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import os
+import random
 import re
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -44,6 +46,8 @@ class ProfileEntry:
     patterns: tuple[re.Pattern[str], ...]
     summary: str
     avoid: tuple[str, ...]
+    identity_prefix: str = ""
+    facts: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -107,6 +111,171 @@ def _name_from_summary(summary: str) -> str:
                 return candidate
     first_word = cleaned.split(" ", 1)[0].strip(" -,:;()")
     return first_word or "Member"
+
+
+_IDENTITY_COLON_RE = re.compile(r"^([^.!?;]{1,80}?):\s+(.+)$")
+_NON_SPLIT_ABBREVS = frozenset({
+    "mr", "mrs", "ms", "dr", "st", "jr", "sr", "prof",
+    "vs", "etc", "e.g", "i.e", "u.s", "u.k",
+})
+
+
+def _extract_identity_prefix(
+    summary: str,
+    *,
+    label: str = "",
+    names: Iterable[str] = (),
+) -> tuple[str, str]:
+    """Split a leading 'Name (aliases): ' identity prefix from summary body when present."""
+    match = _IDENTITY_COLON_RE.match(summary)
+    if match is None:
+        return "", summary
+    head = match.group(1).strip()
+    body = match.group(2).strip()
+    if not head or not body:
+        return "", summary
+
+    has_parens = "(" in head and ")" in head and head.index("(") < head.rindex(")")
+    if has_parens:
+        return f"{head}:", body
+
+    if len(head) <= 40 and len(head.split()) <= 4:
+        head_cf = head.casefold()
+        candidates = [label.casefold()] if label else []
+        candidates.extend(name.casefold() for name in names if name)
+        if not candidates or any(cand and cand in head_cf for cand in candidates):
+            return f"{head}:", body
+
+    return "", summary
+
+
+def _ends_with_abbreviation(segment: str) -> bool:
+    """Return True if segment (ending just before '.') ends with a common abbreviation or initial."""
+    stripped = segment.rstrip()
+    if not stripped:
+        return False
+    token = stripped.rsplit(None, 1)[-1].lstrip("(\"'[")
+    if not token:
+        return False
+    if token.lower() in _NON_SPLIT_ABBREVS:
+        return True
+    return len(token) == 1 and token.isalpha()
+
+
+def split_profile_facts(
+    summary: str,
+    *,
+    label: str = "",
+    names: Iterable[str] = (),
+) -> tuple[str, tuple[str, ...]]:
+    """Split a profile summary into an optional identity prefix and individual facts."""
+    cleaned = _clean_whitespace(summary) if isinstance(summary, str) else ""
+    if not cleaned:
+        return "", ()
+
+    identity_prefix, body = _extract_identity_prefix(cleaned, label=label, names=names)
+
+    facts: list[str] = []
+    start = 0
+    paren_depth = 0
+    length = len(body)
+    i = 0
+
+    while i < length:
+        ch = body[i]
+        if ch in "([":
+            paren_depth += 1
+        elif ch in ")]":
+            if paren_depth > 0:
+                paren_depth -= 1
+        elif paren_depth == 0 and ch in ".!?;":
+            end = i + 1
+            while end < length and body[end] in ".!?\"'":
+                end += 1
+            if end < length and body[end] == " ":
+                should_split = True
+                if ch == "." and end == i + 1 and _ends_with_abbreviation(body[start:i]):
+                    should_split = False
+                if should_split:
+                    piece = body[start:end].strip()
+                    if ch == ";" and piece.endswith(";"):
+                        piece = piece[:-1].rstrip()
+                    if piece:
+                        facts.append(piece)
+                    start = end + 1
+                    i = start
+                    continue
+        i += 1
+
+    tail = body[start:].strip()
+    if tail.endswith(";"):
+        tail = tail[:-1].rstrip()
+    if tail:
+        facts.append(tail)
+
+    if not facts:
+        return "", (cleaned,)
+    return identity_prefix, tuple(facts)
+
+
+def _rotation_step(rotation_seed: int | str | None, user_id: str) -> int:
+    """Compute a non-negative integer rotation step for a (reply, member) pair."""
+    uid_offset = int.from_bytes(
+        hashlib.blake2b(user_id.encode("utf-8"), digest_size=4).digest(),
+        "big",
+    )
+    if rotation_seed is None:
+        return random.randrange(0, 1 << 30) + uid_offset
+    if isinstance(rotation_seed, int) and not isinstance(rotation_seed, bool):
+        mixed = (rotation_seed >> 22) ^ (rotation_seed & 0x3FFFFF)
+        return abs(mixed) + uid_offset
+    seed_str = str(rotation_seed).strip()
+    if seed_str.isdigit():
+        seed_int = int(seed_str)
+        mixed = (seed_int >> 22) ^ (seed_int & 0x3FFFFF)
+        return abs(mixed) + uid_offset
+    digest = hashlib.blake2b(f"{seed_str}:{user_id}".encode("utf-8"), digest_size=8).digest()
+    return int.from_bytes(digest, "big")
+
+
+def select_profile_facts(
+    facts: Sequence[str],
+    *,
+    user_id: str = "",
+    rotation_seed: int | str | None = None,
+) -> tuple[str, ...]:
+    """Select 1 or 2 facts for a member, rotating deterministically from rotation_seed."""
+    count = len(facts)
+    if count == 0:
+        return ()
+    if count == 1:
+        return (facts[0],)
+
+    step = _rotation_step(rotation_seed, user_id)
+    if count <= 3:
+        return (facts[step % count],)
+
+    if count % 2 == 0:
+        half = count // 2
+        first = (2 * step + (step // half)) % count
+    else:
+        first = (2 * step) % count
+    second = (first + 1) % count
+    return (facts[first], facts[second])
+
+
+def _join_profile_facts(identity_prefix: str, selected_facts: Sequence[str]) -> str:
+    if not selected_facts:
+        return ""
+    combined = selected_facts[0]
+    for fact in selected_facts[1:]:
+        if combined[-1] in ".!?\"'":
+            combined = f"{combined} {fact}"
+        else:
+            combined = f"{combined}; {fact}"
+    if identity_prefix:
+        return f"{identity_prefix} {combined}"
+    return combined
 
 
 def _normalize_user_id(value: object) -> str | None:
@@ -193,6 +362,7 @@ def _parse_profiles(raw: object) -> dict[str, ProfileEntry] | None:
             continue
 
         label = first_display if first_display is not None else _name_from_summary(summary)
+        identity_prefix, facts = split_profile_facts(summary, label=label, names=names)
         parsed[uid] = ProfileEntry(
             user_id=uid,
             label=label,
@@ -200,6 +370,8 @@ def _parse_profiles(raw: object) -> dict[str, ProfileEntry] | None:
             patterns=tuple(patterns),
             summary=summary,
             avoid=tuple(avoid),
+            identity_prefix=identity_prefix,
+            facts=facts,
         )
 
     return parsed
@@ -392,6 +564,7 @@ def build_mention_context(
     replied_author_id: int | str | None = None,
     text: str = "",
     max_chars: int = MENTION_CONTEXT_MAX_CHARS,
+    rotation_seed: int | str | None = None,
 ) -> str:
     """Build a bounded plain-text MTS background block for the Gemini prompt."""
     if max_chars <= 0:
@@ -463,7 +636,22 @@ def build_mention_context(
 
     for uid in selected_ids:
         profile = profiles[uid]
-        summary_text = _truncate(profile.summary, PROFILE_SUMMARY_MAX_CHARS)
+        if profile.facts:
+            identity_prefix = profile.identity_prefix
+            facts = profile.facts
+        else:
+            identity_prefix, facts = split_profile_facts(
+                profile.summary,
+                label=profile.label,
+                names=profile.names,
+            )
+        selected_facts = select_profile_facts(
+            facts,
+            user_id=profile.user_id,
+            rotation_seed=rotation_seed,
+        )
+        rendered_summary = _join_profile_facts(identity_prefix, selected_facts) or profile.summary
+        summary_text = _truncate(rendered_summary, PROFILE_SUMMARY_MAX_CHARS)
         if not summary_text:
             continue
         if profile.avoid:

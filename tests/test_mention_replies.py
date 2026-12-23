@@ -949,7 +949,7 @@ def test_drinking_allowed_with_rng_and_user_mentions():
 
 
 def test_mentions_malfoyd_or_pfp_and_paranoia_helper():
-    assert MALFOYD_PARANOIA_CHANCE == 0.12
+    assert MALFOYD_PARANOIA_CHANCE == 0.03
 
     positives = [
         "malfoyd",
@@ -987,7 +987,9 @@ def test_mentions_malfoyd_or_pfp_and_paranoia_helper():
 
     assert malfoyd_paranoia("malfoyd", rng=FakeRng(0.99)) is True
     assert malfoyd_paranoia("good boy?", context_texts=["Malfoyd did it"], rng=FakeRng(0.99)) is True
-    assert malfoyd_paranoia("good boy?", rng=FakeRng(0.05)) is True
+    assert malfoyd_paranoia("good boy?", rng=FakeRng(0.02)) is True
+    assert malfoyd_paranoia("good boy?", rng=FakeRng(0.03)) is False
+    assert malfoyd_paranoia("good boy?", rng=FakeRng(0.05)) is False
     assert malfoyd_paranoia("good boy?", rng=FakeRng(0.5)) is False
 
 
@@ -1047,7 +1049,7 @@ def test_build_gemini_request_malfoyd_paranoia(monkeypatch):
         asker_name="Bob",
         question="good boy?",
         reply_length=1,
-        malfoyd_paranoia=malfoyd_paranoia("good boy?", rng=FakeRng(0.05)),
+        malfoyd_paranoia=malfoyd_paranoia("good boy?", rng=FakeRng(0.02)),
     )
     assert roll_yes["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: yes"
 
@@ -1055,7 +1057,7 @@ def test_build_gemini_request_malfoyd_paranoia(monkeypatch):
         asker_name="Bob",
         question="good boy?",
         reply_length=1,
-        malfoyd_paranoia=malfoyd_paranoia("good boy?", rng=FakeRng(0.5)),
+        malfoyd_paranoia=malfoyd_paranoia("good boy?", rng=FakeRng(0.05)),
     )
     assert roll_no["contents"][0]["parts"][0]["text"].splitlines()[-4] == "MALFOYD PARANOIA: no"
 
@@ -2022,5 +2024,126 @@ def test_system_author_is_ignored(monkeypatch):
             gemini_mock.assert_not_awaited()
             msg.reply.assert_not_awaited()
             msg.add_reaction.assert_not_awaited()
+
+    asyncio.run(scenario())
+
+
+def test_malfoyd_paranoia_ignores_bot_and_webhook_messages_but_triggers_for_humans(monkeypatch):
+    async def scenario():
+        _use_config(monkeypatch, _config())
+        monkeypatch.setattr("cogs.mention_replies.random.random", lambda: 0.99)
+        captured_payloads: list[dict] = []
+
+        async def fake_gemini(session, api_key, model, payload, timeout=10, on_usage=None):
+            captured_payloads.append(payload)
+            return "Woof!"
+
+        monkeypatch.setattr("cogs.mention_replies.call_gemini", fake_gemini)
+
+        t1 = datetime(2026, 6, 15, 19, 0, tzinfo=timezone.utc)
+        t2 = datetime(2026, 6, 15, 19, 1, tzinfo=timezone.utc)
+        t3 = datetime(2026, 6, 15, 19, 2, tzinfo=timezone.utc)
+        t4 = datetime(2026, 6, 15, 19, 3, tzinfo=timezone.utc)
+
+        bot_recent_msgs = [
+            SimpleNamespace(
+                id=4,
+                author=_fake_author(user_id=900, display_name="Hook", bot=False),
+                content="Malfoyd is near your avatar!",
+                created_at=t4,
+                mentions=[],
+                webhook_id=5555,
+            ),
+            SimpleNamespace(
+                id=3,
+                author=_fake_author(user_id=BOT_ID, display_name="PooperScooper", bot=False),
+                content="Hands off my profile picture!",
+                created_at=t3,
+                mentions=[],
+                webhook_id=None,
+            ),
+            SimpleNamespace(
+                id=2,
+                author=_fake_author(user_id=BOT_ID, display_name="PooperScooper", bot=True),
+                content="Malfoyd is sneaking around my pfp again!",
+                created_at=t2,
+                mentions=[],
+                webhook_id=None,
+            ),
+            SimpleNamespace(
+                id=1,
+                author=_fake_author(user_id=42, display_name="Alice", bot=False),
+                content="anyone up for games?",
+                created_at=t1,
+                mentions=[],
+                webhook_id=None,
+            ),
+        ]
+
+        async with _managed_cog(is_owner=True) as cog:
+            # 1) Bot-authored and webhook recent messages mentioning Malfoyd/pfp stay in prompt
+            #    as conversation context, but do NOT trigger MALFOYD PARANOIA.
+            ch_bot_only = _fake_channel(history_messages=bot_recent_msgs)
+            msg1 = _fake_message(content=f"<@{BOT_ID}> good boy?", channel=ch_bot_only, message_id=9301)
+            await cog.on_message(msg1)
+            prompt1 = captured_payloads[-1]["contents"][0]["parts"][0]["text"]
+            assert "PooperScooper: Malfoyd is sneaking around my pfp again!" in prompt1
+            assert "PooperScooper: Hands off my profile picture!" in prompt1
+            assert "MALFOYD PARANOIA: no" in prompt1.splitlines()[-4]
+
+            # 2) Replying to a bot-authored message mentioning Malfoyd does NOT trigger paranoia.
+            bot_target = _bot_reply_target(
+                message_id=7001,
+                content="Malfoyd is trying to steal my profile picture!",
+                author_id=BOT_ID,
+                bot=True,
+            )
+            msg2 = _fake_message(
+                content="calm down buddy",
+                channel=_fake_channel(),
+                message_id=9302,
+                reference=_reply_reference(message_id=7001, resolved=bot_target),
+            )
+            await cog.on_message(msg2)
+            prompt2 = captured_payloads[-1]["contents"][0]["parts"][0]["text"]
+            assert "Replying to PooperScooper: Malfoyd is trying to steal my profile picture!" in prompt2
+            assert prompt2.splitlines()[-4] == "MALFOYD PARANOIA: no"
+
+            # 3) Replying to a human message mentioning pfp/Malfoyd DOES trigger paranoia.
+            human_target = _bot_reply_target(
+                message_id=7002,
+                content="nice profile picture doggo",
+                author_id=42,
+                bot=False,
+            )
+            msg3 = _fake_message(
+                content=f"<@{BOT_ID}> thoughts?",
+                channel=_fake_channel(),
+                message_id=9303,
+                reference=_reply_reference(message_id=7002, resolved=human_target),
+            )
+            await cog.on_message(msg3)
+            prompt3 = captured_payloads[-1]["contents"][0]["parts"][0]["text"]
+            assert prompt3.splitlines()[-4] == "MALFOYD PARANOIA: yes"
+
+            # 4) Human recent message mentioning Malfoyd DOES trigger paranoia.
+            human_recent = [
+                SimpleNamespace(
+                    id=10,
+                    author=_fake_author(user_id=42, display_name="Alice", bot=False),
+                    content="watch out, Malfoyd is in chat",
+                    created_at=t2,
+                    mentions=[],
+                    webhook_id=None,
+                ),
+            ]
+            msg4 = _fake_message(
+                content=f"<@{BOT_ID}> good boy?",
+                channel=_fake_channel(history_messages=human_recent),
+                message_id=9304,
+            )
+            await cog.on_message(msg4)
+            prompt4 = captured_payloads[-1]["contents"][0]["parts"][0]["text"]
+            assert prompt4.splitlines()[-4] == "MALFOYD PARANOIA: yes"
 
     asyncio.run(scenario())
