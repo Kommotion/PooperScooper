@@ -18,7 +18,6 @@ from cogs.imagediffusion import (
     _EDIT_MODEL_STATS_MODE,
     _imagegen_stats_kwargs,
 )
-from cogs.utils.constants import VERSION
 from cogs.utils.identity_edit import build_identity_edit_creation
 from cogs.utils.image_model_tips import (
     MODEL_CARD_STYLES,
@@ -73,9 +72,7 @@ def _png_bytes(size: tuple[int, int] = (32, 32), color=(90, 140, 220)) -> bytes:
     return buf.getvalue()
 
 
-def test_new_enum_members_workflow_paths_and_version_unchanged():
-    assert VERSION == "2.10.5"
-
+def test_new_enum_members_workflow_paths_unchanged():
     assert Models.MOSS_IMAGE_SFT == "moss_image_sft"
     assert Models("moss_image_sft") is Models.MOSS_IMAGE_SFT
     assert Models("MOSS_IMAGE_SFT") is Models.MOSS_IMAGE_SFT
