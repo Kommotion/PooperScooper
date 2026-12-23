@@ -4,6 +4,21 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.10.6 — 2026-12-23
+
+**PooperScooper v2.10.6 🐶💩**
+
+### Changes
+- @mention replies are less repetitive: shorter replies come up more often, the bot avoids reusing the same profile facts back to back, and recent chat older than an hour is ignored.
+- @mention replies now use refreshed MTS member profiles and server lore.
+- Drinking jokes in @mention replies skip members who don't want them, and drinking lore only shows up when a drinking joke is on.
+- Maple's and Miyako's running gags show up only occasionally in @mention replies, and Wolfy's Malfoyd fact only appears during the Malfoyd bit.
+
+### Background
+- Mention context reads explicit profile fact lists plus server_gag, malfoyd_only_facts, no_drinking_roll, and drinking_only lore flags, and stays compatible with the older file format.
+- The Malfoyd decision is made before the mention context is built, so Malfoyd-only facts follow the final decision.
+- The offline replay script now mirrors the live length odds and drinking and Malfoyd guards.
+
 ## v2.10.5 — 2026-12-22
 
 **PooperScooper v2.10.5 🐶💩**
