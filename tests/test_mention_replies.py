@@ -3084,7 +3084,7 @@ def test_modular_system_prompt_core_safety_and_conditional_modules():
 
     gag_sentence = (
         "You may play along with running server gags that members use about themselves, such as "
-        "Maple's 'Maple Still Gay?!?' gag, and reference server in-jokes like 'angel's sex shack'."
+        "Maple's 'Maple Still Gay?!?' gag, and play along with server in-jokes when someone brings them up."
     )
     politics_privacy_sentence = "No politics, and no real people's private info."
     gag_followup_sentence = "Referencing those server gags and in-jokes is fine."
@@ -3550,7 +3550,8 @@ def test_drinking_allowed_block_random_roll_guard():
     assert drinking_allowed("good boy?", rng=rng_unblocked, block_random_roll=False) is True
     assert rng_unblocked.calls == 1
     assert "Maple Still Gay?!?" in SYSTEM_INSTRUCTION
-    assert "angel's sex shack" in SYSTEM_INSTRUCTION
+    assert "sex shack" not in SYSTEM_INSTRUCTION.lower()
+    assert "play along with server in-jokes when someone brings them up" in SYSTEM_INSTRUCTION
     assert "Referencing those server gags and in-jokes is fine." in SYSTEM_INSTRUCTION
     assert "No politics, and no real people's private info." in SYSTEM_INSTRUCTION
     assert "No threats of violence, torture, or harm" in SYSTEM_INSTRUCTION
