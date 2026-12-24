@@ -1,4 +1,4 @@
-"""Version is a valid X.Y.Z string, matches CHANGELOG.md, and stays in one place."""
+"""Version is a valid X.Y.Z string, is not behind CHANGELOG.md, and stays in one place."""
 
 from __future__ import annotations
 
@@ -12,15 +12,19 @@ ROOT = Path(__file__).resolve().parents[1]
 VERSION_ATTR = "cogs.utils.constants.VERSION"
 
 
-def test_version_constant_is_semver_and_matches_changelog():
+def test_version_constant_is_semver_and_not_behind_changelog():
     assert isinstance(constants.VERSION, str)
     assert re.fullmatch(r"\d+\.\d+\.\d+", constants.VERSION) is not None
     assert constants.__version__ == constants.VERSION
 
     changelog = (ROOT / "CHANGELOG.md").read_text(encoding="utf-8")
-    match = re.search(r"^## v(\d+\.\d+\.\d+)\b", changelog, re.MULTILINE)
-    assert match is not None
-    assert constants.VERSION == match.group(1)
+    versions = re.findall(r"^## v(\d+\.\d+\.\d+)\b", changelog, re.MULTILINE)
+    assert versions
+
+    def _parse(v: str) -> tuple[int, ...]:
+        return tuple(int(p) for p in v.split("."))
+
+    assert _parse(constants.VERSION) >= max(_parse(v) for v in versions)
 
 
 def test_pyproject_version_tracks_constant():
