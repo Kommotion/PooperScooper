@@ -50,6 +50,7 @@ initial_extensions = [
     'cogs.naughtylist',
     'cogs.quotes',
     'cogs.predictions',
+    'cogs.confessions',
     'cogs.updates',
 ]
 
