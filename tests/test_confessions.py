@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import asyncio
-import inspect
 import json
 import logging
 import sqlite3
@@ -17,23 +16,23 @@ from discord.ext.commands.view import StringView
 from PIL import Image, PngImagePlugin
 import pytest
 
+import cogs.confessions as confessions_mod
 from cogs.confessions import (
     CONFESSADMIN_USAGE,
     OLD_CONFESSIONS_BOT_ID,
     POLL_DURATION_SECONDS,
-    PREVIEW_BUTTON_MESSAGE,
-    PREVIEW_CHANNEL_ID,
-    PREVIEW_GUILD_ID,
-    PREVIEW_REQUEST_MAX_AGE_SECONDS,
-    PREVIEW_REQUEST_PATH,
-    PREVIEW_RESULT_PATH,
     SYNC_ARCHIVED_THREADS_LIMIT,
+    TEST_REQUEST_MAX_AGE_SECONDS,
+    TEST_REQUEST_PATH,
+    TEST_RESULT_PATH,
     THREAD_AUTO_ARCHIVE_MINUTES,
+    UNSUPPORTED_ADMIN_GUILD_MESSAGE,
+    UNSUPPORTED_GUILD_MESSAGE,
+    UNSUPPORTED_MOD_GUILD_MESSAGE,
     ConfessionModal,
     Confessions,
     PollModal,
     PollVoteButton,
-    PreviewButton,
     ReplyButton,
     ReplyModal,
     StickyConfessButton,
@@ -41,7 +40,6 @@ from cogs.confessions import (
     build_confession_embed,
     build_poll_embed,
     build_poll_view,
-    build_preview_view,
     build_reply_embed,
     build_reply_view,
     build_sticky_view,
@@ -53,6 +51,11 @@ from cogs.utils.confessions_store import (
     DEFAULT_NEXT_NUMBER,
     MTS_CONFESSIONS_CHANNEL_ID,
     MTS_GUILD_ID,
+    SUPPORT_DB_PATH,
+    SUPPORT_DEFAULT_NEXT_NUMBER,
+    SUPPORT_GUILD_ID,
+    SUPPORT_TEST_CHANNEL_ID,
+    SUPPORTED_GUILDS,
     ConfessionsStore,
 )
 from cogs.utils.constants import DATA_DIR, POOPER_APP_ID
@@ -443,14 +446,16 @@ def _make_ctx(
     *,
     owner: bool,
     command,
+    guild_id: int | None = MTS_GUILD_ID,
     author: FakeMember | None = None,
     subcommand_passed: str | None = None,
 ) -> SimpleNamespace:
     bot.is_owner = AsyncMock(return_value=owner)
+    guild = None if guild_id is None else SimpleNamespace(id=guild_id)
     return SimpleNamespace(
         author=author or FakeMember(1, name="Nick"),
-        guild=SimpleNamespace(id=MTS_GUILD_ID),
-        channel=FakeTextChannel(999, "admin"),
+        guild=guild,
+        channel=FakeTextChannel(999, "admin", guild_id=guild_id),
         bot=bot,
         cog=cog,
         reply=AsyncMock(),
@@ -468,8 +473,6 @@ def _setup_cog(
     tmp_path,
     *,
     now_ref: list[float] | None = None,
-    with_preview_channel: bool = False,
-    enable_preview_watcher: bool = False,
 ):
     db_path = tmp_path / "confessions.sqlite3"
     store = ConfessionsStore(db_path)
@@ -486,30 +489,64 @@ def _setup_cog(
     bot.channels[channel.id] = channel
     guild.channels[channel.id] = channel
 
-    if with_preview_channel:
-        preview_guild = FakeGuild(PREVIEW_GUILD_ID)
-        preview_channel = FakeTextChannel(
-            PREVIEW_CHANNEL_ID,
-            "preview-test",
-            guild_id=PREVIEW_GUILD_ID,
-            guild=preview_guild,
-            bot_channels=bot.channels,
-        )
-        bot.guilds_map[PREVIEW_GUILD_ID] = preview_guild
-        bot.channels[PREVIEW_CHANNEL_ID] = preview_channel
-        preview_guild.channels[PREVIEW_CHANNEL_ID] = preview_channel
-
     clock = now_ref if now_ref is not None else [1_750_000_000.0]
     cog = Confessions(
         bot,
         store=store,
         now_fn=lambda: clock[0],
-        preview_request_path=tmp_path / "confessions_preview_request.json",
-        preview_result_path=tmp_path / "confessions_preview_result.json",
-        enable_preview_watcher=enable_preview_watcher,
     )
     bot.cogs["Confessions"] = cog
     return store, bot, channel, cog, clock
+
+
+def _setup_dual_cog(
+    tmp_path,
+    *,
+    now_ref: list[float] | None = None,
+):
+    mts_store = ConfessionsStore(
+        tmp_path / "confessions.sqlite3",
+        default_next_number=DEFAULT_NEXT_NUMBER,
+        confessions_channel_id=MTS_CONFESSIONS_CHANNEL_ID,
+    )
+    support_store = ConfessionsStore(
+        tmp_path / "confessions_test.sqlite3",
+        default_next_number=SUPPORT_DEFAULT_NEXT_NUMBER,
+        confessions_channel_id=SUPPORT_TEST_CHANNEL_ID,
+    )
+
+    mts_guild = FakeGuild(MTS_GUILD_ID)
+    support_guild = FakeGuild(SUPPORT_GUILD_ID)
+    bot = FakeBot(guilds={MTS_GUILD_ID: mts_guild, SUPPORT_GUILD_ID: support_guild})
+
+    mts_channel = FakeTextChannel(
+        MTS_CONFESSIONS_CHANNEL_ID,
+        "confessions",
+        guild_id=MTS_GUILD_ID,
+        guild=mts_guild,
+        bot_channels=bot.channels,
+    )
+    support_channel = FakeTextChannel(
+        SUPPORT_TEST_CHANNEL_ID,
+        "test-channel",
+        guild_id=SUPPORT_GUILD_ID,
+        guild=support_guild,
+        bot_channels=bot.channels,
+    )
+    bot.channels[mts_channel.id] = mts_channel
+    bot.channels[support_channel.id] = support_channel
+    mts_guild.channels[mts_channel.id] = mts_channel
+    support_guild.channels[support_channel.id] = support_channel
+
+    clock = now_ref if now_ref is not None else [1_750_000_000.0]
+    cog = Confessions(
+        bot,
+        store=mts_store,
+        support_store=support_store,
+        now_fn=lambda: clock[0],
+    )
+    bot.cogs["Confessions"] = cog
+    return mts_store, support_store, bot, mts_channel, support_channel, cog, clock
 
 
 # ----------------------------------------------------------------------
@@ -520,10 +557,14 @@ def _setup_cog(
 def test_registration_constants_and_command_shape():
     assert DEFAULT_DB_PATH == DATA_DIR / "confessions.sqlite3"
     assert DEFAULT_NEXT_NUMBER == 3418
-    assert PREVIEW_GUILD_ID == 1045144253627637830
-    assert PREVIEW_CHANNEL_ID == 1045149015756521493
-    assert PREVIEW_REQUEST_PATH == DATA_DIR / "confessions_preview_request.json"
-    assert PREVIEW_RESULT_PATH == DATA_DIR / "confessions_preview_result.json"
+    assert MTS_GUILD_ID == 932057681307512922
+    assert MTS_CONFESSIONS_CHANNEL_ID == 1081794970815570010
+    assert SUPPORT_DB_PATH == DATA_DIR / "confessions_test.sqlite3"
+    assert SUPPORT_GUILD_ID == 1045144253627637830
+    assert SUPPORT_TEST_CHANNEL_ID == 1045149015756521493
+    assert SUPPORT_DEFAULT_NEXT_NUMBER == 1
+    assert set(SUPPORTED_GUILDS.keys()) == {MTS_GUILD_ID, SUPPORT_GUILD_ID}
+
     assert "cogs.confessions" in initial_extensions
     assert "cogs.confessions" not in _HALLOWEEN_EXTENSIONS
     assert initial_extensions.index("cogs.confessions") == initial_extensions.index("cogs.predictions") + 1
@@ -545,12 +586,18 @@ def test_registration_constants_and_command_shape():
         "status",
         "set-counter",
         "sync-counter",
-        "preview",
     }
-    assert list(inspect.signature(Confessions.confessadmin_preview.callback).parameters.keys()) == [
-        "self",
-        "ctx",
-    ]
+    assert not hasattr(confessions_mod, "PreviewButton")
+    assert not hasattr(confessions_mod, "build_preview_view")
+    assert not hasattr(confessions_mod, "_generate_preview_png")
+    assert not hasattr(confessions_mod, "PREVIEW_GUILD_ID")
+    assert not hasattr(confessions_mod, "PREVIEW_CHANNEL_ID")
+    assert not hasattr(confessions_mod, "PREVIEW_REQUEST_PATH")
+    assert not hasattr(confessions_mod, "PREVIEW_RESULT_PATH")
+    assert not hasattr(Confessions, "run_preview")
+    assert not hasattr(Confessions, "confessadmin_preview")
+    assert not hasattr(Confessions, "process_preview_request")
+    assert not hasattr(Confessions, "check_preview_request")
     assert not hasattr(ConfessionsStore, "is_enabled")
     assert not hasattr(ConfessionsStore, "set_enabled")
     assert not hasattr(ConfessionsStore, "set_confessions_channel_id")
@@ -709,8 +756,6 @@ def test_fresh_store_posts_immediately_to_live_confessions_and_legacy_db_ignored
         bot,
         store=store,
         now_fn=lambda: clock[0],
-        preview_request_path=legacy_dir / "confessions_preview_request.json",
-        preview_result_path=legacy_dir / "confessions_preview_result.json",
     )
     bot.cogs["Confessions"] = cog
     try:
@@ -1190,23 +1235,14 @@ def test_dynamic_items_restart_persistence_and_lifecycle(tmp_path):
             assert b_vote.option_index == 2
             assert b_vote.custom_id == "confess:poll:3419:2"
 
-            m_prev = PreviewButton.__discord_ui_compiled_template__.fullmatch("preview:poll:4:0")
-            assert m_prev is not None
-            b_prev = await PreviewButton.from_custom_id(dummy_inter, dummy_btn, m_prev)
-            assert isinstance(b_prev, PreviewButton)
-            assert b_prev.tag == "poll:4:0"
-            assert b_prev.custom_id == "preview:poll:4:0"
-
-            # cog_load registers dynamic items and Delete context menu, does NOT start preview watcher for FakeBot
+            # cog_load registers dynamic items and Delete context menu
             await cog.cog_load()
             assert set(bot.dynamic_items) == {
                 StickyConfessButton,
                 StickyPollButton,
                 ReplyButton,
                 PollVoteButton,
-                PreviewButton,
             }
-            assert cog.check_preview_request.is_running() is False
             cm = bot.tree.get_command("Delete", type=discord.AppCommandType.message)
             assert cm is not None
             assert cm.default_permissions == discord.Permissions(manage_messages=True)
@@ -1322,37 +1358,46 @@ def test_mod_delete_context_menu_ban_and_unban(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# Non-MTS guild and DM rejection
+# Unsupported guild and DM rejection
 # ----------------------------------------------------------------------
 
 
 def test_non_mts_guild_and_dm_rejection(tmp_path):
-    store, bot, channel, cog, _ = _setup_cog(tmp_path)
+    mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(tmp_path)
     alice = FakeMember(101, manage_messages=True)
+    dummy_msg = FakeMessage(55555, channel=mts_channel)
     try:
         async def run():
             for bad_gid in (None, 1234567890):
-                for call in (
-                    lambda inter: cog.confess.callback(cog, inter, "hi", None),
-                    lambda inter: cog.poll.callback(cog, inter),
-                    lambda inter: cog.reply.callback(cog, inter, 3418, "hi"),
-                    lambda inter: cog.confess_delete.callback(cog, inter, 3418),
-                    lambda inter: cog.confess_ban.callback(cog, inter, 3418, None, None),
-                    lambda inter: cog.confess_unban.callback(cog, inter, 3418, None),
-                    lambda inter: cog.handle_sticky_confess_button(inter),
-                    lambda inter: cog.handle_poll_vote(inter, 3418, 0),
+                for call, expected_msg in (
+                    (lambda inter: cog.confess.callback(cog, inter, "hi", None), UNSUPPORTED_GUILD_MESSAGE),
+                    (lambda inter: cog.poll.callback(cog, inter), UNSUPPORTED_GUILD_MESSAGE),
+                    (lambda inter: cog.reply.callback(cog, inter, 3418, "hi"), UNSUPPORTED_GUILD_MESSAGE),
+                    (lambda inter: cog.handle_sticky_confess_button(inter), UNSUPPORTED_GUILD_MESSAGE),
+                    (lambda inter: cog.handle_sticky_poll_button(inter), UNSUPPORTED_GUILD_MESSAGE),
+                    (lambda inter: cog.handle_reply_button(inter, 3418), UNSUPPORTED_GUILD_MESSAGE),
+                    (lambda inter: cog.handle_poll_vote(inter, 3418, 0), UNSUPPORTED_GUILD_MESSAGE),
+                    (lambda inter: cog.confess_delete.callback(cog, inter, 3418), UNSUPPORTED_MOD_GUILD_MESSAGE),
+                    (lambda inter: cog.delete_confession_context_menu(inter, dummy_msg), UNSUPPORTED_MOD_GUILD_MESSAGE),
+                    (lambda inter: cog.confess_ban.callback(cog, inter, 3418, None, None), UNSUPPORTED_MOD_GUILD_MESSAGE),
+                    (lambda inter: cog.confess_unban.callback(cog, inter, 3418, None), UNSUPPORTED_MOD_GUILD_MESSAGE),
                 ):
                     inter = _make_interaction(alice, bot=bot, guild_id=bad_gid)
                     await call(inter)
                     replies = _all_replies(inter)
                     assert len(replies) == 1
                     assert replies[0]["ephemeral"] is True
-                    assert "menaces to sobriety" in replies[0]["content"].lower()
-            assert channel.sent == []
+                    assert replies[0]["content"] == expected_msg
+                    assert "menaces to sobriety" not in replies[0]["content"].lower()
+                    assert "pooperscooper support" not in replies[0]["content"].lower()
+                    assert inter.response.modals == []
+            assert mts_channel.sent == []
+            assert support_channel.sent == []
 
         asyncio.run(run())
     finally:
-        store.close()
+        mts_store.close()
+        support_store.close()
 
 
 # ----------------------------------------------------------------------
@@ -1370,7 +1415,6 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
                 (cog.confessadmin_status, ()),
                 (cog.confessadmin_set_counter, ("4000",)),
                 (cog.confessadmin_sync_counter, ()),
-                (cog.confessadmin_preview, ()),
             ):
                 ctx = _make_ctx(bot, cog, owner=False, command=cmd)
                 await cmd.callback(cog, ctx, *args)
@@ -1382,10 +1426,11 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
             await cog.cog_command_error(err_ctx, commands.NotOwner("not owner"))
             assert err_ctx.reply.await_count == 0
 
-            # Owner: !confessadmin (default status) — no enabled/test-mode fields
+            # Owner: !confessadmin (default status) — includes server & channel, no enabled/test-mode fields
             ctx_root = _make_ctx(bot, cog, owner=True, command=cog.confessadmin)
             await cog.confessadmin.callback(cog, ctx_root)
             status_msg = ctx_root.reply.await_args.args[0]
+            assert "Menaces to Sobriety" in status_msg
             assert "#3418" in status_msg
             assert str(MTS_CONFESSIONS_CHANNEL_ID) in status_msg
             assert "Active polls" in status_msg
@@ -1395,7 +1440,7 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
             assert "test mode" not in status_msg.lower()
             assert _mentions_none(ctx_root.reply.await_args.kwargs["allowed_mentions"])
 
-            # Owner: unknown subcommand prints updated usage (no enable/disable/channel)
+            # Owner: unknown subcommand prints updated usage (no enable/disable/channel/preview)
             ctx_unknown = _make_ctx(
                 bot,
                 cog,
@@ -1406,9 +1451,9 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
             await cog.confessadmin.callback(cog, ctx_unknown, rest="enable")
             usage_msg = ctx_unknown.reply.await_args.args[0]
             assert usage_msg == CONFESSADMIN_USAGE
-            assert "preview" in usage_msg
             assert "set-counter" in usage_msg
             assert "sync-counter" in usage_msg
+            assert "preview" not in usage_msg.lower()
             assert "!confessadmin enable" not in usage_msg
             assert "!confessadmin disable" not in usage_msg
             assert "!confessadmin channel" not in usage_msg
@@ -1625,324 +1670,474 @@ def test_manual_sync_counter_components_v2_threads_author_filter_and_bounded_arc
 
 
 # ----------------------------------------------------------------------
-# Isolated preview (!confessadmin preview & local request file trigger)
+# Multi-server isolation (MTS vs Pooperscooper Support)
 # ----------------------------------------------------------------------
 
 
-def test_preview_command_owner_only_posts_samples_to_test_channel_and_isolates_store(tmp_path):
-    clock = [1_750_000_000.0]
-    store, bot, live_channel, cog, _ = _setup_cog(
-        tmp_path,
-        now_ref=clock,
-        with_preview_channel=True,
-    )
-    preview_channel = bot.channels[PREVIEW_CHANNEL_ID]
+def test_support_guild_full_flow_and_mts_isolation(tmp_path):
+    mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(tmp_path)
     alice = FakeMember(101, name="alice")
+    bob = FakeMember(102, name="bob")
     try:
-        # Seed live store with an existing counter & sticky to prove preview NEVER touches them
-        store.set_next_number(3900)
-        store.set_latest_sticky(88888, 3899)
+        # Initial counters are completely independent: MTS=3418, Support=1
+        assert mts_store.get_next_number() == 3418
+        assert support_store.get_next_number() == 1
 
         async def run():
-            # Non-owner receives no response and nothing is posted
-            ctx_non_owner = _make_ctx(bot, cog, owner=False, command=cog.confessadmin_preview)
-            await cog.confessadmin_preview.callback(cog, ctx_non_owner)
-            assert ctx_non_owner.reply.await_count == 0
-            assert preview_channel.sent == []
-            assert live_channel.sent == []
+            # 1. Text confession in Pooperscooper Support posts ONLY to #test-channel (#1)
+            inter_s1 = _make_interaction(alice, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.confess.callback(cog, inter_s1, "Hello support test server!", None)
+            assert len(support_channel.sent) == 1
+            assert mts_channel.sent == []
+            assert support_channel.sent[0]["embed"].title == "Anonymous Confession (#1)"
+            assert support_store.get_entry(1) is not None
+            assert support_store.get_entry(1).guild_id == SUPPORT_GUILD_ID
+            assert support_store.get_entry(1).channel_id == SUPPORT_TEST_CHANNEL_ID
+            assert mts_store.get_entry(1) is None
+            assert mts_store.get_next_number() == 3418
+            assert support_store.get_next_number() == 2
 
-            # Owner runs !confessadmin preview
-            ctx_owner = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_preview)
-            await cog.confessadmin_preview.callback(cog, ctx_owner)
+            # 2. Image confession via ConfessionModal in Support strips EXIF and posts to #test-channel (#2)
+            img = Image.new("RGB", (4, 2), (10, 120, 200))
+            exif = Image.Exif()
+            exif[274] = 6
+            exif[315] = "SupportSecretUser"
+            buf = BytesIO()
+            img.save(buf, format="JPEG", exif=exif.tobytes())
+            att = FakeAttachment(buf.getvalue(), filename="nick_test.jpg", content_type="image/jpeg")
 
-            # Live #confessions is completely untouched
-            assert live_channel.sent == []
+            inter_btn = _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.handle_sticky_confess_button(inter_btn)
+            assert len(inter_btn.response.modals) == 1
+            modal = inter_btn.response.modals[0]
+            assert isinstance(modal, ConfessionModal)
+            modal.confession_label.component._value = "Support image confession"
+            modal.image_label.component._values = [att]
+            inter_modal_sub = _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await modal.on_submit(inter_modal_sub)
 
-            # Live store is completely untouched
-            assert store.get_next_number() == 3900
-            assert store.get_latest_sticky() == (88888, 3899)
-            assert store.get_highest_entry_number() is None
-            assert store.list_active_polls() == []
+            assert len(support_channel.sent) == 2
+            assert mts_channel.sent == []
+            assert support_channel.sent[1]["embed"].title == "Anonymous Confession (#2)"
+            uploaded = support_channel.sent[1]["file"]
+            assert uploaded.filename == "confession_2.jpg"
+            uploaded.fp.seek(0)
+            with Image.open(BytesIO(uploaded.fp.read())) as im:
+                assert im.size == (2, 4)
+                assert dict(im.getexif()) == {}
 
-            # Exactly 4 channel posts in Pooperscooper Support test channel:
-            # text confession (#1), image-only confession (#2), active poll (#4), ended poll (#5)
-            assert len(preview_channel.sent) == 4
-            p_text, p_img, p_active, p_ended = preview_channel.sent
+            # 3. MTS submission still posts ONLY to MTS #confessions starting at #3418
+            inter_m1 = _make_interaction(alice, bot=bot, guild_id=MTS_GUILD_ID)
+            await cog.confess.callback(cog, inter_m1, "Real MTS confession", None)
+            assert len(mts_channel.sent) == 1
+            assert len(support_channel.sent) == 2
+            assert mts_channel.sent[0]["embed"].title == "Anonymous Confession (#3418)"
+            assert mts_store.get_entry(3418).guild_id == MTS_GUILD_ID
+            assert mts_store.get_entry(3418).channel_id == MTS_CONFESSIONS_CHANNEL_ID
+            assert support_store.get_entry(3418) is None
+            assert mts_store.get_next_number() == 3419
+            assert support_store.get_next_number() == 3
 
-            # All posts marked as preview & use AllowedMentions.none()
-            for post in preview_channel.sent:
-                assert "[PREVIEW]" in post["content"]
-                assert _mentions_none(post["allowed_mentions"])
+            # 4. Reply in Support creates thread on parent post in #test-channel (#3)
+            inter_r_btn = _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.handle_reply_button(inter_r_btn, 1)
+            assert len(inter_r_btn.response.modals) == 1
+            assert isinstance(inter_r_btn.response.modals[0], ReplyModal)
+            assert inter_r_btn.response.modals[0].target_input.default == "1"
 
-            # 1. Text confession (#1) with sticky stripped after rotation
-            assert p_text["embed"].title == "Anonymous Confession (#1)"
-            assert p_text["embed"].description is not None
-            assert p_text["message"].view is None
+            inter_rs = _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.reply.callback(cog, inter_rs, 1, "Support thread reply")
+            support_parent_msg = support_channel.sent[0]["message"]
+            assert support_parent_msg.thread is not None
+            assert support_parent_msg.thread.parent_id == SUPPORT_TEST_CHANNEL_ID
+            assert len(support_parent_msg.thread.sent) == 1
+            assert support_parent_msg.thread.sent[0]["embed"].title == "Anonymous Reply (#3)"
+            assert mts_channel.sent[0]["message"].thread is None
+            assert mts_store.get_next_number() == 3419
+            assert support_store.get_next_number() == 4
 
-            # 2. Reply thread on #1 with auto_archive_duration=4320 and anonymous reply (#3)
-            assert p_text["message"].create_thread_calls == [
-                {
-                    "name": "Confession Replies (#1)",
-                    "auto_archive_duration": THREAD_AUTO_ARCHIVE_MINUTES,
-                }
-            ]
-            thread = p_text["message"].thread
-            assert thread is not None
-            assert len(thread.sent) == 1
-            p_reply = thread.sent[0]
-            assert "[PREVIEW]" in p_reply["content"]
-            assert p_reply["embed"].title == "Anonymous Reply (#3)"
-            assert _mentions_none(p_reply["allowed_mentions"])
-
-            # 3. Image-only confession (#2): valid PNG passed through strip_image_metadata, description=None, sticky stripped
-            assert p_img["embed"].title == "Anonymous Confession (#2)"
-            assert p_img["embed"].description is None
-            assert p_img["embed"].image.url == "attachment://preview_confession_2.png"
-            uploaded_file = p_img["file"]
-            assert isinstance(uploaded_file, discord.File)
-            assert uploaded_file.filename == "preview_confession_2.png"
-            uploaded_file.fp.seek(0)
-            png_bytes = uploaded_file.fp.read()
-            assert b"preview-metadata-to-strip" not in png_bytes
-            with Image.open(BytesIO(png_bytes)) as im:
-                assert im.format == "PNG"
-                assert "Comment" not in im.info
-            assert p_img["message"].view is None
-
-            # 4. Active poll (#4): sticky stripped, active poll vote buttons preserved
-            assert p_active["embed"].title == "Anonymous Confession (#4)"
-            assert "**Ends**" in p_active["embed"].description
-            active_btns = list(p_active["message"].view.children)
-            assert len(active_btns) == 3
-            assert all(isinstance(b, PreviewButton) and not b.item.disabled for b in active_btns)
-
-            # 5. Ended poll (#5): vote counts, green winner, keeps newest preview sticky buttons
-            assert p_ended["embed"].title == "Anonymous Confession (#5)"
-            assert "**Ended**" in p_ended["embed"].description
-            assert "5 votes" in p_ended["embed"].description
-            ended_btns = list(p_ended["message"].view.children)
-            assert len(ended_btns) == 6  # 3 ended poll buttons + 3 sticky preview buttons
-            poll_row = [b for b in ended_btns if b.row == 0]
-            sticky_row = [b for b in ended_btns if b.row == 1]
-            assert len(poll_row) == 3
-            assert len(sticky_row) == 3
-            assert all(b.item.disabled for b in poll_row)
-            assert poll_row[0].item.style == discord.ButtonStyle.success
-            assert poll_row[0].item.label == "Cats (5)"
-
-            # Preview buttons NEVER use live custom_ids and NEVER match live DynamicItem templates
-            live_templates = (
-                StickyConfessButton.__discord_ui_compiled_template__,
-                StickyPollButton.__discord_ui_compiled_template__,
-                ReplyButton.__discord_ui_compiled_template__,
-                PollVoteButton.__discord_ui_compiled_template__,
-            )
-            all_preview_buttons = [
-                *active_btns,
-                *ended_btns,
-                *list(p_reply["message"].view.children),
-            ]
-            for btn in all_preview_buttons:
-                assert isinstance(btn, PreviewButton)
-                cid = btn.custom_id
-                assert not cid.startswith("confess:")
-                assert "confess:" not in cid
-                for tmpl in live_templates:
-                    assert tmpl.fullmatch(cid) is None
-
-            # Clicking any preview button only replies privately that it is a preview,
-            # and never opens modals or modifies live store or posts to live channel
-            for btn in (sticky_row[0], sticky_row[1], sticky_row[2], active_btns[0]):
-                inter = _make_interaction(alice, bot=bot)
-                await btn.callback(inter)
-                replies = _all_replies(inter)
-                assert len(replies) == 1
-                assert replies[0]["ephemeral"] is True
-                assert replies[0]["content"] == PREVIEW_BUTTON_MESSAGE
-                assert inter.response.modals == []
-            assert live_channel.sent == []
-            assert store.get_next_number() == 3900
-
-            # Reply reports message IDs, thread ID, and Discord links
-            reply_text = ctx_owner.reply.await_args.args[0]
-            assert str(PREVIEW_CHANNEL_ID) in reply_text
-            assert str(p_text["message"].id) in reply_text
-            assert str(p_img["message"].id) in reply_text
-            assert str(p_active["message"].id) in reply_text
-            assert str(p_ended["message"].id) in reply_text
-            assert str(thread.id) in reply_text
-            assert f"https://discord.com/channels/{PREVIEW_GUILD_ID}/{PREVIEW_CHANNEL_ID}/" in reply_text
-
-            # Concurrent previews are serialized with _preview_lock
-            orig_send = preview_channel.send
-            in_flight = 0
-            max_in_flight = 0
-
-            async def tracked_send(*args, **kwargs):
-                nonlocal in_flight, max_in_flight
-                in_flight += 1
-                max_in_flight = max(max_in_flight, in_flight)
-                await asyncio.sleep(0.01)
-                try:
-                    return await orig_send(*args, **kwargs)
-                finally:
-                    in_flight -= 1
-
-            preview_channel.send = tracked_send
-            try:
-                r1, r2 = await asyncio.gather(cog.run_preview(), cog.run_preview())
-                assert r1["ok"] is True and r2["ok"] is True
-                assert max_in_flight == 1
-            finally:
-                preview_channel.send = orig_send
+            # 5. Replying to MTS #3418 from Support guild fails cleanly (does not cross-lookup MTS DB)
+            inter_cross = _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.reply.callback(cog, inter_cross, 3418, "cross-server attempt")
+            assert "couldn't find confession #3418" in _all_replies(inter_cross)[0]["content"].lower()
+            assert mts_channel.sent[0]["message"].thread is None
 
         asyncio.run(run())
     finally:
-        store.close()
+        mts_store.close()
+        support_store.close()
 
 
-def test_preview_refuses_wrong_destination_and_live_channel(tmp_path):
-    store, bot, live_channel, cog, _ = _setup_cog(tmp_path, with_preview_channel=False)
+def test_same_confession_number_isolated_across_reply_delete_context_menu_and_ban(tmp_path):
+    mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(tmp_path)
+    mts_author = FakeMember(201, name="mts_author")
+    support_author = FakeMember(301, name="support_author")
+    mts_mod = FakeMember(901, name="mts_mod", manage_messages=True)
+    support_mod = FakeMember(902, name="support_mod", manage_messages=True)
     try:
+        # Force both servers to allocate the exact same confession number (#42 and #43)
+        # Note: both FakeTextChannels also assign identical message IDs (10001, 10002),
+        # exercising strict guild-scoped DB routing even on colliding message IDs.
+        mts_store.set_next_number(42)
+        support_store.set_next_number(42)
+
         async def run():
-            # 1. Preview channel missing
-            res_missing = await cog.run_preview()
-            assert res_missing["ok"] is False
-            assert res_missing["error"]
-            assert live_channel.sent == []
-
-            # 2. Preview channel resolves to live #confessions -> REFUSED
-            bot.channels[PREVIEW_CHANNEL_ID] = live_channel
-            res_live = await cog.run_preview()
-            assert res_live["ok"] is False
-            assert "live #confessions" in res_live["error"].lower()
-            assert live_channel.sent == []
-
-            # 3. Channel has PREVIEW_CHANNEL_ID but belongs to wrong guild (MTS guild) -> REFUSED
-            wrong_guild_ch = FakeTextChannel(
-                PREVIEW_CHANNEL_ID,
-                "wrong-guild",
-                guild_id=MTS_GUILD_ID,
+            await cog.confess.callback(
+                cog, _make_interaction(mts_author, bot=bot, guild_id=MTS_GUILD_ID), "MTS #42", None
             )
-            bot.channels[PREVIEW_CHANNEL_ID] = wrong_guild_ch
-            res_wrong_guild = await cog.run_preview()
-            assert res_wrong_guild["ok"] is False
-            assert "guild" in res_wrong_guild["error"].lower()
-            assert wrong_guild_ch.sent == []
-
-            # 4. Channel has PREVIEW_CHANNEL_ID and PREVIEW_GUILD_ID but is a voice channel -> REFUSED
-            voice_ch = FakeTextChannel(
-                PREVIEW_CHANNEL_ID,
-                "voice",
-                guild_id=PREVIEW_GUILD_ID,
-                channel_type=discord.ChannelType.voice,
+            await cog.confess.callback(
+                cog, _make_interaction(support_author, bot=bot, guild_id=SUPPORT_GUILD_ID), "Support #42", None
             )
-            bot.channels[PREVIEW_CHANNEL_ID] = voice_ch
-            res_voice = await cog.run_preview()
-            assert res_voice["ok"] is False
-            assert "text channel" in res_voice["error"].lower()
-            assert voice_ch.sent == []
+            await cog.confess.callback(
+                cog, _make_interaction(mts_author, bot=bot, guild_id=MTS_GUILD_ID), "MTS #43", None
+            )
+            await cog.confess.callback(
+                cog, _make_interaction(support_author, bot=bot, guild_id=SUPPORT_GUILD_ID), "Support #43", None
+            )
 
-            # 5. !confessadmin preview reports refusal cleanly
-            ctx = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_preview)
-            await cog.confessadmin_preview.callback(cog, ctx)
-            assert "preview failed" in ctx.reply.await_args.args[0].lower()
+            mts_msg_42 = mts_channel.sent[0]["message"]
+            sup_msg_42 = support_channel.sent[0]["message"]
+            mts_msg_43 = mts_channel.sent[1]["message"]
+            sup_msg_43 = support_channel.sent[1]["message"]
+            assert mts_msg_42.id == sup_msg_42.id
+            assert mts_msg_43.id == sup_msg_43.id
+
+            # 1. Reply to #42 in Support ONLY touches Support's #42 thread
+            await cog.reply.callback(
+                cog,
+                _make_interaction(support_author, bot=bot, guild_id=SUPPORT_GUILD_ID),
+                42,
+                "Reply in Support only",
+            )
+            assert sup_msg_42.thread is not None
+            assert len(sup_msg_42.thread.sent) == 1
+            assert mts_msg_42.thread is None
+            assert support_store.get_entry(44).guild_id == SUPPORT_GUILD_ID
+            assert mts_store.get_entry(44) is None
+
+            # 2. Ban by number #42 in Support ONLY bans support_author in Support
+            inter_ban = _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.confess_ban.callback(cog, inter_ban, 42, None, "test ban")
+            assert support_store.is_banned(SUPPORT_GUILD_ID, support_author.id) is True
+            assert support_store.is_banned(SUPPORT_GUILD_ID, mts_author.id) is False
+            assert mts_store.is_banned(MTS_GUILD_ID, support_author.id) is False
+            assert mts_store.is_banned(MTS_GUILD_ID, mts_author.id) is False
+
+            # support_author is blocked in Support, but can still post in MTS!
+            inter_blocked = _make_interaction(support_author, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.confess.callback(cog, inter_blocked, "blocked in support", None)
+            assert "banned" in _all_replies(inter_blocked)[0]["content"].lower()
+
+            inter_allowed_mts = _make_interaction(support_author, bot=bot, guild_id=MTS_GUILD_ID)
+            await cog.confess.callback(cog, inter_allowed_mts, "allowed in MTS", None)
+            assert len(mts_channel.sent) == 3
+
+            # 3. Unban by number #42 in MTS does NOT affect Support's ban on #42
+            inter_mts_unban = _make_interaction(mts_mod, bot=bot, guild_id=MTS_GUILD_ID)
+            await cog.confess_unban.callback(cog, inter_mts_unban, 42, None)
+            assert "not currently banned" in _all_replies(inter_mts_unban)[0]["content"].lower()
+            assert support_store.is_banned(SUPPORT_GUILD_ID, support_author.id) is True
+
+            # Unban by number #42 in Support unbans support_author in Support
+            inter_sup_unban = _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.confess_unban.callback(cog, inter_sup_unban, 42, None)
+            assert support_store.is_banned(SUPPORT_GUILD_ID, support_author.id) is False
+
+            # 4. /confess-delete #42 in Support ONLY deletes Support's #42
+            inter_del = _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.confess_delete.callback(cog, inter_del, 42)
+            assert sup_msg_42.deleted is True
+            assert support_store.get_entry(42).is_deleted is True
+            assert mts_msg_42.deleted is False
+            assert mts_store.get_entry(42).is_deleted is False
+
+            # 5. Context-menu Delete on #43 in Support ONLY deletes Support's #43
+            inter_cm = _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.delete_confession_context_menu(inter_cm, sup_msg_43)
+            assert sup_msg_43.deleted is True
+            assert support_store.get_entry(43).is_deleted is True
+            assert mts_msg_43.deleted is False
+            assert mts_store.get_entry(43).is_deleted is False
 
         asyncio.run(run())
     finally:
-        store.close()
+        mts_store.close()
+        support_store.close()
 
 
-def test_preview_local_request_file_triggers_once_rejects_stale_and_stops_on_unload(tmp_path):
+def test_bans_sticky_rotation_poll_votes_and_expiry_isolated(tmp_path):
     clock = [1_750_000_000.0]
-    store, bot, live_channel, cog, _ = _setup_cog(
+    mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(
         tmp_path,
         now_ref=clock,
-        with_preview_channel=True,
-        enable_preview_watcher=True,
     )
-    preview_channel = bot.channels[PREVIEW_CHANNEL_ID]
-    req_path = tmp_path / "confessions_preview_request.json"
-    res_path = tmp_path / "confessions_preview_result.json"
-
+    alice = FakeMember(101, name="alice")
+    bob = FakeMember(102, name="bob")
+    mts_mod = FakeMember(901, name="mts_mod", manage_messages=True)
+    support_mod = FakeMember(902, name="support_mod", manage_messages=True)
     try:
+        mts_store.set_next_number(50)
+        support_store.set_next_number(50)
+
         async def run():
-            # 1. No request file -> no-op, no result file written, nothing posted
-            assert await cog.process_preview_request() is None
-            assert not res_path.exists()
-            assert preview_channel.sent == []
-
-            # 2. Fresh request file -> claimed/removed before running, runs ONCE, writes result JSON
-            req_path.write_text(
-                json.dumps({"action": "preview", "created_at": clock[0] - 15}),
-                encoding="utf-8",
+            # 1. Sticky rotation independence
+            await cog.submit_confession(
+                _make_interaction(alice, bot=bot, guild_id=MTS_GUILD_ID),
+                text="MTS sticky 1",
             )
-            orig_send = preview_channel.send
-            file_existed_during_send: list[bool] = []
+            mts_m1 = mts_channel.sent[0]["message"]
+            assert mts_m1.view is not None
 
-            async def spy_send(*args, **kwargs):
-                file_existed_during_send.append(req_path.exists())
-                return await orig_send(*args, **kwargs)
-
-            preview_channel.send = spy_send
-            try:
-                result = await cog.process_preview_request()
-            finally:
-                preview_channel.send = orig_send
-
-            assert result is not None and result["ok"] is True
-            assert not req_path.exists()
-            assert file_existed_during_send == [False, False, False, False]
-            assert len(preview_channel.sent) == 4
-            assert live_channel.sent == []
-
-            saved = json.loads(res_path.read_text(encoding="utf-8"))
-            assert saved["ok"] is True
-            assert saved["error"] is None
-            assert saved["thread_id"] is not None
-            assert set(saved["message_ids"].keys()) == {
-                "text_confession",
-                "image_confession",
-                "reply",
-                "active_poll",
-                "ended_poll",
-            }
-
-            # Subsequent check does NOT re-trigger
-            assert await cog.process_preview_request() is None
-            assert len(preview_channel.sent) == 4
-
-            # 3. Stale request (> 10 minutes old) -> removed, NOT posted, result says stale
-            req_path.write_text(
-                json.dumps(
-                    {
-                        "action": "preview",
-                        "created_at": clock[0] - (PREVIEW_REQUEST_MAX_AGE_SECONDS + 5),
-                    }
-                ),
-                encoding="utf-8",
+            # Posting in Support rotates Support's sticky ONLY, never touching MTS's sticky
+            await cog.submit_confession(
+                _make_interaction(alice, bot=bot, guild_id=SUPPORT_GUILD_ID),
+                text="Support sticky 1",
             )
-            stale_res = await cog.process_preview_request()
-            assert stale_res is not None and stale_res["ok"] is False
-            assert "stale" in stale_res["error"].lower()
-            assert not req_path.exists()
-            assert len(preview_channel.sent) == 4  # nothing new posted!
-            saved_stale = json.loads(res_path.read_text(encoding="utf-8"))
-            assert saved_stale["ok"] is False
-            assert "stale" in saved_stale["error"].lower()
+            sup_m1 = support_channel.sent[0]["message"]
+            assert sup_m1.view is not None
+            assert mts_m1.view is not None
+            assert mts_m1.edits == []
 
-            # 4. Watcher loop starts on cog_load when enabled and stops on cog_unload,
-            #    and never runs preview automatically on startup
-            await cog.cog_load()
-            assert cog.check_preview_request.is_running() is True
-            assert len(preview_channel.sent) == 4
-            await cog.cog_unload()
-            await asyncio.sleep(0)
-            assert cog.check_preview_request.is_running() is False
+            await cog.submit_confession(
+                _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID),
+                text="Support sticky 2",
+            )
+            sup_m2 = support_channel.sent[1]["message"]
+            assert sup_m1.view is None
+            assert sup_m2.view is not None
+            assert mts_m1.view is not None
+            assert mts_m1.edits == []
+
+            # 2. Polls with the SAME number (#52) created at staggered times in both servers
+            mts_store.set_next_number(52)
+            support_store.set_next_number(52)
+
+            await cog.submit_poll(
+                _make_interaction(alice, bot=bot, guild_id=SUPPORT_GUILD_ID),
+                question="Support poll?",
+                options=["Alpha", "Beta"],
+            )
+            sup_poll_msg = support_channel.sent[2]["message"]
+            assert sup_m2.view is None
+
+            # Advance 3600s before creating MTS poll #52 so Support expires first
+            clock[0] += 3600.0
+            await cog.submit_poll(
+                _make_interaction(alice, bot=bot, guild_id=MTS_GUILD_ID),
+                question="MTS poll?",
+                options=["Cats", "Dogs"],
+            )
+            mts_poll_msg = mts_channel.sent[1]["message"]
+            assert mts_m1.view is None
+
+            # 3. Poll votes are isolated per server even for the same entry number (#52)
+            await cog.handle_poll_vote(_make_interaction(alice, bot=bot, guild_id=SUPPORT_GUILD_ID), 52, 0)
+            await cog.handle_poll_vote(_make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID), 52, 0)
+            assert support_store.get_poll_vote_counts(52) == [2, 0]
+            assert mts_store.get_poll_vote_counts(52) == [0, 0]
+
+            await cog.handle_poll_vote(_make_interaction(alice, bot=bot, guild_id=MTS_GUILD_ID), 52, 1)
+            assert mts_store.get_poll_vote_counts(52) == [0, 1]
+            assert support_store.get_poll_vote_counts(52) == [2, 0]
+
+            # 4. Support poll #52 expires first -> ONLY Support's poll is ended & edited
+            clock[0] += POLL_DURATION_SECONDS - 3600.0 + 1.0
+            ended_first = await cog.process_due_polls()
+            assert ended_first == [52]
+            assert support_store.get_poll(52).ended is True
+            assert mts_store.get_poll(52).ended is False
+            assert len(sup_poll_msg.edits) == 1
+            assert "Alpha" in sup_poll_msg.embeds[0].description
+            assert "2 votes" in sup_poll_msg.embeds[0].description
+            assert mts_poll_msg.edits == []
+
+            # 5. Later MTS poll #52 expires -> ONLY MTS's poll is ended & edited with MTS vote counts
+            clock[0] += 3600.0
+            ended_second = await cog.process_due_polls()
+            assert ended_second == [52]
+            assert mts_store.get_poll(52).ended is True
+            assert len(mts_poll_msg.edits) == 1
+            assert "Dogs" in mts_poll_msg.embeds[0].description
+            assert "1 vote" in mts_poll_msg.embeds[0].description
+            assert len(sup_poll_msg.edits) == 1
+
+            # 6. A stray poll row in Support DB pointing at MTS channel NEVER edits MTS channel
+            mts_fake_target = mts_channel.sent[0]["message"]
+            mts_edits_before = len(mts_fake_target.edits)
+            support_store.create_poll(
+                999,
+                "Stray cross-channel poll?",
+                ["X", "Y"],
+                clock[0] - 10.0,
+                mts_fake_target.id,
+                MTS_CONFESSIONS_CHANNEL_ID,
+            )
+            await cog.process_due_polls()
+            assert support_store.get_poll(999).ended is True
+            assert len(mts_fake_target.edits) == mts_edits_before
+
+            # 7. Independent user bans in MTS vs Support
+            await cog.confess_ban.callback(
+                cog, _make_interaction(mts_mod, bot=bot, guild_id=MTS_GUILD_ID), None, bob, "mts only"
+            )
+            await cog.confess_ban.callback(
+                cog, _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID), None, alice, "support only"
+            )
+            assert mts_store.is_banned(MTS_GUILD_ID, bob.id) is True
+            assert mts_store.is_banned(MTS_GUILD_ID, alice.id) is False
+            assert support_store.is_banned(SUPPORT_GUILD_ID, alice.id) is True
+            assert support_store.is_banned(SUPPORT_GUILD_ID, bob.id) is False
+
+            # Alice can still confess in MTS; Bob can still confess in Support
+            await cog.confess.callback(
+                cog, _make_interaction(alice, bot=bot, guild_id=MTS_GUILD_ID), "Alice ok in MTS", None
+            )
+            await cog.confess.callback(
+                cog, _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID), "Bob ok in Support", None
+            )
+            assert len(mts_channel.sent) == 3
+            assert len(support_channel.sent) == 4
 
         asyncio.run(run())
     finally:
-        store.close()
+        mts_store.close()
+        support_store.close()
+
+
+def test_confessadmin_isolated_per_server_and_declines_elsewhere(tmp_path):
+    mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(tmp_path)
+    pooper_author = SimpleNamespace(id=POOPER_APP_ID)
+    old_bot_author = SimpleNamespace(id=OLD_CONFESSIONS_BOT_ID)
+    try:
+        async def run():
+            # 1. Status in Support reports Pooperscooper Support, #test-channel, and Support counter (#1)
+            ctx_sup_status = _make_ctx(
+                bot, cog, owner=True, command=cog.confessadmin_status, guild_id=SUPPORT_GUILD_ID
+            )
+            await cog.confessadmin_status.callback(cog, ctx_sup_status)
+            sup_status = ctx_sup_status.reply.await_args.args[0]
+            assert "Pooperscooper Support" in sup_status
+            assert str(SUPPORT_TEST_CHANNEL_ID) in sup_status
+            assert "#test-channel" in sup_status
+            assert "#1" in sup_status
+            assert str(MTS_CONFESSIONS_CHANNEL_ID) not in sup_status
+
+            # 2. Status in MTS reports Menaces to Sobriety, MTS #confessions, and MTS counter (#3418)
+            ctx_mts_status = _make_ctx(
+                bot, cog, owner=True, command=cog.confessadmin_status, guild_id=MTS_GUILD_ID
+            )
+            await cog.confessadmin_status.callback(cog, ctx_mts_status)
+            mts_status = ctx_mts_status.reply.await_args.args[0]
+            assert "Menaces to Sobriety" in mts_status
+            assert str(MTS_CONFESSIONS_CHANNEL_ID) in mts_status
+            assert "#3418" in mts_status
+            assert str(SUPPORT_TEST_CHANNEL_ID) not in mts_status
+
+            # 3. set-counter in Support ONLY changes Support store
+            ctx_sup_set = _make_ctx(
+                bot, cog, owner=True, command=cog.confessadmin_set_counter, guild_id=SUPPORT_GUILD_ID
+            )
+            await cog.confessadmin_set_counter.callback(cog, ctx_sup_set, "77")
+            assert support_store.get_next_number() == 77
+            assert mts_store.get_next_number() == 3418
+
+            # 4. set-counter in MTS ONLY changes MTS store
+            ctx_mts_set = _make_ctx(
+                bot, cog, owner=True, command=cog.confessadmin_set_counter, guild_id=MTS_GUILD_ID
+            )
+            await cog.confessadmin_set_counter.callback(cog, ctx_mts_set, "4000")
+            assert mts_store.get_next_number() == 4000
+            assert support_store.get_next_number() == 77
+
+            # 5. sync-counter in Support scans ONLY #test-channel and advances ONLY Support store
+            support_channel.history_messages = [
+                FakeMessage(1, author=pooper_author, embed=build_confession_embed(95, "support post")),
+            ]
+            mts_channel.history_messages = [
+                FakeMessage(2, author=old_bot_author, embed=build_confession_embed(4250, "mts post")),
+            ]
+            ctx_sup_sync = _make_ctx(
+                bot, cog, owner=True, command=cog.confessadmin_sync_counter, guild_id=SUPPORT_GUILD_ID
+            )
+            await cog.confessadmin_sync_counter.callback(cog, ctx_sup_sync)
+            assert support_store.get_next_number() == 96
+            assert mts_store.get_next_number() == 4000
+            assert str(SUPPORT_TEST_CHANNEL_ID) in ctx_sup_sync.reply.await_args.args[0]
+
+            # 6. sync-counter in MTS scans ONLY MTS #confessions and advances ONLY MTS store
+            ctx_mts_sync = _make_ctx(
+                bot, cog, owner=True, command=cog.confessadmin_sync_counter, guild_id=MTS_GUILD_ID
+            )
+            await cog.confessadmin_sync_counter.callback(cog, ctx_mts_sync)
+            assert mts_store.get_next_number() == 4251
+            assert support_store.get_next_number() == 96
+            assert str(MTS_CONFESSIONS_CHANNEL_ID) in ctx_mts_sync.reply.await_args.args[0]
+
+            # 7. Running !confessadmin in another guild or in DMs replies cleanly and changes nothing
+            for bad_gid in (None, 777777777777):
+                for cmd, args in (
+                    (cog.confessadmin, ()),
+                    (cog.confessadmin_status, ()),
+                    (cog.confessadmin_set_counter, ("9999",)),
+                    (cog.confessadmin_sync_counter, ()),
+                ):
+                    ctx_bad = _make_ctx(bot, cog, owner=True, command=cmd, guild_id=bad_gid)
+                    await cmd.callback(cog, ctx_bad, *args)
+                    assert ctx_bad.reply.await_count == 1
+                    assert ctx_bad.reply.await_args.args[0] == UNSUPPORTED_ADMIN_GUILD_MESSAGE
+                    assert _mentions_none(ctx_bad.reply.await_args.kwargs["allowed_mentions"])
+
+            assert mts_store.get_next_number() == 4251
+            assert support_store.get_next_number() == 96
+
+            # 8. Non-owner in Support, other guild, or DM gets no response
+            for gid in (SUPPORT_GUILD_ID, 777777777777, None):
+                ctx_no = _make_ctx(bot, cog, owner=False, command=cog.confessadmin, guild_id=gid)
+                await cog.confessadmin.callback(cog, ctx_no)
+                assert ctx_no.reply.await_count == 0
+
+        asyncio.run(run())
+    finally:
+        mts_store.close()
+        support_store.close()
+
+
+def test_constructor_injection_modes_and_db_path_defaults(tmp_path):
+    bot = FakeBot()
+
+    # 1. db_path + support_db_path initializes separate DBs with 3418 and 1 defaults and closes on unload
+    mts_path = tmp_path / "mts.sqlite3"
+    sup_path = tmp_path / "sup.sqlite3"
+    cog_paths = Confessions(bot, db_path=mts_path, support_db_path=sup_path)
+    assert cog_paths.store is not None and cog_paths.support_store is not None
+    assert cog_paths.store.get_next_number() == 3418
+    assert cog_paths.support_store.get_next_number() == 1
+    assert mts_path.is_file() and sup_path.is_file()
+    asyncio.run(cog_paths.cog_unload())
+
+    # 2. Dict injection via stores={...} works for both servers
+    s_mts = ConfessionsStore(tmp_path / "dict_mts.sqlite3")
+    s_sup = ConfessionsStore(
+        tmp_path / "dict_sup.sqlite3",
+        default_next_number=SUPPORT_DEFAULT_NEXT_NUMBER,
+        confessions_channel_id=SUPPORT_TEST_CHANNEL_ID,
+    )
+    try:
+        cog_dict = Confessions(bot, stores={MTS_GUILD_ID: s_mts, SUPPORT_GUILD_ID: s_sup})
+        assert cog_dict.store is s_mts
+        assert cog_dict.support_store is s_sup
+    finally:
+        s_mts.close()
+        s_sup.close()
+
+    # 3. Single-store injection Confessions(bot, store=s) keeps tests working without opening Support DB
+    single_store = ConfessionsStore(tmp_path / "single.sqlite3")
+    try:
+        cog_single = Confessions(bot, store=single_store)
+        assert cog_single.store is single_store
+        assert cog_single.support_store is None
+    finally:
+        single_store.close()
 
 
 # ----------------------------------------------------------------------
@@ -2177,3 +2372,487 @@ def test_confirmations_are_ephemeral_posts_via_channel_send_and_logs_clean(tmp_p
         asyncio.run(run())
     finally:
         store.close()
+
+
+# ----------------------------------------------------------------------
+# Local test-channel verification trigger (Support #test-channel only)
+# ----------------------------------------------------------------------
+
+
+def _setup_dual_cog_with_trigger(
+    tmp_path,
+    *,
+    now_ref: list[float] | None = None,
+    enable_test_watcher: bool | None = None,
+):
+    mts_store = ConfessionsStore(
+        tmp_path / "confessions.sqlite3",
+        default_next_number=DEFAULT_NEXT_NUMBER,
+        confessions_channel_id=MTS_CONFESSIONS_CHANNEL_ID,
+    )
+    support_store = ConfessionsStore(
+        tmp_path / "confessions_test.sqlite3",
+        default_next_number=SUPPORT_DEFAULT_NEXT_NUMBER,
+        confessions_channel_id=SUPPORT_TEST_CHANNEL_ID,
+    )
+
+    mts_guild = FakeGuild(MTS_GUILD_ID)
+    support_guild = FakeGuild(SUPPORT_GUILD_ID)
+    bot = FakeBot(guilds={MTS_GUILD_ID: mts_guild, SUPPORT_GUILD_ID: support_guild})
+
+    mts_channel = FakeTextChannel(
+        MTS_CONFESSIONS_CHANNEL_ID,
+        "confessions",
+        guild_id=MTS_GUILD_ID,
+        guild=mts_guild,
+        bot_channels=bot.channels,
+    )
+    support_channel = FakeTextChannel(
+        SUPPORT_TEST_CHANNEL_ID,
+        "test-channel",
+        guild_id=SUPPORT_GUILD_ID,
+        guild=support_guild,
+        bot_channels=bot.channels,
+    )
+    bot.channels[mts_channel.id] = mts_channel
+    bot.channels[support_channel.id] = support_channel
+    mts_guild.channels[mts_channel.id] = mts_channel
+    support_guild.channels[support_channel.id] = support_channel
+
+    req_path = tmp_path / "confessions_test_request.json"
+    res_path = tmp_path / "confessions_test_result.json"
+    clock = now_ref if now_ref is not None else [1_750_000_000.0]
+    cog = Confessions(
+        bot,
+        store=mts_store,
+        support_store=support_store,
+        now_fn=lambda: clock[0],
+        test_request_path=req_path,
+        test_result_path=res_path,
+        enable_test_watcher=enable_test_watcher,
+    )
+    bot.cogs["Confessions"] = cog
+    return (
+        mts_store,
+        support_store,
+        bot,
+        mts_channel,
+        support_channel,
+        cog,
+        clock,
+        req_path,
+        res_path,
+    )
+
+
+def test_local_trigger_posts_real_samples_once_rotates_sticky_and_isolates_mts(tmp_path, caplog):
+    assert TEST_REQUEST_PATH == DATA_DIR / "confessions_test_request.json"
+    assert TEST_RESULT_PATH == DATA_DIR / "confessions_test_result.json"
+    assert TEST_REQUEST_MAX_AGE_SECONDS == 600.0
+
+    (
+        mts_store,
+        support_store,
+        bot,
+        mts_channel,
+        support_channel,
+        cog,
+        clock,
+        req_path,
+        res_path,
+    ) = _setup_dual_cog_with_trigger(tmp_path)
+
+    # Guard MTS store against ANY read or write calls during local test trigger execution
+    for forbidden_method in (
+        "allocate_number",
+        "save_entry",
+        "create_poll",
+        "set_latest_sticky",
+        "get_latest_sticky",
+        "get_entry",
+        "get_next_number",
+    ):
+        def _boom(*args, _name=forbidden_method, **kwargs):
+            raise AssertionError(f"MTS store method {_name} must never be called by test trigger")
+
+        setattr(mts_store, forbidden_method, _boom)
+
+    try:
+        async def run():
+            # Without a request file, nothing happens and no result file is created
+            assert await cog.process_test_request() is None
+            assert support_channel.sent == []
+            assert mts_channel.sent == []
+            assert not res_path.exists()
+
+            # Write valid request file
+            req_path.write_text(
+                json.dumps({"action": "sample", "created_at": clock[0] - 5.0}),
+                encoding="utf-8",
+            )
+
+            with caplog.at_level(logging.DEBUG, logger="cogs.confessions"):
+                result = await cog.process_test_request()
+
+            # Request file claimed & deleted before running; second check is a no-op (runs exactly once)
+            assert not req_path.exists()
+            assert list(tmp_path.glob("*.claimed.*")) == []
+            assert await cog.process_test_request() is None
+
+            # Result payload & file verification
+            assert result is not None
+            assert result["ok"] is True
+            assert result["error"] is None
+            assert result["guild_id"] == SUPPORT_GUILD_ID
+            assert result["channel_id"] == SUPPORT_TEST_CHANNEL_ID
+            assert result["confession_numbers"] == {
+                "text_confession": 1,
+                "image_confession": 2,
+                "reply": 3,
+                "poll": 4,
+            }
+            assert res_path.is_file()
+            written = json.loads(res_path.read_text(encoding="utf-8"))
+            assert written == result
+
+            # Exactly 3 top-level messages in #test-channel (text, image-only, poll) and 0 in MTS
+            assert len(support_channel.sent) == 3
+            assert mts_channel.sent == []
+
+            # 1. Text confession (#1) — sticky stripped after image confession posted
+            text_post = support_channel.sent[0]
+            text_msg = text_post["message"]
+            assert text_post["content"] is None
+            assert _mentions_none(text_post["allowed_mentions"])
+            assert text_post["embed"].title == "Anonymous Confession (#1)"
+            assert text_post["embed"].description is not None
+            assert "[PREVIEW]" not in text_post["embed"].description
+            assert text_msg.view is None
+            assert result["message_ids"]["text_confession"] == text_msg.id
+            # Initial view attached when sent had real confess: custom_ids
+            initial_text_ids = [item.custom_id for item in text_post["view"].children]
+            assert initial_text_ids == ["confess:submit", "confess:poll_open", "confess:reply:1"]
+
+            # 2. Image-only confession (#2) — NO placeholder text, PNG metadata stripped, sticky stripped
+            img_post = support_channel.sent[1]
+            img_msg = img_post["message"]
+            assert img_post["content"] is None
+            assert _mentions_none(img_post["allowed_mentions"])
+            assert img_post["embed"].title == "Anonymous Confession (#2)"
+            assert img_post["embed"].description is None
+            assert img_post["embed"].image.url == "attachment://confession_2.png"
+            uploaded_file = img_post["file"]
+            assert isinstance(uploaded_file, discord.File)
+            assert uploaded_file.filename == "confession_2.png"
+            uploaded_file.fp.seek(0)
+            png_bytes = uploaded_file.fp.read()
+            assert b"sample-metadata-to-strip" not in png_bytes
+            with Image.open(BytesIO(png_bytes)) as im:
+                assert im.format == "PNG"
+                assert "Comment" not in im.info
+            assert img_msg.view is None
+            assert result["message_ids"]["image_confession"] == img_msg.id
+            initial_img_ids = [item.custom_id for item in img_post["view"].children]
+            assert initial_img_ids == ["confess:submit", "confess:poll_open", "confess:reply:2"]
+
+            # 3. Anonymous reply (#3) in public thread "Confession Replies (#1)" with 3-day archive
+            assert len(text_msg.create_thread_calls) == 1
+            assert text_msg.create_thread_calls[0] == {
+                "name": "Confession Replies (#1)",
+                "auto_archive_duration": THREAD_AUTO_ARCHIVE_MINUTES,
+            }
+            thread = text_msg.thread
+            assert thread is not None
+            assert result["thread_id"] == thread.id
+            assert len(thread.sent) == 1
+            reply_post = thread.sent[0]
+            assert reply_post["content"] is None
+            assert _mentions_none(reply_post["allowed_mentions"])
+            assert reply_post["embed"].title == "Anonymous Reply (#3)"
+            assert result["message_ids"]["reply"] == reply_post["message"].id
+            reply_ids = [item.custom_id for item in reply_post["view"].children]
+            assert reply_ids == ["confess:reply:1"]
+
+            # 4. Anonymous poll (#4) — newest post in #test-channel keeps real vote + sticky buttons
+            poll_post = support_channel.sent[2]
+            poll_msg = poll_post["message"]
+            assert poll_post["content"] is None
+            assert _mentions_none(poll_post["allowed_mentions"])
+            assert poll_post["embed"].title == "Anonymous Confession (#4)"
+            assert result["message_ids"]["poll"] == poll_msg.id
+            assert poll_msg.view is not None
+            poll_ids = [item.custom_id for item in poll_msg.view.children]
+            assert poll_ids == [
+                "confess:poll:4:0",
+                "confess:poll:4:1",
+                "confess:poll:4:2",
+                "confess:submit",
+                "confess:poll_open",
+                "confess:reply:4",
+            ]
+            assert all(cid.startswith("confess:") for cid in poll_ids)
+
+            # Only the newest #test-channel post (poll #4) retains sticky buttons
+            active_views = [m["message"].view for m in support_channel.sent if m["message"].view is not None]
+            assert len(active_views) == 1
+            assert support_store.get_latest_sticky() == (poll_msg.id, 4)
+
+            # Support DB consumed counter (1..4 -> next 5) and stored bot.user.id privately as author_id
+            assert support_store.get_next_number() == 5
+            for num in (1, 2, 3, 4):
+                entry = support_store.get_entry(num)
+                assert entry is not None
+                assert entry.guild_id == SUPPORT_GUILD_ID
+                assert entry.author_id == bot.user.id
+            assert support_store.get_entry(1).thread_id == thread.id
+            assert support_store.get_entry(2).has_image is True
+            assert support_store.get_entry(3).parent_number == 1
+            assert support_store.get_poll(4) is not None
+
+            # Real user can interact with the generated poll via real vote handler
+            voter = FakeMember(555, name="tester")
+            inter_vote = _make_interaction(voter, bot=bot, guild_id=SUPPORT_GUILD_ID)
+            await cog.handle_poll_vote(inter_vote, 4, 0)
+            assert support_store.get_poll_vote_counts(4) == [1, 0, 0]
+            assert _all_replies(inter_vote)[0]["ephemeral"] is True
+
+            # No submitter / bot user ID leaked in logs or result JSON
+            joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+            assert str(bot.user.id) not in joined_logs
+            assert str(bot.user.id) not in res_path.read_text(encoding="utf-8")
+
+        asyncio.run(run())
+
+        # Verify MTS SQLite database directly on disk is completely untouched
+        verify_mts = ConfessionsStore(tmp_path / "confessions.sqlite3")
+        try:
+            assert verify_mts.get_next_number() == DEFAULT_NEXT_NUMBER
+            assert verify_mts.get_latest_sticky() == (None, None)
+            assert verify_mts.get_highest_entry_number() is None
+            assert verify_mts.list_active_polls() == []
+        finally:
+            verify_mts.close()
+    finally:
+        mts_store.close()
+        support_store.close()
+
+
+def test_local_trigger_ignores_stale_and_invalid_requests(tmp_path):
+    (
+        mts_store,
+        support_store,
+        _bot,
+        mts_channel,
+        support_channel,
+        cog,
+        clock,
+        req_path,
+        res_path,
+    ) = _setup_dual_cog_with_trigger(tmp_path)
+    try:
+        async def run():
+            # 1. Stale request (> 10 minutes old) is removed, ignored, and writes stale result
+            req_path.write_text(
+                json.dumps(
+                    {
+                        "action": "sample",
+                        "created_at": clock[0] - (TEST_REQUEST_MAX_AGE_SECONDS + 15.0),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stale_res = await cog.process_test_request()
+            assert not req_path.exists()
+            assert stale_res is not None
+            assert stale_res["ok"] is False
+            assert "stale" in stale_res["error"].lower()
+            assert support_channel.sent == []
+            assert mts_channel.sent == []
+            assert support_store.get_next_number() == SUPPORT_DEFAULT_NEXT_NUMBER
+            assert mts_store.get_next_number() == DEFAULT_NEXT_NUMBER
+            assert json.loads(res_path.read_text(encoding="utf-8")) == stale_res
+
+            # Second poll after stale removal does nothing
+            assert await cog.process_test_request() is None
+
+            # 2. Wrong action ("preview") is rejected cleanly
+            req_path.write_text(
+                json.dumps({"action": "preview", "created_at": clock[0]}),
+                encoding="utf-8",
+            )
+            bad_action = await cog.process_test_request()
+            assert not req_path.exists()
+            assert bad_action["ok"] is False
+            assert "sample" in bad_action["error"].lower()
+            assert support_channel.sent == []
+
+            # 3. Malformed JSON is rejected cleanly
+            req_path.write_text("{not valid json", encoding="utf-8")
+            bad_json = await cog.process_test_request()
+            assert not req_path.exists()
+            assert bad_json["ok"] is False
+            assert "json" in bad_json["error"].lower()
+            assert support_channel.sent == []
+
+            # 4. Non-numeric / boolean created_at is rejected cleanly
+            req_path.write_text(
+                json.dumps({"action": "sample", "created_at": True}),
+                encoding="utf-8",
+            )
+            bad_ts = await cog.process_test_request()
+            assert not req_path.exists()
+            assert bad_ts["ok"] is False
+            assert "created_at" in bad_ts["error"].lower()
+            assert support_channel.sent == []
+
+        asyncio.run(run())
+    finally:
+        mts_store.close()
+        support_store.close()
+
+
+def test_local_trigger_refuses_wrong_destination_and_misconfigured_store(tmp_path):
+    (
+        mts_store,
+        support_store,
+        _bot,
+        mts_channel,
+        support_channel,
+        cog,
+        clock,
+        req_path,
+        res_path,
+    ) = _setup_dual_cog_with_trigger(tmp_path)
+    try:
+        async def run():
+            bad_destinations = [
+                # Live MTS #confessions channel
+                mts_channel,
+                # Wrong channel ID in Support guild
+                FakeTextChannel(999999999999, "wrong-channel", guild_id=SUPPORT_GUILD_ID),
+                # Right channel ID but MTS guild
+                FakeTextChannel(SUPPORT_TEST_CHANNEL_ID, "test-channel", guild_id=MTS_GUILD_ID),
+                # Right channel ID but unrelated guild
+                FakeTextChannel(SUPPORT_TEST_CHANNEL_ID, "test-channel", guild_id=123456789),
+                # Right channel ID but no guild
+                FakeTextChannel(SUPPORT_TEST_CHANNEL_ID, "test-channel", guild_id=None),
+                # Voice channel instead of text channel
+                FakeTextChannel(
+                    SUPPORT_TEST_CHANNEL_ID,
+                    "voice-channel",
+                    guild_id=SUPPORT_GUILD_ID,
+                    channel_type=discord.ChannelType.voice,
+                ),
+                # Missing channel
+                None,
+            ]
+
+            for bad_ch in bad_destinations:
+                cog._resolve_confessions_channel = AsyncMock(return_value=bad_ch)
+                req_path.write_text(
+                    json.dumps({"action": "sample", "created_at": clock[0]}),
+                    encoding="utf-8",
+                )
+                res = await cog.process_test_request()
+                assert not req_path.exists()
+                assert res is not None
+                assert res["ok"] is False
+                assert res["error"]
+                assert json.loads(res_path.read_text(encoding="utf-8"))["ok"] is False
+
+            assert mts_channel.sent == []
+            assert support_channel.sent == []
+            assert support_store.get_next_number() == SUPPORT_DEFAULT_NEXT_NUMBER
+            assert mts_store.get_next_number() == DEFAULT_NEXT_NUMBER
+
+            # Also refuse when Support store is missing or aliases the MTS store
+            cog._resolve_confessions_channel = AsyncMock(return_value=support_channel)
+            cog._stores.pop(SUPPORT_GUILD_ID)
+            res_missing_store = await cog.run_test_samples()
+            assert res_missing_store["ok"] is False
+            assert "store" in res_missing_store["error"].lower()
+
+            cog._stores[SUPPORT_GUILD_ID] = mts_store
+            res_aliased = await cog.run_test_samples()
+            assert res_aliased["ok"] is False
+            assert "mts" in res_aliased["error"].lower()
+
+            assert mts_channel.sent == []
+            assert support_channel.sent == []
+            assert mts_store.get_next_number() == DEFAULT_NEXT_NUMBER
+
+        asyncio.run(run())
+    finally:
+        mts_store.close()
+        support_store.close()
+
+
+def test_local_trigger_watcher_only_for_real_bot_and_stops_on_unload(tmp_path):
+    # 1. Non-commands.Bot (FakeBot) does NOT start watcher by default
+    (
+        mts_store,
+        support_store,
+        _fake_bot,
+        _mts_ch,
+        support_ch,
+        cog_fake,
+        _clock,
+        _req_path,
+        res_path,
+    ) = _setup_dual_cog_with_trigger(tmp_path / "fake")
+    try:
+        async def run_fake():
+            await cog_fake.cog_load()
+            assert cog_fake.check_test_request.is_running() is False
+            assert support_ch.sent == []
+            assert not res_path.exists()
+            await cog_fake.cog_unload()
+
+        asyncio.run(run_fake())
+    finally:
+        mts_store.close()
+        support_store.close()
+
+    # 2. Real commands.Bot starts watcher on cog_load, does NOT auto-post without request file,
+    #    and stops/cancels watcher cleanly on cog_unload
+    real_dir = tmp_path / "real"
+    real_mts = ConfessionsStore(real_dir / "confessions.sqlite3")
+    real_sup = ConfessionsStore(
+        real_dir / "confessions_test.sqlite3",
+        default_next_number=SUPPORT_DEFAULT_NEXT_NUMBER,
+        confessions_channel_id=SUPPORT_TEST_CHANNEL_ID,
+    )
+    req_path = real_dir / "confessions_test_request.json"
+    res_path = real_dir / "confessions_test_result.json"
+
+    try:
+        async def run_real():
+            real_bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+            real_bot.wait_until_ready = AsyncMock(return_value=None)
+            cog_real = Confessions(
+                real_bot,
+                store=real_mts,
+                support_store=real_sup,
+                test_request_path=req_path,
+                test_result_path=res_path,
+            )
+            assert cog_real._enable_test_watcher is True
+
+            await cog_real.cog_load()
+            assert cog_real.check_test_request.is_running() is True
+            await asyncio.sleep(0)
+            # Never auto-posts on startup when no request file exists
+            assert not res_path.exists()
+            assert real_sup.get_next_number() == SUPPORT_DEFAULT_NEXT_NUMBER
+            assert real_mts.get_next_number() == DEFAULT_NEXT_NUMBER
+
+            # cog_unload stops the watcher loop
+            await cog_real.cog_unload()
+            await asyncio.sleep(0)
+            assert cog_real.check_test_request.is_running() is False
+            assert cog_real.check_expired_polls.is_running() is False
+
+        asyncio.run(run_real())
+    finally:
+        real_mts.close()
+        real_sup.close()

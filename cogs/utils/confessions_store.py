@@ -1,4 +1,4 @@
-"""SQLite persistence for MTS anonymous confessions, polls, replies, and bans."""
+"""SQLite persistence for anonymous confessions, polls, replies, and bans."""
 
 from __future__ import annotations
 
@@ -16,6 +16,45 @@ DEFAULT_DB_PATH = DATA_DIR / "confessions.sqlite3"
 MTS_GUILD_ID = 932057681307512922
 MTS_CONFESSIONS_CHANNEL_ID = 1081794970815570010
 DEFAULT_NEXT_NUMBER = 3418
+
+SUPPORT_DB_PATH = DATA_DIR / "confessions_test.sqlite3"
+SUPPORT_GUILD_ID = 1045144253627637830
+SUPPORT_TEST_CHANNEL_ID = 1045149015756521493
+SUPPORT_DEFAULT_NEXT_NUMBER = 1
+
+
+@dataclass(frozen=True)
+class GuildConfessionsConfig:
+    guild_id: int
+    guild_name: str
+    channel_id: int
+    channel_label: str
+    default_db_path: Path
+    default_next_number: int
+
+
+MTS_CONFIG = GuildConfessionsConfig(
+    guild_id=MTS_GUILD_ID,
+    guild_name="Menaces to Sobriety",
+    channel_id=MTS_CONFESSIONS_CHANNEL_ID,
+    channel_label="live #confessions",
+    default_db_path=DEFAULT_DB_PATH,
+    default_next_number=DEFAULT_NEXT_NUMBER,
+)
+
+SUPPORT_CONFIG = GuildConfessionsConfig(
+    guild_id=SUPPORT_GUILD_ID,
+    guild_name="Pooperscooper Support",
+    channel_id=SUPPORT_TEST_CHANNEL_ID,
+    channel_label="#test-channel",
+    default_db_path=SUPPORT_DB_PATH,
+    default_next_number=SUPPORT_DEFAULT_NEXT_NUMBER,
+)
+
+SUPPORTED_GUILDS: dict[int, GuildConfessionsConfig] = {
+    MTS_GUILD_ID: MTS_CONFIG,
+    SUPPORT_GUILD_ID: SUPPORT_CONFIG,
+}
 
 VALID_ENTRY_KINDS = frozenset({"confession", "poll", "reply"})
 
@@ -129,7 +168,18 @@ class BanRecord:
 class ConfessionsStore:
     """Persistent WAL-mode SQLite store for anonymous confessions, polls, replies, and bans."""
 
-    def __init__(self, path: str | Path | None = None) -> None:
+    def __init__(
+        self,
+        path: str | Path | None = None,
+        *,
+        default_next_number: int = DEFAULT_NEXT_NUMBER,
+        confessions_channel_id: int = MTS_CONFESSIONS_CHANNEL_ID,
+    ) -> None:
+        initial_next = int(default_next_number)
+        if initial_next < 1:
+            raise ValueError("default_next_number must be >= 1")
+        self.default_next_number = initial_next
+        self.confessions_channel_id = int(confessions_channel_id)
         self.path = Path(DEFAULT_DB_PATH if path is None else path)
         self.path.parent.mkdir(parents=True, exist_ok=True)
         self._conn = sqlite3.connect(self.path, timeout=30.0)
@@ -142,7 +192,7 @@ class ConfessionsStore:
 
     def _seed_meta(self) -> None:
         defaults = (
-            (_META_NEXT_NUMBER, str(DEFAULT_NEXT_NUMBER)),
+            (_META_NEXT_NUMBER, str(self.default_next_number)),
             (_META_LATEST_STICKY_MESSAGE_ID, ""),
             (_META_LATEST_STICKY_ENTRY_NUMBER, ""),
         )
@@ -230,7 +280,7 @@ class ConfessionsStore:
 
     def get_next_number(self) -> int:
         raw = self._get_meta(_META_NEXT_NUMBER)
-        return int(raw) if raw is not None and raw.strip() else DEFAULT_NEXT_NUMBER
+        return int(raw) if raw is not None and raw.strip() else self.default_next_number
 
     def set_next_number(self, next_number: int) -> int:
         value = int(next_number)
@@ -244,7 +294,7 @@ class ConfessionsStore:
         with self._conn:
             self._conn.execute(
                 "INSERT OR IGNORE INTO meta (key, value) VALUES (?, ?)",
-                (_META_NEXT_NUMBER, str(DEFAULT_NEXT_NUMBER)),
+                (_META_NEXT_NUMBER, str(self.default_next_number)),
             )
             self._conn.execute(
                 """
@@ -614,7 +664,12 @@ class ConfessionsStore:
     # Status summary
     # ------------------------------------------------------------------
 
-    def get_status_summary(self, guild_id: int) -> dict[str, int | None]:
+    def get_status_summary(
+        self,
+        guild_id: int,
+        *,
+        channel_id: int | None = None,
+    ) -> dict[str, int | None]:
         gid = int(guild_id)
         sticky_msg_id, sticky_entry_num = self.get_latest_sticky()
         active_polls_row = self._conn.execute(
@@ -628,9 +683,10 @@ class ConfessionsStore:
             "SELECT COUNT(*) AS cnt FROM entries WHERE guild_id = ?",
             (gid,),
         ).fetchone()
+        resolved_channel_id = self.confessions_channel_id if channel_id is None else int(channel_id)
         return {
             "next_number": self.get_next_number(),
-            "confessions_channel_id": MTS_CONFESSIONS_CHANNEL_ID,
+            "confessions_channel_id": resolved_channel_id,
             "latest_sticky_message_id": sticky_msg_id,
             "latest_sticky_entry_number": sticky_entry_num,
             "active_polls": int(active_polls_row["cnt"]) if active_polls_row is not None else 0,
