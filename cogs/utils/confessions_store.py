@@ -23,6 +23,7 @@ _META_NEXT_NUMBER = "next_number"
 _META_LATEST_STICKY_MESSAGE_ID = "latest_sticky_message_id"
 _META_LATEST_STICKY_ENTRY_NUMBER = "latest_sticky_entry_number"
 _META_CONFESSIONS_CHANNEL_ID = "confessions_channel_id"
+_META_ENABLED = "enabled"
 
 _SCHEMA = """
 CREATE TABLE IF NOT EXISTS meta (
@@ -147,6 +148,7 @@ class ConfessionsStore:
             (_META_LATEST_STICKY_MESSAGE_ID, ""),
             (_META_LATEST_STICKY_ENTRY_NUMBER, ""),
             (_META_CONFESSIONS_CHANNEL_ID, str(MTS_CONFESSIONS_CHANNEL_ID)),
+            (_META_ENABLED, "0"),
         )
         with self._conn:
             self._conn.executemany(
@@ -266,6 +268,21 @@ class ConfessionsStore:
 
     def set_confessions_channel_id(self, channel_id: int) -> None:
         self._set_meta(_META_CONFESSIONS_CHANNEL_ID, str(int(channel_id)))
+
+    def is_enabled(self) -> bool:
+        raw = self._get_meta(_META_ENABLED)
+        if raw is None:
+            return False
+        return raw.strip().lower() in {"1", "true", "yes", "on"}
+
+    def set_enabled(self, enabled: bool) -> None:
+        self._set_meta(_META_ENABLED, "1" if bool(enabled) else "0")
+
+    def get_highest_entry_number(self) -> int | None:
+        row = self._conn.execute("SELECT MAX(number) AS max_num FROM entries").fetchone()
+        if row is None or row["max_num"] is None:
+            return None
+        return int(row["max_num"])
 
     def get_latest_sticky(self) -> tuple[int | None, int | None]:
         msg_id = _parse_optional_int(self._get_meta(_META_LATEST_STICKY_MESSAGE_ID))
@@ -614,7 +631,7 @@ class ConfessionsStore:
     # Status summary
     # ------------------------------------------------------------------
 
-    def get_status_summary(self, guild_id: int) -> dict[str, int | None]:
+    def get_status_summary(self, guild_id: int) -> dict[str, int | bool | None]:
         gid = int(guild_id)
         sticky_msg_id, sticky_entry_num = self.get_latest_sticky()
         active_polls_row = self._conn.execute(
@@ -629,6 +646,7 @@ class ConfessionsStore:
             (gid,),
         ).fetchone()
         return {
+            "enabled": self.is_enabled(),
             "next_number": self.get_next_number(),
             "confessions_channel_id": self.get_confessions_channel_id(),
             "latest_sticky_message_id": sticky_msg_id,
