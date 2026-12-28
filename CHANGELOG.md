@@ -4,6 +4,18 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.10.8 — 2026-12-28
+
+**PooperScooper v2.10.8 🐶💩**
+
+### Changes
+- New /predict: lock in one 2027 prediction for the MTS 2027 Predictions Time Capsule before Dec 31, 2026 at 11:59 PM PT. Run it again before the cutoff to update yours, or with no text to see what you locked in.
+- On Jan 1, 2027 at 12:00 PM PT, PooperScooper posts a predictions board image in #general with everyone's predictions and Discord profile pictures, and posts it again on Dec 27, 2027 at 6:00 PM PT so we can see who called it.
+
+### Background
+- Predictions are stored in data/predictions_2027.sqlite3, one per member, keyed to the MTS server; /predict used outside MTS or in DMs is declined privately.
+- Owner-only !predictadmin shows capsule status and can preview or manually post either reveal.
+
 ## v2.10.6 — 2026-12-23
 
 **PooperScooper v2.10.6 🐶💩**

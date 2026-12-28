@@ -3,7 +3,7 @@
 Members submit one sealed prediction for 2027 via ``/predict`` before midnight
 PT on Dec 31, 2026. On New Year's Day 2027 at 12:00 PM PT, PooperScooper posts
 a locally rendered visual board PNG to MTS #general, and unseals it again on
-Dec 31, 2027 at 6:00 PM PT so everyone can grade who called it.
+Dec 27, 2027 at 6:00 PM PT so everyone can grade who called it.
 """
 
 from __future__ import annotations
@@ -46,7 +46,7 @@ MAX_PREDICTION_LENGTH = 280
 # Submissions open strictly before 2027-01-01 00:00:00 PT (cutoff 11:59:59 PM PT Dec 31, 2026).
 SUBMISSIONS_CUTOFF_AT = datetime(2027, 1, 1, 0, 0, 0, tzinfo=LA)
 ROUNDUP_AT = datetime(2027, 1, 1, 12, 0, 0, tzinfo=LA)
-UNSEAL_AT = datetime(2027, 12, 31, 18, 0, 0, tzinfo=LA)
+UNSEAL_AT = datetime(2027, 12, 27, 18, 0, 0, tzinfo=LA)
 
 NO_MENTIONS = discord.AllowedMentions.none()
 
@@ -91,11 +91,11 @@ ROUNDUP_SPEC = RevealSpec(
     due_at=ROUNDUP_AT,
     due_label="Jan 1, 2027 at 12:00 PM PT",
     subtitle="New Year's Day Roundup",
-    footer_note="Sealed for 2027 • Unsealing again Dec 31, 2027 at 6:00 PM PT",
+    footer_note="Sealed for 2027 • Unsealing again Dec 27, 2027 at 6:00 PM PT",
     caption=(
         "🥂✨ **Happy New Year, Menaces! The MTS 2027 Predictions Time Capsule is in!**\n"
         "Here's what everyone called for 2027. PooperScooper will unseal this board again on "
-        "**Dec 31, 2027 at 6:00 PM PT** so we can see who actually nailed it."
+        "**Dec 27, 2027 at 6:00 PM PT** so we can see who actually nailed it."
     ),
     filename_prefix="mts_2027_predictions_roundup",
 )
@@ -104,7 +104,7 @@ UNSEAL_SPEC = RevealSpec(
     kind="unseal",
     reveal_key=REVEAL_KEY_UNSEAL,
     due_at=UNSEAL_AT,
-    due_label="Dec 31, 2027 at 6:00 PM PT",
+    due_label="Dec 27, 2027 at 6:00 PM PT",
     subtitle="One Year Later: Who Called It?",
     footer_note="2027 Time Capsule Unsealed • How did MTS do?",
     caption=(

@@ -315,6 +315,8 @@ def test_registration_and_command_shape():
 
     cog = Predictions(FakeBot(), store=None, db_path=None) if False else None
     assert cog is None
+    assert UNSEAL_AT == datetime(2027, 12, 27, 18, 0, 0, tzinfo=LA)
+    assert UNSEAL_AT.weekday() == 0  # Monday
     assert Predictions.predictadmin.hidden is True
     assert set(Predictions.predictadmin.all_commands.keys()) == {"status", "preview", "reveal"}
 
@@ -660,7 +662,7 @@ def test_scheduled_reveals_roundup_unseal_retry_and_catchup(tmp_path):
             assert len(general.sent) == 1
             msg = general.sent[0]
             assert _mentions_none(msg["allowed_mentions"])
-            assert "Dec 31, 2027" in msg["content"]
+            assert "Dec 27, 2027" in msg["content"]
             assert len(msg["files"]) == 1
             assert _read_png(msg["files"][0]).format == "PNG"
 
@@ -672,7 +674,7 @@ def test_scheduled_reveals_roundup_unseal_retry_and_catchup(tmp_path):
             assert await cog2.run_scheduler_tick(ROUNDUP_AT + timedelta(days=3)) == []
             assert len(general.sent) == 1
 
-            # 1 second before One-Year Unseal (Dec 31 2027 17:59:59 PT) -> nothing fires
+            # 1 second before One-Year Unseal (Dec 27 2027 17:59:59 PT) -> nothing fires
             assert await cog2.run_scheduler_tick(UNSEAL_AT - timedelta(seconds=1)) == []
             assert len(general.sent) == 1
 
@@ -786,7 +788,7 @@ def test_predictadmin_commands_and_owner_permissions(tmp_path):
             assert "OPEN" in status_text
             assert "pending" in status_text
             assert "Jan 1, 2027 at 12:00 PM PT" in status_text
-            assert "Dec 31, 2027 at 6:00 PM PT" in status_text
+            assert "Dec 27, 2027 at 6:00 PM PT" in status_text
             assert _mentions_none(ctx_root.reply.await_args.kwargs["allowed_mentions"])
 
             # Owner: invalid subcommand -> short usage help
