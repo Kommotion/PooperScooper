@@ -4,6 +4,24 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.11.0 — 2026-12-28
+
+**PooperScooper v2.11.0 🐶💩**
+
+### Changes
+- /confess posts an anonymous confession to #confessions, with an optional image or GIF (text only, image only, or both).
+- /poll creates anonymous 24-hour polls with anonymous voting; results show when the poll ends.
+- /reply posts an anonymous reply in a public reply thread for that confession, by confession number.
+- The newest #confessions post has buttons to submit a confession, submit a poll, or reply.
+- No censorship: confessions are posted as written, without word or profanity filters.
+- Moderators can delete anonymous confessions with /confess-delete or right-click Apps > Delete, and ban or unban users from confessions with /confess-ban and /confess-unban, by confession number or user.
+
+### Background
+- Supports isolated testing on the Pooperscooper Support test server.
+- Stores author IDs and poll votes privately for moderation without logging them to Discord.
+- Re-uploads submitted images anonymously and strips metadata from still images.
+- Added owner-only !confessadmin for managing the confessions feature.
+
 ## v2.10.8 — 2026-12-28
 
 **PooperScooper v2.10.8 🐶💩**
