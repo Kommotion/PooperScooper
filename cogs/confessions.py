@@ -788,7 +788,7 @@ class Confessions(commands.Cog):
 
     def __init__(
         self,
-        bot: commands.Bot,
+        bot: commands.Bot | commands.AutoShardedBot,
         *,
         store: ConfessionsStore | None = None,
         db_path: str | Path | None = None,
@@ -865,7 +865,7 @@ class Confessions(commands.Cog):
             TEST_RESULT_PATH if test_result_path is None else test_result_path
         )
         self._enable_test_watcher = (
-            isinstance(bot, commands.Bot)
+            isinstance(bot, (commands.Bot, commands.AutoShardedBot))
             if enable_test_watcher is None
             else bool(enable_test_watcher)
         )
@@ -2657,5 +2657,5 @@ class Confessions(commands.Cog):
         )
 
 
-async def setup(bot: commands.Bot) -> None:
+async def setup(bot: commands.Bot | commands.AutoShardedBot) -> None:
     await bot.add_cog(Confessions(bot))

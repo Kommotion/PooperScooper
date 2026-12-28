@@ -2856,3 +2856,96 @@ def test_local_trigger_watcher_only_for_real_bot_and_stops_on_unload(tmp_path):
     finally:
         real_mts.close()
         real_sup.close()
+
+
+def test_local_trigger_watcher_defaults_on_for_autosharded_bot_and_subclass(tmp_path):
+    class _ShardedBotSubclass(commands.AutoShardedBot):
+        pass
+
+    # Plain fake/mock-like objects remain disabled by default
+    fake_store = ConfessionsStore(tmp_path / "plain_mts.sqlite3")
+    fake_sup = ConfessionsStore(
+        tmp_path / "plain_sup.sqlite3",
+        default_next_number=SUPPORT_DEFAULT_NEXT_NUMBER,
+        confessions_channel_id=SUPPORT_TEST_CHANNEL_ID,
+    )
+    try:
+        mock_like = SimpleNamespace(
+            user=SimpleNamespace(id=POOPER_APP_ID),
+            wait_until_ready=AsyncMock(return_value=None),
+            is_owner=AsyncMock(return_value=False),
+        )
+        cog_mock = Confessions(mock_like, store=fake_store, support_store=fake_sup)
+        assert cog_mock._enable_test_watcher is False
+        cog_mock_override = Confessions(
+            mock_like,
+            store=fake_store,
+            support_store=fake_sup,
+            enable_test_watcher=True,
+        )
+        assert cog_mock_override._enable_test_watcher is True
+    finally:
+        fake_store.close()
+        fake_sup.close()
+
+    # Real AutoShardedBot and a subclass (mirroring PooperScooper) both enable watcher by default
+    for label, bot_cls in (
+        ("autosharded", commands.AutoShardedBot),
+        ("autosharded_subclass", _ShardedBotSubclass),
+    ):
+        case_dir = tmp_path / label
+        mts_store = ConfessionsStore(case_dir / "confessions.sqlite3")
+        sup_store = ConfessionsStore(
+            case_dir / "confessions_test.sqlite3",
+            default_next_number=SUPPORT_DEFAULT_NEXT_NUMBER,
+            confessions_channel_id=SUPPORT_TEST_CHANNEL_ID,
+        )
+        req_path = case_dir / "confessions_test_request.json"
+        res_path = case_dir / "confessions_test_result.json"
+        try:
+            async def run_sharded():
+                sharded_bot = bot_cls(command_prefix="!", intents=discord.Intents.none())
+                assert not isinstance(sharded_bot, commands.Bot)
+                assert isinstance(sharded_bot, commands.AutoShardedBot)
+                sharded_bot.wait_until_ready = AsyncMock(return_value=None)
+
+                cog = Confessions(
+                    sharded_bot,
+                    store=mts_store,
+                    support_store=sup_store,
+                    test_request_path=req_path,
+                    test_result_path=res_path,
+                )
+                assert cog._enable_test_watcher is True
+
+                await cog.cog_load()
+                assert cog.check_test_request.is_running() is True
+                await asyncio.sleep(0)
+                assert not res_path.exists()
+                assert sup_store.get_next_number() == SUPPORT_DEFAULT_NEXT_NUMBER
+                assert mts_store.get_next_number() == DEFAULT_NEXT_NUMBER
+
+                await cog.cog_unload()
+                await asyncio.sleep(0)
+                assert cog.check_test_request.is_running() is False
+                assert cog.check_expired_polls.is_running() is False
+
+                # Explicit False override still disables watcher
+                cog_disabled = Confessions(
+                    sharded_bot,
+                    store=mts_store,
+                    support_store=sup_store,
+                    test_request_path=req_path,
+                    test_result_path=res_path,
+                    enable_test_watcher=False,
+                )
+                assert cog_disabled._enable_test_watcher is False
+                await cog_disabled.cog_load()
+                assert cog_disabled.check_test_request.is_running() is False
+                await cog_disabled.cog_unload()
+                await asyncio.sleep(0)
+
+            asyncio.run(run_sharded())
+        finally:
+            mts_store.close()
+            sup_store.close()
