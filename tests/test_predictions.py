@@ -30,6 +30,7 @@ from cogs.predictions import (
 from cogs.utils.constants import DATA_DIR
 from cogs.utils.predictions_board import (
     DEFAULT_MAX_PAGE_HEIGHT,
+    GUILD_ICON_HEADER_EXTRA,
     BoardEntry,
     choose_columns,
     extract_initials,
@@ -158,11 +159,13 @@ class FakeGuild:
         *,
         members=None,
         text_channels=None,
+        icon=None,
     ) -> None:
         self.id = guild_id
         self.members: dict[int, FakeMember] = {m.id: m for m in (members or [])}
         self.text_channels = list(text_channels or [])
         self._channels = {ch.id: ch for ch in self.text_channels}
+        self.icon = icon
 
     def get_member(self, user_id: int):
         return self.members.get(int(user_id))
@@ -1136,6 +1139,135 @@ def test_stale_claim_unreadable_history_leaves_claim_and_status_reports_it(tmp_p
                 assert after_force is not None and after_force.posted_at is not None
             finally:
                 cog.cog_unload()
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_board_renderer_guild_icon_and_fallback():
+    entries = [
+        BoardEntry(user_id=1, display_name="Alice", prediction="Good call for 2027."),
+        BoardEntry(user_id=2, display_name="Bob", prediction="Another bold prediction."),
+        BoardEntry(user_id=3, display_name="Charlie", prediction="Third prediction."),
+    ]
+    icon_rgb = _make_png_bytes((220, 60, 80), size=(256, 256), mode="RGB")
+    icon_rgba = _make_png_bytes((60, 180, 220), size=(256, 256), mode="RGBA")
+
+    pages_none = render_predictions_board(entries, subtitle="New Year's Day Roundup", guild_icon_bytes=None)
+    pages_corrupt = render_predictions_board(
+        entries,
+        subtitle="New Year's Day Roundup",
+        guild_icon_bytes=b"\x89NOTAPNG\x00\xffcorrupt",
+    )
+    pages_icon = render_predictions_board(
+        entries,
+        subtitle="New Year's Day Roundup",
+        guild_icon_bytes=icon_rgb,
+    )
+    pages_rgba = render_predictions_board(
+        entries,
+        subtitle="New Year's Day Roundup",
+        guild_icon_bytes=icon_rgba,
+        is_sample=True,
+    )
+
+    assert len(pages_none) == len(pages_corrupt) == len(pages_icon) == len(pages_rgba) == 1
+    assert pages_none[0] == pages_corrupt[0]
+    assert pages_icon[0] != pages_none[0]
+
+    img_none = Image.open(BytesIO(pages_none[0]))
+    img_corrupt = Image.open(BytesIO(pages_corrupt[0]))
+    img_icon = Image.open(BytesIO(pages_icon[0]))
+    img_rgba = Image.open(BytesIO(pages_rgba[0]))
+    for img in (img_none, img_corrupt, img_icon, img_rgba):
+        assert img.format == "PNG"
+
+    assert img_none.size == img_corrupt.size
+    assert img_icon.width == img_none.width
+    assert img_icon.height == img_none.height + GUILD_ICON_HEADER_EXTRA
+
+    # Paginated board with a guild icon still respects DEFAULT_MAX_PAGE_HEIGHT
+    many_entries = [
+        BoardEntry(
+            user_id=2000 + i,
+            display_name=f"Member {i}",
+            prediction=("Long prediction line for pagination check with guild icon. " * 4)[:260],
+        )
+        for i in range(40)
+    ]
+    paginated = render_predictions_board(many_entries, guild_icon_bytes=icon_rgb)
+    assert len(paginated) >= 2
+    for png in paginated:
+        page_img = Image.open(BytesIO(png))
+        assert page_img.format == "PNG"
+        assert page_img.height <= DEFAULT_MAX_PAGE_HEIGHT
+
+
+def test_fetch_guild_icon_bytes_and_render_board_pages_wiring(tmp_path):
+    class TrackingIcon:
+        def __init__(self, payload: bytes, *, fail: bool = False) -> None:
+            self.payload = payload
+            self.fail = fail
+            self.formats: list[str] = []
+            self.sizes: list[int] = []
+
+        def with_format(self, fmt: str):
+            self.formats.append(fmt)
+            return self
+
+        def with_size(self, size: int):
+            self.sizes.append(size)
+            return self
+
+        async def read(self) -> bytes:
+            if self.fail:
+                raise RuntimeError("icon download failed")
+            return self.payload
+
+    icon_bytes = _make_png_bytes((20, 180, 140), size=(256, 256))
+    store = PredictionsStore(tmp_path / "icon_fetch.sqlite3")
+    try:
+        async def run():
+            # Missing guild -> None
+            cog_missing = Predictions(FakeBot(guild=None), store=store)
+            assert await cog_missing._fetch_guild_icon_bytes() is None
+
+            # Guild with no icon -> None
+            cog_no_icon = Predictions(FakeBot(guild=FakeGuild(icon=None)), store=store)
+            assert await cog_no_icon._fetch_guild_icon_bytes() is None
+
+            # Icon read() raises -> None (never raises)
+            failing_icon = TrackingIcon(icon_bytes, fail=True)
+            cog_fail = Predictions(FakeBot(guild=FakeGuild(icon=failing_icon)), store=store)
+            assert await cog_fail._fetch_guild_icon_bytes() is None
+            assert failing_icon.formats == ["png"]
+            assert failing_icon.sizes == [256]
+
+            # Valid icon -> returns bytes, requests png & 256, and feeds _render_board_pages
+            good_icon = TrackingIcon(icon_bytes)
+            cog_good = Predictions(FakeBot(guild=FakeGuild(icon=good_icon)), store=store)
+            assert await cog_good._fetch_guild_icon_bytes() == icon_bytes
+            assert good_icon.formats == ["png"]
+            assert good_icon.sizes == [256]
+
+            pages_with_icon, is_sample_icon = await cog_good._render_board_pages(
+                [],
+                ROUNDUP_SPEC,
+                allow_sample=True,
+            )
+            pages_no_icon, is_sample_none = await cog_no_icon._render_board_pages(
+                [],
+                ROUNDUP_SPEC,
+                allow_sample=True,
+            )
+            assert is_sample_icon is True and is_sample_none is True
+            assert len(pages_with_icon) == 1 and len(pages_no_icon) == 1
+            assert pages_with_icon[0] != pages_no_icon[0]
+            assert (
+                Image.open(BytesIO(pages_with_icon[0])).height
+                == Image.open(BytesIO(pages_no_icon[0])).height + GUILD_ICON_HEADER_EXTRA
+            )
 
         asyncio.run(run())
     finally:

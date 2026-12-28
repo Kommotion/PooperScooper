@@ -18,6 +18,11 @@ BOARD_MARGIN_X = 48
 BOARD_MARGIN_TOP = 38
 BOARD_MARGIN_BOTTOM = 36
 HEADER_HEIGHT = 132
+GUILD_ICON_SIZE = 92
+GUILD_ICON_RING_PAD = 3
+GUILD_ICON_RING_WIDTH = 2
+GUILD_ICON_TITLE_GAP = 16
+GUILD_ICON_HEADER_EXTRA = GUILD_ICON_SIZE + GUILD_ICON_TITLE_GAP
 SAMPLE_BANNER_HEIGHT = 40
 FOOTER_HEIGHT = 54
 GRID_GAP_X = 24
@@ -533,7 +538,65 @@ def _prepare_circular_avatar(
         return _make_initials_avatar(user_id, display_name, size)
 
 
-def _draw_background(width: int, height: int) -> Image.Image:
+def _prepare_guild_icon(
+    icon_bytes: bytes | None,
+    size: int = GUILD_ICON_SIZE,
+) -> Image.Image | None:
+    """Decode guild icon bytes into an anti-aliased circular RGBA badge with a gold ring."""
+    if not icon_bytes:
+        return None
+    try:
+        with Image.open(BytesIO(icon_bytes)) as opened:
+            opened.load()
+            if opened.mode in ("RGBA", "LA") or (
+                opened.mode == "P" and "transparency" in opened.info
+            ):
+                rgba = opened.convert("RGBA")
+                backdrop = Image.new("RGBA", rgba.size, BG_TOP + (255,))
+                rgb = Image.alpha_composite(backdrop, rgba).convert("RGB")
+            else:
+                rgb = opened.convert("RGB")
+            fitted = ImageOps.fit(
+                rgb,
+                (size, size),
+                method=Image.Resampling.LANCZOS,
+                centering=(0.5, 0.5),
+            ).convert("RGBA")
+            fitted.putalpha(_circle_mask(size))
+    except Exception:
+        return None
+
+    ring_pad = GUILD_ICON_RING_PAD
+    ring_width = GUILD_ICON_RING_WIDTH
+    badge_size = size + ring_pad * 2
+    scale = 4
+    ring_hi = Image.new("RGBA", (badge_size * scale, badge_size * scale), (0, 0, 0, 0))
+    rdraw = ImageDraw.Draw(ring_hi)
+    outer_pad = (ring_pad - ring_width) * scale
+    rdraw.ellipse(
+        (
+            outer_pad,
+            outer_pad,
+            badge_size * scale - 1 - outer_pad,
+            badge_size * scale - 1 - outer_pad,
+        ),
+        outline=GOLD_MID + (255,),
+        width=ring_width * scale,
+    )
+    ring = ring_hi.resize((badge_size, badge_size), resample=Image.Resampling.LANCZOS)
+
+    badge = Image.new("RGBA", (badge_size, badge_size), (0, 0, 0, 0))
+    badge.alpha_composite(fitted, dest=(ring_pad, ring_pad))
+    badge.alpha_composite(ring)
+    return badge
+
+
+def _draw_background(
+    width: int,
+    height: int,
+    *,
+    header_height: int = HEADER_HEIGHT,
+) -> Image.Image:
     """Create a deep midnight vertical gradient canvas with subtle gold NYE sparkles."""
     col = Image.new("RGB", (1, height))
     pixels = col.load()
@@ -562,7 +625,7 @@ def _draw_background(width: int, height: int) -> Image.Image:
         (0.04, 0.78, 2, 55),
         (0.96, 0.74, 2, 55),
     ]
-    header_band_h = BOARD_MARGIN_TOP + HEADER_HEIGHT
+    header_band_h = BOARD_MARGIN_TOP + header_height
     for fx, fy, radius, alpha in sparkle_seeds:
         cx = int(width * fx)
         cy = int(header_band_h * fy)
@@ -596,13 +659,23 @@ def _draw_board_frame(draw: ImageDraw.ImageDraw, width: int, height: int) -> Non
 
 
 def _draw_header(
+    canvas: Image.Image,
     draw: ImageDraw.ImageDraw,
     width: int,
     *,
     subtitle: str,
     is_sample: bool,
+    guild_icon: Image.Image | None = None,
+    header_height: int = HEADER_HEIGHT,
 ) -> int:
     """Draw the NYE gold header and optional sample preview banner. Returns bottom y."""
+    logo_offset = 0
+    if guild_icon is not None:
+        icon_x = (width - guild_icon.width) // 2
+        icon_y = BOARD_MARGIN_TOP - GUILD_ICON_RING_PAD
+        canvas.alpha_composite(guild_icon, dest=(icon_x, icon_y))
+        logo_offset = GUILD_ICON_HEADER_EXTRA
+
     title_text = "MTS 2027 PREDICTIONS"
     title_font = _bold_font(TITLE_FONT_SIZE)
     subtitle_font = _semibold_font(SUBTITLE_FONT_SIZE)
@@ -610,7 +683,7 @@ def _draw_header(
 
     title_w = measure_mixed_text(title_text, title_font)
     title_x = (width - title_w) / 2.0
-    title_y = BOARD_MARGIN_TOP + 6
+    title_y = BOARD_MARGIN_TOP + 6 + logo_offset
     # Subtle drop shadow for depth.
     draw.text((title_x + 2, title_y + 2), title_text, font=title_font, fill=(7, 8, 14))
     draw.text((title_x, title_y), title_text, font=title_font, fill=GOLD_BRIGHT)
@@ -640,7 +713,7 @@ def _draw_header(
     diamond = [(cx, rule_y - 6), (cx + 7, rule_y), (cx, rule_y + 6), (cx - 7, rule_y)]
     draw.polygon(diamond, fill=GOLD_MID)
 
-    bottom_y = BOARD_MARGIN_TOP + HEADER_HEIGHT
+    bottom_y = BOARD_MARGIN_TOP + header_height
     if is_sample:
         banner_top = bottom_y
         banner_bottom = banner_top + SAMPLE_BANNER_HEIGHT - 8
@@ -905,6 +978,8 @@ def _render_single_page(
     total_pages: int,
     total_entries: int,
     is_sample: bool,
+    guild_icon: Image.Image | None = None,
+    header_height: int = HEADER_HEIGHT,
 ) -> bytes:
     banner_extra = (SAMPLE_BANNER_HEIGHT + 8) if is_sample else 0
     if rows:
@@ -914,7 +989,7 @@ def _render_single_page(
 
     total_height = (
         BOARD_MARGIN_TOP
-        + HEADER_HEIGHT
+        + header_height
         + banner_extra
         + 12
         + grid_h
@@ -923,11 +998,22 @@ def _render_single_page(
         + BOARD_MARGIN_BOTTOM
     )
 
-    canvas = _draw_background(width, total_height)
+    canvas = _draw_background(width, total_height, header_height=header_height)
     draw = ImageDraw.Draw(canvas)
     _draw_board_frame(draw, width, total_height)
 
-    content_top = _draw_header(draw, width, subtitle=subtitle, is_sample=is_sample) + 12
+    content_top = (
+        _draw_header(
+            canvas,
+            draw,
+            width,
+            subtitle=subtitle,
+            is_sample=is_sample,
+            guild_icon=guild_icon,
+            header_height=header_height,
+        )
+        + 12
+    )
 
     if not rows:
         empty_font = _semibold_font(22)
@@ -968,6 +1054,7 @@ def render_predictions_board(
     footer_note: str = "",
     is_sample: bool = False,
     max_page_height: int = DEFAULT_MAX_PAGE_HEIGHT,
+    guild_icon_bytes: bytes | None = None,
 ) -> list[bytes]:
     """Render prediction cards into one or more NYE-styled PNG pages."""
     entry_list = list(entries)
@@ -976,11 +1063,14 @@ def render_predictions_board(
     usable_w = width - (2 * BOARD_MARGIN_X) - GRID_GAP_X * (columns - 1)
     tile_width = max(240, usable_w // columns)
 
+    guild_icon = _prepare_guild_icon(guild_icon_bytes)
+    header_height = HEADER_HEIGHT + (GUILD_ICON_HEADER_EXTRA if guild_icon is not None else 0)
+
     prepared = _prepare_tiles(entry_list, tile_width)
     banner_extra = (SAMPLE_BANNER_HEIGHT + 8) if is_sample else 0
     overhead_h = (
         BOARD_MARGIN_TOP
-        + HEADER_HEIGHT
+        + header_height
         + banner_extra
         + 12
         + 24
@@ -1011,6 +1101,8 @@ def render_predictions_board(
                 total_pages=total_pages,
                 total_entries=len(entry_list),
                 is_sample=is_sample,
+                guild_icon=guild_icon,
+                header_height=header_height,
             )
             for idx, page_rows in enumerate(pages_rows)
         ]

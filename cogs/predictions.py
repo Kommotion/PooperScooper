@@ -53,6 +53,7 @@ NO_MENTIONS = discord.AllowedMentions.none()
 MAX_FILES_PER_MESSAGE = 10
 MAX_BATCH_BYTES = 7_500_000
 AVATAR_FETCH_CONCURRENCY = 8
+GUILD_ICON_FETCH_TIMEOUT_SECONDS = 10.0
 HISTORY_RECOVERY_LIMIT = 50
 
 _OWNER_COMMANDS = frozenset(
@@ -547,6 +548,30 @@ class Predictions(commands.Cog):
         except Exception:
             return None
 
+    async def _fetch_guild_icon_bytes(self) -> bytes | None:
+        try:
+            guild = self._guild(MTS_GUILD_ID)
+            icon = getattr(guild, "icon", None) if guild is not None else None
+            if icon is None:
+                return None
+            target = icon
+            with_format = getattr(target, "with_format", None)
+            if callable(with_format):
+                target = with_format("png")
+            with_size = getattr(target, "with_size", None)
+            if callable(with_size):
+                target = with_size(256)
+            reader = getattr(target, "read", None)
+            if not callable(reader):
+                return None
+            data = await asyncio.wait_for(
+                reader(),
+                timeout=GUILD_ICON_FETCH_TIMEOUT_SECONDS,
+            )
+            return bytes(data) if data else None
+        except Exception:
+            return None
+
     async def _build_board_entries(self, entries: Sequence[PredictionEntry]) -> list[BoardEntry]:
         guild = self._guild(MTS_GUILD_ID)
         getter = getattr(guild, "get_member", None) if guild is not None else None
@@ -592,12 +617,15 @@ class Predictions(commands.Cog):
         else:
             return [], False
 
+        guild_icon_bytes = await self._fetch_guild_icon_bytes()
+
         pages = await asyncio.to_thread(
             render_predictions_board,
             board_entries,
             subtitle=spec.subtitle,
             footer_note=spec.footer_note,
             is_sample=is_sample,
+            guild_icon_bytes=guild_icon_bytes,
         )
         return pages, is_sample
 
