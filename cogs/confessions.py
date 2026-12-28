@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import inspect
+import json
 import logging
 import random
 import re
@@ -16,7 +17,7 @@ from typing import Any, Optional
 import discord
 from discord import app_commands
 from discord.ext import commands, tasks
-from PIL import Image, ImageOps
+from PIL import Image, ImageOps, PngImagePlugin
 
 from cogs.utils.confessions_store import (
     DEFAULT_DB_PATH,
@@ -27,6 +28,7 @@ from cogs.utils.confessions_store import (
     ConfessionsStore,
     PollRecord,
 )
+from cogs.utils.constants import DATA_DIR
 
 log = logging.getLogger(__name__)
 
@@ -44,7 +46,15 @@ SYNC_ARCHIVED_THREADS_LIMIT = 50
 SYNC_THREAD_HISTORY_LIMIT = 100
 OLD_CONFESSIONS_BOT_ID = 712011923176030229
 
-GATE_BLOCKED_MESSAGE = "Anonymous confessions aren't live yet."
+PREVIEW_GUILD_ID = 1045144253627637830
+PREVIEW_CHANNEL_ID = 1045149015756521493
+PREVIEW_REQUEST_PATH = DATA_DIR / "confessions_preview_request.json"
+PREVIEW_RESULT_PATH = DATA_DIR / "confessions_preview_result.json"
+PREVIEW_REQUEST_MAX_AGE_SECONDS = 600.0
+PREVIEW_POLL_INTERVAL_SECONDS = 5
+PREVIEW_BUTTON_MESSAGE = (
+    "This is a preview message — buttons here do not post or modify live confessions."
+)
 
 ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 _CONTENT_TYPE_TO_EXT: dict[str, str] = {
@@ -63,28 +73,23 @@ _EXT_TO_PIL_FORMAT: dict[str, str] = {
 }
 
 _EMBED_NUMBER_RE = re.compile(r"Anonymous (?:Confession|Reply) \(#(\d+)\)")
-_CHANNEL_ARG_RE = re.compile(r"^(?:<#(\d+)>|(\d+))$")
 
 _OWNER_COMMANDS = frozenset(
     {
         "confessadmin",
         "confessadmin status",
-        "confessadmin enable",
-        "confessadmin disable",
-        "confessadmin channel",
         "confessadmin set-counter",
         "confessadmin sync-counter",
+        "confessadmin preview",
     }
 )
 
 CONFESSADMIN_USAGE = (
     "Usage:\n"
-    "• `!confessadmin` or `!confessadmin status` — show enabled state, test mode, counter, channel, active polls, bans, and sticky ID\n"
-    "• `!confessadmin enable` — sync counter from live #confessions (including threads/Components V2) and enable confessions\n"
-    "• `!confessadmin disable` — disable confessions\n"
-    "• `!confessadmin channel <channel_id|#channel|reset>` — point confessions at a test channel or reset to live #confessions\n"
+    "• `!confessadmin` or `!confessadmin status` — show counter, channel, active polls, bans, and sticky ID\n"
     "• `!confessadmin set-counter <number>` — set the next confession number\n"
-    "• `!confessadmin sync-counter` — scan recent history/threads in the configured channel and advance the counter"
+    "• `!confessadmin sync-counter` — scan recent history/threads in live #confessions and advance the counter\n"
+    "• `!confessadmin preview` — post an isolated preview to the Pooperscooper Support test channel"
 )
 
 
@@ -415,6 +420,81 @@ def build_reply_view(parent_number: int) -> discord.ui.View:
     return view
 
 
+class PreviewButton(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"preview:(?P<tag>[a-z0-9_:-]+)",
+):
+    """Non-live preview button that only replies privately that this is a preview."""
+
+    def __init__(
+        self,
+        tag: str,
+        *,
+        label: str = "Preview",
+        style: discord.ButtonStyle = discord.ButtonStyle.secondary,
+        disabled: bool = False,
+        row: int | None = None,
+    ) -> None:
+        self.tag = str(tag)
+        super().__init__(
+            discord.ui.Button(
+                label=_truncate_label(label, MAX_BUTTON_LABEL_LENGTH),
+                style=style,
+                disabled=disabled,
+                custom_id=f"preview:{self.tag}",
+            ),
+            row=row,
+        )
+
+    @classmethod
+    async def from_custom_id(
+        cls,
+        interaction: discord.Interaction,
+        item: discord.ui.Button,
+        match: re.Match[str],
+    ) -> PreviewButton:
+        return cls(
+            match["tag"],
+            label=getattr(item, "label", None) or "Preview",
+        )
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await _safe_ephemeral(interaction, PREVIEW_BUTTON_MESSAGE)
+
+
+def build_preview_view(source_view: discord.ui.View) -> discord.ui.View:
+    """Clone a real confessions view replacing all live custom_ids with preview-only buttons."""
+    preview_view = discord.ui.View(timeout=None)
+    for idx, child in enumerate(source_view.children):
+        src_btn = child.item if isinstance(child, discord.ui.DynamicItem) else child
+        orig_id = str(getattr(src_btn, "custom_id", "") or "")
+        if orig_id.startswith("confess:"):
+            tag = orig_id[len("confess:") :]
+        else:
+            tag = f"btn:{idx}"
+        preview_view.add_item(
+            PreviewButton(
+                tag,
+                label=getattr(src_btn, "label", None) or "Preview",
+                style=getattr(src_btn, "style", discord.ButtonStyle.secondary),
+                disabled=bool(getattr(src_btn, "disabled", False)),
+                row=getattr(child, "row", None),
+            )
+        )
+    return preview_view
+
+
+def _generate_preview_png() -> bytes:
+    """Generate a small sample PNG and strip its metadata via strip_image_metadata."""
+    img = Image.new("RGBA", (240, 120), (88, 101, 242, 255))
+    img.paste((255, 255, 255, 255), (30, 40, 210, 80))
+    pnginfo = PngImagePlugin.PngInfo()
+    pnginfo.add_text("Comment", "preview-metadata-to-strip")
+    raw_buf = BytesIO()
+    img.save(raw_buf, format="PNG", pnginfo=pnginfo)
+    return strip_image_metadata(raw_buf.getvalue(), ".png")
+
+
 # ----------------------------------------------------------------------
 # Modals
 # ----------------------------------------------------------------------
@@ -440,10 +520,6 @@ class ConfessionModal(discord.ui.Modal, title="Submit a confession"):
         self.cog = cog
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        blocked = await self.cog._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
         text_input = self.confession_label.component
         text = getattr(text_input, "value", None)
         upload = self.image_label.component
@@ -477,10 +553,6 @@ class PollModal(discord.ui.Modal, title="Submit an anonymous poll"):
         self.cog = cog
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        blocked = await self.cog._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
         raw_lines = (self.options_input.value or "").splitlines()
         options = [line.strip() for line in raw_lines if line.strip()]
         await self.cog.submit_poll(
@@ -513,10 +585,6 @@ class ReplyModal(discord.ui.Modal, title="Submit an anonymous reply"):
             self.target_input.default = str(int(default_target))
 
     async def on_submit(self, interaction: discord.Interaction) -> None:
-        blocked = await self.cog._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
         raw_target = (self.target_input.value or "").strip().lstrip("#").strip()
         try:
             target_number = int(raw_target)
@@ -753,17 +821,6 @@ def _parse_max_number_from_message(msg: Any, allowed_author_ids: frozenset[int])
     return max(numbers) if numbers else None
 
 
-def _parse_channel_id_arg(raw: str) -> int | None:
-    match = _CHANNEL_ARG_RE.fullmatch(str(raw or "").strip())
-    if match is None:
-        return None
-    token = match.group(1) or match.group(2)
-    try:
-        return int(token)
-    except (TypeError, ValueError):
-        return None
-
-
 # ----------------------------------------------------------------------
 # Main Cog
 # ----------------------------------------------------------------------
@@ -779,12 +836,27 @@ class Confessions(commands.Cog):
         store: ConfessionsStore | None = None,
         db_path: str | Path | None = None,
         now_fn: Callable[[], float] | None = None,
+        preview_request_path: str | Path | None = None,
+        preview_result_path: str | Path | None = None,
+        enable_preview_watcher: bool | None = None,
     ) -> None:
         self.bot = bot
         self._owns_store = store is None
         self.store = store if store is not None else ConfessionsStore(db_path)
         self._now_fn = now_fn
         self._post_lock = asyncio.Lock()
+        self._preview_lock = asyncio.Lock()
+        self._preview_request_path = Path(
+            PREVIEW_REQUEST_PATH if preview_request_path is None else preview_request_path
+        )
+        self._preview_result_path = Path(
+            PREVIEW_RESULT_PATH if preview_result_path is None else preview_result_path
+        )
+        self._enable_preview_watcher = (
+            isinstance(bot, commands.Bot)
+            if enable_preview_watcher is None
+            else bool(enable_preview_watcher)
+        )
 
         self.delete_context_menu = app_commands.ContextMenu(
             name="Delete",
@@ -800,7 +872,13 @@ class Confessions(commands.Cog):
     async def cog_load(self) -> None:
         add_dyn = getattr(self.bot, "add_dynamic_items", None)
         if callable(add_dyn):
-            add_dyn(StickyConfessButton, StickyPollButton, ReplyButton, PollVoteButton)
+            add_dyn(
+                StickyConfessButton,
+                StickyPollButton,
+                ReplyButton,
+                PollVoteButton,
+                PreviewButton,
+            )
 
         tree = getattr(self.bot, "tree", None)
         if tree is not None:
@@ -814,11 +892,20 @@ class Confessions(commands.Cog):
         self._start_loops()
 
     async def cog_unload(self) -> None:
-        self.check_expired_polls.cancel()
+        if self.check_expired_polls.is_running():
+            self.check_expired_polls.cancel()
+        if self.check_preview_request.is_running():
+            self.check_preview_request.cancel()
 
         rem_dyn = getattr(self.bot, "remove_dynamic_items", None)
         if callable(rem_dyn):
-            rem_dyn(StickyConfessButton, StickyPollButton, ReplyButton, PollVoteButton)
+            rem_dyn(
+                StickyConfessButton,
+                StickyPollButton,
+                ReplyButton,
+                PollVoteButton,
+                PreviewButton,
+            )
 
         tree = getattr(self.bot, "tree", None)
         if tree is not None:
@@ -837,6 +924,8 @@ class Confessions(commands.Cog):
             return
         if not self.check_expired_polls.is_running():
             self.check_expired_polls.start()
+        if self._enable_preview_watcher and not self.check_preview_request.is_running():
+            self.check_preview_request.start()
 
     async def _user_is_owner(self, user: object) -> bool:
         if user is None:
@@ -869,25 +958,31 @@ class Confessions(commands.Cog):
         getter = getattr(self.bot, "get_guild", None)
         return getter(int(guild_id)) if callable(getter) else None
 
-    async def _resolve_channel(self, channel_id: int) -> Any | None:
+    async def _resolve_channel(
+        self,
+        channel_id: int,
+        *,
+        guild_id: int | None = MTS_GUILD_ID,
+    ) -> Any | None:
         cid = int(channel_id)
         getter = getattr(self.bot, "get_channel", None)
         channel = getter(cid) if callable(getter) else None
         if channel is not None:
             return channel
 
-        guild = self._guild(MTS_GUILD_ID)
-        if guild is not None:
-            guild_get = getattr(guild, "get_channel", None)
-            if callable(guild_get):
-                channel = guild_get(cid)
-                if channel is not None:
-                    return channel
-            thread_get = getattr(guild, "get_thread", None)
-            if callable(thread_get):
-                channel = thread_get(cid)
-                if channel is not None:
-                    return channel
+        if guild_id is not None:
+            guild = self._guild(guild_id)
+            if guild is not None:
+                guild_get = getattr(guild, "get_channel", None)
+                if callable(guild_get):
+                    channel = guild_get(cid)
+                    if channel is not None:
+                        return channel
+                thread_get = getattr(guild, "get_thread", None)
+                if callable(thread_get):
+                    channel = thread_get(cid)
+                    if channel is not None:
+                        return channel
 
         fetcher = getattr(self.bot, "fetch_channel", None)
         if callable(fetcher):
@@ -898,54 +993,11 @@ class Confessions(commands.Cog):
         return None
 
     async def _resolve_confessions_channel(self) -> Any | None:
-        channel_id = self.store.get_confessions_channel_id()
-        return await self._resolve_channel(channel_id)
+        return await self._resolve_channel(MTS_CONFESSIONS_CHANNEL_ID, guild_id=MTS_GUILD_ID)
 
     # ------------------------------------------------------------------
-    # Access checks & cutover gate
+    # Access checks & counter scan helpers
     # ------------------------------------------------------------------
-
-    def _is_owner_test_mode(self) -> bool:
-        return (
-            not self.store.is_enabled()
-            and self.store.get_confessions_channel_id() != MTS_CONFESSIONS_CHANNEL_ID
-        )
-
-    async def _check_cutover_gate(self, interaction: discord.Interaction) -> str | None:
-        if self.store.is_enabled():
-            return None
-        if self._is_owner_test_mode():
-            if await self._user_is_owner(getattr(interaction, "user", None)):
-                return None
-        return GATE_BLOCKED_MESSAGE
-
-    def _is_valid_mts_text_channel(self, channel: Any) -> bool:
-        if channel is None:
-            return False
-        if isinstance(
-            channel,
-            (discord.abc.GuildChannel, discord.abc.PrivateChannel, discord.Thread),
-        ):
-            if not isinstance(channel, discord.TextChannel):
-                return False
-            ch_guild = getattr(channel, "guild", None)
-            return ch_guild is not None and int(ch_guild.id) == MTS_GUILD_ID
-
-        # Duck-typed text channel (e.g. unit test doubles)
-        ch_type = getattr(channel, "type", None)
-        if ch_type is not None and ch_type != discord.ChannelType.text:
-            return False
-        if not callable(getattr(channel, "send", None)):
-            return False
-        ch_guild = getattr(channel, "guild", None)
-        ch_guild_id = (
-            getattr(ch_guild, "id", None)
-            if ch_guild is not None
-            else getattr(channel, "guild_id", None)
-        )
-        if ch_guild_id is None:
-            return False
-        return int(ch_guild_id) == MTS_GUILD_ID
 
     def _allowed_counter_author_ids(self) -> frozenset[int]:
         allowed = {OLD_CONFESSIONS_BOT_ID}
@@ -1075,8 +1127,8 @@ class Confessions(commands.Cog):
     ) -> None:
         if prev_msg_id is None or prev_msg_id == new_msg_id:
             return
-        current_channel_id = int(getattr(channel, "id", self.store.get_confessions_channel_id()))
-        if current_channel_id != self.store.get_confessions_channel_id():
+        current_channel_id = int(getattr(channel, "id", MTS_CONFESSIONS_CHANNEL_ID))
+        if current_channel_id != MTS_CONFESSIONS_CHANNEL_ID:
             return
         prev_entry = (
             self.store.get_entry(prev_entry_num) if prev_entry_num is not None else None
@@ -1091,6 +1143,11 @@ class Confessions(commands.Cog):
         try:
             prev_msg = await fetch_msg(int(prev_msg_id))
         except (discord.NotFound, discord.Forbidden, discord.HTTPException):
+            return
+
+        prev_msg_channel = getattr(prev_msg, "channel", None)
+        prev_msg_channel_id = getattr(prev_msg_channel, "id", None)
+        if prev_msg_channel_id is not None and int(prev_msg_channel_id) != current_channel_id:
             return
 
         prev_poll = self.store.get_poll(prev_entry_num) if prev_entry_num is not None else None
@@ -1121,11 +1178,6 @@ class Confessions(commands.Cog):
         text: str | None = None,
         attachment: Any | None = None,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1232,7 +1284,7 @@ class Confessions(commands.Cog):
                 number=number,
                 kind="confession",
                 guild_id=MTS_GUILD_ID,
-                channel_id=int(getattr(channel, "id", self.store.get_confessions_channel_id())),
+                channel_id=MTS_CONFESSIONS_CHANNEL_ID,
                 message_id=int(sent.id),
                 author_id=int(interaction.user.id),
                 content=cleaned,
@@ -1256,11 +1308,6 @@ class Confessions(commands.Cog):
         question: str,
         options: Sequence[str],
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1335,7 +1382,7 @@ class Confessions(commands.Cog):
                 )
                 return
 
-            channel_id = int(getattr(channel, "id", self.store.get_confessions_channel_id()))
+            channel_id = MTS_CONFESSIONS_CHANNEL_ID
             self.store.save_entry(
                 number=number,
                 kind="poll",
@@ -1372,11 +1419,6 @@ class Confessions(commands.Cog):
         target_number: int,
         text: str,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1526,10 +1568,6 @@ class Confessions(commands.Cog):
     # ------------------------------------------------------------------
 
     async def handle_sticky_confess_button(self, interaction: discord.Interaction) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1537,10 +1575,6 @@ class Confessions(commands.Cog):
         await interaction.response.send_modal(ConfessionModal(self))
 
     async def handle_sticky_poll_button(self, interaction: discord.Interaction) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1552,10 +1586,6 @@ class Confessions(commands.Cog):
         interaction: discord.Interaction,
         target_number: int,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1568,10 +1598,6 @@ class Confessions(commands.Cog):
         entry_number: int,
         option_index: int,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1624,21 +1650,7 @@ class Confessions(commands.Cog):
     async def process_due_polls(self, now: float | None = None) -> list[int]:
         """Finalize any polls whose ends_at has passed. Returns ended entry numbers."""
         cutoff = self._now() if now is None else float(now)
-        enabled = self.store.is_enabled()
-        configured_channel_id = self.store.get_confessions_channel_id()
-
-        if not enabled and configured_channel_id == MTS_CONFESSIONS_CHANNEL_ID:
-            return []
-
         due_polls = self.store.list_due_polls(now=cutoff)
-        if not enabled:
-            due_polls = [
-                p
-                for p in due_polls
-                if int(p.channel_id) == configured_channel_id
-                and int(p.channel_id) != MTS_CONFESSIONS_CHANNEL_ID
-            ]
-
         ended_numbers: list[int] = []
 
         for poll in due_polls:
@@ -1760,11 +1772,6 @@ class Confessions(commands.Cog):
         text: Optional[str] = None,
         attachment: Optional[discord.Attachment] = None,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1782,10 +1789,6 @@ class Confessions(commands.Cog):
     )
     @app_commands.guild_only()
     async def poll(self, interaction: discord.Interaction) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1807,11 +1810,6 @@ class Confessions(commands.Cog):
         confession_number: int,
         reply: Optional[str] = None,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mts_and_not_banned(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1837,11 +1835,6 @@ class Confessions(commands.Cog):
         interaction: discord.Interaction,
         number: int,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mod_access(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1863,11 +1856,6 @@ class Confessions(commands.Cog):
         interaction: discord.Interaction,
         message: discord.Message,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mod_access(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1902,11 +1890,6 @@ class Confessions(commands.Cog):
         user: Optional[discord.Member] = None,
         reason: Optional[str] = None,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mod_access(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -1975,11 +1958,6 @@ class Confessions(commands.Cog):
         confession_number: Optional[int] = None,
         user: Optional[discord.Member] = None,
     ) -> None:
-        blocked = await self._check_cutover_gate(interaction)
-        if blocked is not None:
-            await _safe_ephemeral(interaction, blocked)
-            return
-
         denied = self._check_mod_access(interaction)
         if denied is not None:
             await _safe_ephemeral(interaction, denied)
@@ -2028,19 +2006,307 @@ class Confessions(commands.Cog):
             )
 
     # ------------------------------------------------------------------
+    # Isolated preview (fixed Pooperscooper Support test channel only)
+    # ------------------------------------------------------------------
+
+    def _validate_preview_channel(self, channel: Any) -> str | None:
+        if channel is None:
+            return (
+                f"Couldn't resolve the Pooperscooper Support preview channel "
+                f"(`{PREVIEW_CHANNEL_ID}`)."
+            )
+        ch_id_raw = getattr(channel, "id", None)
+        if ch_id_raw is None:
+            return "Resolved preview channel has no valid ID."
+        ch_id = int(ch_id_raw)
+        if ch_id == MTS_CONFESSIONS_CHANNEL_ID:
+            return "Refusing to run preview in live #confessions."
+        if ch_id != PREVIEW_CHANNEL_ID:
+            return (
+                f"Refusing to run preview in channel `{ch_id}` "
+                f"(expected `{PREVIEW_CHANNEL_ID}`)."
+            )
+
+        if isinstance(
+            channel,
+            (discord.abc.GuildChannel, discord.abc.PrivateChannel, discord.Thread),
+        ):
+            if not isinstance(channel, discord.TextChannel):
+                return f"Preview destination `{ch_id}` is not a text channel."
+        else:
+            ch_type = getattr(channel, "type", None)
+            if ch_type is not None and ch_type != discord.ChannelType.text:
+                return f"Preview destination `{ch_id}` is not a text channel."
+            if not callable(getattr(channel, "send", None)):
+                return f"Preview destination `{ch_id}` cannot send messages."
+
+        ch_guild = getattr(channel, "guild", None)
+        ch_guild_id_raw = (
+            getattr(ch_guild, "id", None)
+            if ch_guild is not None
+            else getattr(channel, "guild_id", None)
+        )
+        if ch_guild_id_raw is None:
+            return f"Refusing to run preview: channel `{ch_id}` has no guild."
+        ch_guild_id = int(ch_guild_id_raw)
+        if ch_guild_id == MTS_GUILD_ID or ch_guild_id != PREVIEW_GUILD_ID:
+            return (
+                f"Refusing to run preview: channel `{ch_id}` belongs to guild `{ch_guild_id}`, "
+                f"not Pooperscooper Support (`{PREVIEW_GUILD_ID}`)."
+            )
+        return None
+
+    async def run_preview(self) -> dict[str, Any]:
+        """Post an isolated preview ONLY to the fixed Pooperscooper Support test channel.
+
+        Never reads or modifies the live confessions store.
+        """
+        async with self._preview_lock:
+            channel = await self._resolve_channel(
+                PREVIEW_CHANNEL_ID,
+                guild_id=PREVIEW_GUILD_ID,
+            )
+            invalid_reason = self._validate_preview_channel(channel)
+            if invalid_reason is not None:
+                return {
+                    "ok": False,
+                    "guild_id": PREVIEW_GUILD_ID,
+                    "channel_id": PREVIEW_CHANNEL_ID,
+                    "message_ids": {},
+                    "message_links": {},
+                    "thread_id": None,
+                    "error": invalid_reason,
+                    "completed_at": self._now(),
+                }
+
+            message_ids: dict[str, int] = {}
+            message_links: dict[str, str] = {}
+            thread_id: int | None = None
+            now_ts = self._now()
+
+            def _link(cid: int, mid: int) -> str:
+                return f"https://discord.com/channels/{PREVIEW_GUILD_ID}/{cid}/{mid}"
+
+            try:
+                # 1. Text confession (sample #1)
+                text_embed = build_confession_embed(
+                    1,
+                    "Preview confession sample — formatting, anonymous embeds, and reply threads.",
+                )
+                msg_text = await channel.send(
+                    content="[PREVIEW] Text confession (sample #1 — not live)",
+                    embed=text_embed,
+                    view=build_preview_view(build_sticky_view(1)),
+                    allowed_mentions=NO_MENTIONS,
+                )
+                message_ids["text_confession"] = int(msg_text.id)
+                message_links["text_confession"] = _link(PREVIEW_CHANNEL_ID, int(msg_text.id))
+
+                # 2. Reply thread on sample #1 with anonymous reply (sample #3)
+                thread = await msg_text.create_thread(
+                    name="Confession Replies (#1)",
+                    auto_archive_duration=THREAD_AUTO_ARCHIVE_MINUTES,
+                )
+                thread_id = int(thread.id)
+                reply_embed = build_reply_embed(
+                    3,
+                    "Preview anonymous reply inside the confession's reply thread.",
+                )
+                msg_reply = await thread.send(
+                    content="[PREVIEW] Anonymous reply (sample #3 — not live)",
+                    embed=reply_embed,
+                    view=build_preview_view(build_reply_view(1)),
+                    allowed_mentions=NO_MENTIONS,
+                )
+                message_ids["reply"] = int(msg_reply.id)
+                message_links["reply"] = _link(thread_id, int(msg_reply.id))
+
+                # 3. Image-only confession (sample #2) with metadata-stripped PNG
+                png_bytes = await asyncio.to_thread(_generate_preview_png)
+                image_filename = "preview_confession_2.png"
+                image_embed = build_confession_embed(
+                    2,
+                    None,
+                    image_filename=image_filename,
+                )
+                msg_image = await channel.send(
+                    content="[PREVIEW] Image-only confession (sample #2 — not live)",
+                    embed=image_embed,
+                    file=discord.File(BytesIO(png_bytes), filename=image_filename),
+                    view=build_preview_view(build_sticky_view(2)),
+                    allowed_mentions=NO_MENTIONS,
+                )
+                message_ids["image_confession"] = int(msg_image.id)
+                message_links["image_confession"] = _link(PREVIEW_CHANNEL_ID, int(msg_image.id))
+                await msg_text.edit(view=None)
+
+                # 4. Active poll (sample #4)
+                active_options = ("Tacos", "Pizza", "Ramen")
+                active_poll_embed = build_poll_embed(
+                    4,
+                    "Preview active poll: best late-night food?",
+                    active_options,
+                    now_ts + POLL_DURATION_SECONDS,
+                    ended=False,
+                )
+                msg_active_poll = await channel.send(
+                    content="[PREVIEW] Active poll (sample #4 — not live)",
+                    embed=active_poll_embed,
+                    view=build_preview_view(
+                        build_poll_view(4, active_options, ended=False, include_sticky=True)
+                    ),
+                    allowed_mentions=NO_MENTIONS,
+                )
+                message_ids["active_poll"] = int(msg_active_poll.id)
+                message_links["active_poll"] = _link(PREVIEW_CHANNEL_ID, int(msg_active_poll.id))
+                await msg_image.edit(view=None)
+
+                # 5. Ended poll (sample #5) with vote counts, green winner, and newest sticky buttons
+                ended_options = ("Cats", "Dogs", "Capybaras")
+                ended_counts = (5, 2, 1)
+                ended_poll_embed = build_poll_embed(
+                    5,
+                    "Preview ended poll: best mascot?",
+                    ended_options,
+                    now_ts - 3600.0,
+                    ended=True,
+                    vote_counts=ended_counts,
+                )
+                msg_ended_poll = await channel.send(
+                    content="[PREVIEW] Ended poll (sample #5 — not live)",
+                    embed=ended_poll_embed,
+                    view=build_preview_view(
+                        build_poll_view(
+                            5,
+                            ended_options,
+                            ended=True,
+                            vote_counts=ended_counts,
+                            include_sticky=True,
+                        )
+                    ),
+                    allowed_mentions=NO_MENTIONS,
+                )
+                message_ids["ended_poll"] = int(msg_ended_poll.id)
+                message_links["ended_poll"] = _link(PREVIEW_CHANNEL_ID, int(msg_ended_poll.id))
+                await msg_active_poll.edit(
+                    view=build_preview_view(
+                        build_poll_view(4, active_options, ended=False, include_sticky=False)
+                    )
+                )
+            except Exception as exc:
+                log.exception("Confessions preview failed")
+                return {
+                    "ok": False,
+                    "guild_id": PREVIEW_GUILD_ID,
+                    "channel_id": PREVIEW_CHANNEL_ID,
+                    "message_ids": message_ids,
+                    "message_links": message_links,
+                    "thread_id": thread_id,
+                    "error": str(exc),
+                    "completed_at": self._now(),
+                }
+
+            return {
+                "ok": True,
+                "guild_id": PREVIEW_GUILD_ID,
+                "channel_id": PREVIEW_CHANNEL_ID,
+                "message_ids": message_ids,
+                "message_links": message_links,
+                "thread_id": thread_id,
+                "error": None,
+                "completed_at": self._now(),
+            }
+
+    def _write_preview_result(self, payload: dict[str, Any]) -> None:
+        self._preview_result_path.parent.mkdir(parents=True, exist_ok=True)
+        tmp_path = self._preview_result_path.with_name(
+            f"{self._preview_result_path.name}.tmp"
+        )
+        tmp_path.write_text(
+            json.dumps(payload, indent=2, sort_keys=True),
+            encoding="utf-8",
+        )
+        tmp_path.replace(self._preview_result_path)
+
+    async def process_preview_request(self) -> dict[str, Any] | None:
+        """Check for a local preview request file, claim/remove it, run once, and write result JSON."""
+        req_path = self._preview_request_path
+        if not req_path.exists():
+            return None
+
+        claimed_path = req_path.with_name(f"{req_path.name}.claimed.{time.time_ns()}")
+        try:
+            req_path.replace(claimed_path)
+        except FileNotFoundError:
+            return None
+
+        try:
+            raw_text = claimed_path.read_text(encoding="utf-8")
+        finally:
+            try:
+                claimed_path.unlink(missing_ok=True)
+            except OSError:
+                pass
+
+        def _fail(reason: str) -> dict[str, Any]:
+            res: dict[str, Any] = {
+                "ok": False,
+                "guild_id": PREVIEW_GUILD_ID,
+                "channel_id": PREVIEW_CHANNEL_ID,
+                "message_ids": {},
+                "message_links": {},
+                "thread_id": None,
+                "error": reason,
+                "completed_at": self._now(),
+            }
+            self._write_preview_result(res)
+            return res
+
+        try:
+            data = json.loads(raw_text)
+        except Exception as exc:
+            return _fail(f"Invalid preview request JSON: {exc}")
+
+        if not isinstance(data, dict) or data.get("action") != "preview":
+            return _fail(
+                "Invalid preview request: expected {'action': 'preview', 'created_at': <timestamp>}."
+            )
+
+        created_at = data.get("created_at")
+        if isinstance(created_at, bool) or not isinstance(created_at, (int, float)):
+            return _fail("Invalid preview request: missing or non-numeric created_at.")
+
+        age = self._now() - float(created_at)
+        if age > PREVIEW_REQUEST_MAX_AGE_SECONDS:
+            return _fail(
+                f"Stale preview request ignored (age {int(age)}s exceeds "
+                f"{int(PREVIEW_REQUEST_MAX_AGE_SECONDS)}s limit)."
+            )
+
+        result = await self.run_preview()
+        self._write_preview_result(result)
+        return result
+
+    @tasks.loop(seconds=PREVIEW_POLL_INTERVAL_SECONDS)
+    async def check_preview_request(self) -> None:
+        try:
+            await self.process_preview_request()
+        except Exception:
+            log.exception("Confessions preview request watcher failed")
+
+    @check_preview_request.before_loop
+    async def before_check_preview_request(self) -> None:
+        waiter = getattr(self.bot, "wait_until_ready", None)
+        if callable(waiter):
+            await waiter()
+
+    # ------------------------------------------------------------------
     # Owner-only prefix admin helper (!confessadmin)
     # ------------------------------------------------------------------
 
     def _format_admin_status(self) -> str:
         summary = self.store.get_status_summary(MTS_GUILD_ID)
-        enabled = bool(summary["enabled"])
         channel_id = int(summary["confessions_channel_id"])
-        test_mode = self._is_owner_test_mode()
-        channel_note = (
-            "live #confessions"
-            if channel_id == MTS_CONFESSIONS_CHANNEL_ID
-            else "test channel override"
-        )
         sticky_msg = summary["latest_sticky_message_id"]
         sticky_num = summary["latest_sticky_entry_number"]
         sticky_label = (
@@ -2050,10 +2316,8 @@ class Confessions(commands.Cog):
         )
         lines = [
             "**Confessions System Status**",
-            f"• Status: **{'ENABLED' if enabled else 'DISABLED'}**",
-            f"• Owner test mode: **{'ACTIVE' if test_mode else 'inactive'}**",
             f"• Next counter: **#{summary['next_number']}**",
-            f"• Channel ID: `{channel_id}` (<#{channel_id}> — {channel_note})",
+            f"• Channel ID: `{channel_id}` (<#{channel_id}> — live #confessions)",
             f"• Active polls: **{summary['active_polls']}**",
             f"• Banned users: **{summary['banned_users']}**",
             f"• Latest sticky message: {sticky_label}",
@@ -2087,141 +2351,11 @@ class Confessions(commands.Cog):
     @confessadmin.command(name="status", hidden=True)
     @commands.is_owner()
     async def confessadmin_status(self, ctx: commands.Context) -> None:
-        """Owner-only. Show confessions enabled state, test mode, counter, channel, polls, bans, and sticky ID."""
+        """Owner-only. Show confessions counter, channel, polls, bans, and sticky ID."""
         if not await self._user_is_owner(ctx.author):
             return
         await ctx.reply(
             self._format_admin_status(),
-            mention_author=False,
-            allowed_mentions=NO_MENTIONS,
-        )
-
-    @confessadmin.command(name="enable", hidden=True)
-    @commands.is_owner()
-    async def confessadmin_enable(self, ctx: commands.Context) -> None:
-        """Owner-only. Sync counter from live #confessions (with threads & Components V2) and enable confessions."""
-        if not await self._user_is_owner(ctx.author):
-            return
-        live_channel = await self._resolve_channel(MTS_CONFESSIONS_CHANNEL_ID)
-        history_fn = getattr(live_channel, "history", None) if live_channel is not None else None
-        if live_channel is None or not callable(history_fn):
-            await ctx.reply(
-                f"Cannot enable confessions: couldn't access live #confessions (`{MTS_CONFESSIONS_CHANNEL_ID}`) history. "
-                "Confessions remain **DISABLED**.",
-                mention_author=False,
-                allowed_mentions=NO_MENTIONS,
-            )
-            return
-
-        try:
-            max_found = await self._scan_channel_for_max_number(live_channel)
-        except Exception as exc:
-            log.exception("Confessions enable counter scan failed")
-            await ctx.reply(
-                f"Cannot enable confessions: failed scanning live #confessions (`{MTS_CONFESSIONS_CHANNEL_ID}`): {exc}. "
-                "Confessions remain **DISABLED**.",
-                mention_author=False,
-                allowed_mentions=NO_MENTIONS,
-            )
-            return
-
-        if max_found is None:
-            await ctx.reply(
-                f"Cannot enable confessions: no confession or reply numbers found in live #confessions "
-                f"(`{MTS_CONFESSIONS_CHANNEL_ID}`) recent history/threads. Confessions remain **DISABLED**.",
-                mention_author=False,
-                allowed_mentions=NO_MENTIONS,
-            )
-            return
-
-        target_next = self._compute_non_decreasing_next_number(max_found)
-        new_next = self.store.set_next_number(target_next)
-        self.store.set_enabled(True)
-        await ctx.reply(
-            f"Synced counter from live #confessions (<#{MTS_CONFESSIONS_CHANNEL_ID}>): "
-            f"highest found **#{max_found}**, next counter **#{new_next}**. "
-            "Anonymous confessions are now **ENABLED**.",
-            mention_author=False,
-            allowed_mentions=NO_MENTIONS,
-        )
-
-    @confessadmin.command(name="disable", hidden=True)
-    @commands.is_owner()
-    async def confessadmin_disable(self, ctx: commands.Context) -> None:
-        """Owner-only. Disable anonymous confessions."""
-        if not await self._user_is_owner(ctx.author):
-            return
-        self.store.set_enabled(False)
-        test_note = (
-            " (Owner test mode is **ACTIVE** on the configured test channel.)"
-            if self._is_owner_test_mode()
-            else ""
-        )
-        await ctx.reply(
-            f"Anonymous confessions are now **DISABLED**.{test_note}",
-            mention_author=False,
-            allowed_mentions=NO_MENTIONS,
-        )
-
-    @confessadmin.command(name="channel", hidden=True)
-    @commands.is_owner()
-    async def confessadmin_channel(self, ctx: commands.Context, target: str = "") -> None:
-        """Owner-only. Point confessions at another MTS text channel or reset to live #confessions."""
-        if not await self._user_is_owner(ctx.author):
-            return
-        raw = str(target or "").strip()
-        if not raw:
-            await ctx.reply(
-                "Usage: `!confessadmin channel <channel_id|#channel|reset>`.",
-                mention_author=False,
-                allowed_mentions=NO_MENTIONS,
-            )
-            return
-
-        prev_channel_id = self.store.get_confessions_channel_id()
-        if raw.lower() == "reset":
-            self.store.set_confessions_channel_id(MTS_CONFESSIONS_CHANNEL_ID)
-            if prev_channel_id != MTS_CONFESSIONS_CHANNEL_ID:
-                self.store.set_latest_sticky(None, None)
-            await ctx.reply(
-                f"Configured confessions channel reset to live #confessions "
-                f"(`{MTS_CONFESSIONS_CHANNEL_ID}`, <#{MTS_CONFESSIONS_CHANNEL_ID}>).",
-                mention_author=False,
-                allowed_mentions=NO_MENTIONS,
-            )
-            return
-
-        channel_id = _parse_channel_id_arg(raw)
-        if channel_id is None:
-            await ctx.reply(
-                "Invalid channel argument. Provide a numeric channel ID, `<#channel_id>`, or `reset`.",
-                mention_author=False,
-                allowed_mentions=NO_MENTIONS,
-            )
-            return
-
-        channel = await self._resolve_channel(channel_id)
-        if not self._is_valid_mts_text_channel(channel):
-            await ctx.reply(
-                f"Could not find a visible text channel `{channel_id}` in Menaces to Sobriety. "
-                f"Configured channel unchanged (`{prev_channel_id}`).",
-                mention_author=False,
-                allowed_mentions=NO_MENTIONS,
-            )
-            return
-
-        resolved_id = int(channel.id)
-        self.store.set_confessions_channel_id(resolved_id)
-        if resolved_id != prev_channel_id:
-            self.store.set_latest_sticky(None, None)
-
-        mode_note = (
-            " Owner test mode is now **ACTIVE** (owner-only while disabled)."
-            if self._is_owner_test_mode()
-            else ""
-        )
-        await ctx.reply(
-            f"Configured confessions channel set to `{resolved_id}` (<#{resolved_id}>).{mode_note}",
             mention_author=False,
             allowed_mentions=NO_MENTIONS,
         )
@@ -2252,15 +2386,14 @@ class Confessions(commands.Cog):
     @confessadmin.command(name="sync-counter", hidden=True)
     @commands.is_owner()
     async def confessadmin_sync_counter(self, ctx: commands.Context) -> None:
-        """Owner-only. Scan recent history/threads in the configured channel and advance next_number."""
+        """Owner-only. Scan recent history/threads in live #confessions and advance next_number."""
         if not await self._user_is_owner(ctx.author):
             return
-        configured_channel_id = self.store.get_confessions_channel_id()
-        channel = await self._resolve_channel(configured_channel_id)
+        channel = await self._resolve_confessions_channel()
         history_fn = getattr(channel, "history", None) if channel is not None else None
         if channel is None or not callable(history_fn):
             await ctx.reply(
-                f"Couldn't access channel `{configured_channel_id}` (<#{configured_channel_id}>) history.",
+                f"Couldn't access channel `{MTS_CONFESSIONS_CHANNEL_ID}` (<#{MTS_CONFESSIONS_CHANNEL_ID}>) history.",
                 mention_author=False,
                 allowed_mentions=NO_MENTIONS,
             )
@@ -2271,7 +2404,7 @@ class Confessions(commands.Cog):
         except Exception as exc:
             log.exception("Confessions sync-counter failed")
             await ctx.reply(
-                f"Failed to scan channel `{configured_channel_id}` (<#{configured_channel_id}>) history: {exc}",
+                f"Failed to scan channel `{MTS_CONFESSIONS_CHANNEL_ID}` (<#{MTS_CONFESSIONS_CHANNEL_ID}>) history: {exc}",
                 mention_author=False,
                 allowed_mentions=NO_MENTIONS,
             )
@@ -2280,7 +2413,7 @@ class Confessions(commands.Cog):
         if max_found is None:
             await ctx.reply(
                 f"No confession or reply numbers found in the last {SYNC_HISTORY_LIMIT} messages/threads of "
-                f"<#{configured_channel_id}> (`{configured_channel_id}`). "
+                f"<#{MTS_CONFESSIONS_CHANNEL_ID}> (`{MTS_CONFESSIONS_CHANNEL_ID}`). "
                 f"Counter remains at **#{self.store.get_next_number()}**.",
                 mention_author=False,
                 allowed_mentions=NO_MENTIONS,
@@ -2290,8 +2423,38 @@ class Confessions(commands.Cog):
         target_next = self._compute_non_decreasing_next_number(max_found)
         new_next = self.store.set_next_number(target_next)
         await ctx.reply(
-            f"Scanned <#{configured_channel_id}> (`{configured_channel_id}`): "
+            f"Scanned <#{MTS_CONFESSIONS_CHANNEL_ID}> (`{MTS_CONFESSIONS_CHANNEL_ID}`): "
             f"found highest **#{max_found}**, next counter is **#{new_next}**.",
+            mention_author=False,
+            allowed_mentions=NO_MENTIONS,
+        )
+
+    @confessadmin.command(name="preview", hidden=True)
+    @commands.is_owner()
+    async def confessadmin_preview(self, ctx: commands.Context) -> None:
+        """Owner-only. Post an isolated preview to the fixed Pooperscooper Support test channel."""
+        if not await self._user_is_owner(ctx.author):
+            return
+        result = await self.run_preview()
+        if not result.get("ok"):
+            await ctx.reply(
+                f"Preview failed: {result.get('error') or 'unknown error'}",
+                mention_author=False,
+                allowed_mentions=NO_MENTIONS,
+            )
+            return
+        msg_ids = result["message_ids"]
+        links = result["message_links"]
+        lines = [
+            f"Posted isolated confessions preview to <#{PREVIEW_CHANNEL_ID}> (`{PREVIEW_CHANNEL_ID}`):",
+            f"• Text confession (#1): `{msg_ids['text_confession']}` — {links['text_confession']}",
+            f"• Reply thread: `{result['thread_id']}` | Reply (#3): `{msg_ids['reply']}` — {links['reply']}",
+            f"• Image confession (#2): `{msg_ids['image_confession']}` — {links['image_confession']}",
+            f"• Active poll (#4): `{msg_ids['active_poll']}` — {links['active_poll']}",
+            f"• Ended poll (#5): `{msg_ids['ended_poll']}` — {links['ended_poll']}",
+        ]
+        await ctx.reply(
+            "\n".join(lines),
             mention_author=False,
             allowed_mentions=NO_MENTIONS,
         )

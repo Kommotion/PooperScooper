@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import inspect
+import json
 import logging
 import sqlite3
 from io import BytesIO
@@ -16,15 +18,22 @@ from PIL import Image, PngImagePlugin
 import pytest
 
 from cogs.confessions import (
-    GATE_BLOCKED_MESSAGE,
+    CONFESSADMIN_USAGE,
     OLD_CONFESSIONS_BOT_ID,
     POLL_DURATION_SECONDS,
+    PREVIEW_BUTTON_MESSAGE,
+    PREVIEW_CHANNEL_ID,
+    PREVIEW_GUILD_ID,
+    PREVIEW_REQUEST_MAX_AGE_SECONDS,
+    PREVIEW_REQUEST_PATH,
+    PREVIEW_RESULT_PATH,
     SYNC_ARCHIVED_THREADS_LIMIT,
     THREAD_AUTO_ARCHIVE_MINUTES,
     ConfessionModal,
     Confessions,
     PollModal,
     PollVoteButton,
+    PreviewButton,
     ReplyButton,
     ReplyModal,
     StickyConfessButton,
@@ -32,6 +41,7 @@ from cogs.confessions import (
     build_confession_embed,
     build_poll_embed,
     build_poll_view,
+    build_preview_view,
     build_reply_embed,
     build_reply_view,
     build_sticky_view,
@@ -458,14 +468,14 @@ def _setup_cog(
     tmp_path,
     *,
     now_ref: list[float] | None = None,
-    enabled: bool = False,
+    with_preview_channel: bool = False,
+    enable_preview_watcher: bool = False,
 ):
     db_path = tmp_path / "confessions.sqlite3"
     store = ConfessionsStore(db_path)
-    if enabled:
-        store.set_enabled(True)
     guild = FakeGuild(MTS_GUILD_ID)
-    bot = FakeBot(guilds={MTS_GUILD_ID: guild})
+    guilds = {MTS_GUILD_ID: guild}
+    bot = FakeBot(guilds=guilds)
     channel = FakeTextChannel(
         MTS_CONFESSIONS_CHANNEL_ID,
         "confessions",
@@ -475,8 +485,29 @@ def _setup_cog(
     )
     bot.channels[channel.id] = channel
     guild.channels[channel.id] = channel
+
+    if with_preview_channel:
+        preview_guild = FakeGuild(PREVIEW_GUILD_ID)
+        preview_channel = FakeTextChannel(
+            PREVIEW_CHANNEL_ID,
+            "preview-test",
+            guild_id=PREVIEW_GUILD_ID,
+            guild=preview_guild,
+            bot_channels=bot.channels,
+        )
+        bot.guilds_map[PREVIEW_GUILD_ID] = preview_guild
+        bot.channels[PREVIEW_CHANNEL_ID] = preview_channel
+        preview_guild.channels[PREVIEW_CHANNEL_ID] = preview_channel
+
     clock = now_ref if now_ref is not None else [1_750_000_000.0]
-    cog = Confessions(bot, store=store, now_fn=lambda: clock[0])
+    cog = Confessions(
+        bot,
+        store=store,
+        now_fn=lambda: clock[0],
+        preview_request_path=tmp_path / "confessions_preview_request.json",
+        preview_result_path=tmp_path / "confessions_preview_result.json",
+        enable_preview_watcher=enable_preview_watcher,
+    )
     bot.cogs["Confessions"] = cog
     return store, bot, channel, cog, clock
 
@@ -489,6 +520,10 @@ def _setup_cog(
 def test_registration_constants_and_command_shape():
     assert DEFAULT_DB_PATH == DATA_DIR / "confessions.sqlite3"
     assert DEFAULT_NEXT_NUMBER == 3418
+    assert PREVIEW_GUILD_ID == 1045144253627637830
+    assert PREVIEW_CHANNEL_ID == 1045149015756521493
+    assert PREVIEW_REQUEST_PATH == DATA_DIR / "confessions_preview_request.json"
+    assert PREVIEW_RESULT_PATH == DATA_DIR / "confessions_preview_result.json"
     assert "cogs.confessions" in initial_extensions
     assert "cogs.confessions" not in _HALLOWEEN_EXTENSIONS
     assert initial_extensions.index("cogs.confessions") == initial_extensions.index("cogs.predictions") + 1
@@ -508,12 +543,19 @@ def test_registration_constants_and_command_shape():
     assert Confessions.confessadmin.hidden is True
     assert set(Confessions.confessadmin.all_commands.keys()) == {
         "status",
-        "enable",
-        "disable",
-        "channel",
         "set-counter",
         "sync-counter",
+        "preview",
     }
+    assert list(inspect.signature(Confessions.confessadmin_preview.callback).parameters.keys()) == [
+        "self",
+        "ctx",
+    ]
+    assert not hasattr(ConfessionsStore, "is_enabled")
+    assert not hasattr(ConfessionsStore, "set_enabled")
+    assert not hasattr(ConfessionsStore, "set_confessions_channel_id")
+    assert not hasattr(Confessions, "_check_cutover_gate")
+    assert not hasattr(Confessions, "_is_owner_test_mode")
 
 
 def test_store_wal_mode_shared_counter_and_reopen_persistence(tmp_path):
@@ -529,9 +571,7 @@ def test_store_wal_mode_shared_counter_and_reopen_persistence(tmp_path):
             conn.close()
 
         assert store1.get_next_number() == 3418
-        assert store1.get_confessions_channel_id() == MTS_CONFESSIONS_CHANNEL_ID
         assert store1.get_latest_sticky() == (None, None)
-        assert store1.is_enabled() is False
 
         n1 = store1.allocate_number()
         n2 = store1.allocate_number()
@@ -555,8 +595,6 @@ def test_store_wal_mode_shared_counter_and_reopen_persistence(tmp_path):
         )
         store1.set_latest_sticky(5002, n2)
         store1.ban_user(MTS_GUILD_ID, 999, banned_by=1, reason="spam", source_number=n1)
-        store1.set_enabled(True)
-        assert store1.is_enabled() is True
 
         with pytest.raises(ValueError):
             store1.set_next_number(0)
@@ -566,7 +604,6 @@ def test_store_wal_mode_shared_counter_and_reopen_persistence(tmp_path):
     # Reopen from disk and confirm everything persisted
     store2 = ConfessionsStore(db_path)
     try:
-        assert store2.is_enabled() is True
         assert store2.get_next_number() == 3421
         assert store2.allocate_number() == 3421
         assert store2.get_latest_sticky() == (5002, 3419)
@@ -577,12 +614,146 @@ def test_store_wal_mode_shared_counter_and_reopen_persistence(tmp_path):
         assert store2.get_poll(3419).options == ("Yes", "No")
         assert store2.is_banned(MTS_GUILD_ID, 999) is True
         summary = store2.get_status_summary(MTS_GUILD_ID)
-        assert summary["enabled"] is True
+        assert "enabled" not in summary
+        assert summary["confessions_channel_id"] == MTS_CONFESSIONS_CHANNEL_ID
         assert summary["next_number"] == 3422
         assert summary["active_polls"] == 1
         assert summary["banned_users"] == 1
     finally:
         store2.close()
+
+
+def test_fresh_store_posts_immediately_to_live_confessions_and_legacy_db_ignored(tmp_path):
+    # 1. Fresh store posts immediately to live #confessions with no enable step
+    store_fresh, bot_fresh, live_fresh, cog_fresh, clock_fresh = _setup_cog(tmp_path / "fresh")
+    alice = FakeMember(101, name="alice")
+    try:
+        async def run_fresh():
+            inter = _make_interaction(alice, bot=bot_fresh)
+            await cog_fresh.confess.callback(cog_fresh, inter, "Live immediately!", None)
+            assert len(live_fresh.sent) == 1
+            assert live_fresh.sent[0]["embed"].title == "Anonymous Confession (#3418)"
+            assert _all_replies(inter)[0]["ephemeral"] is True
+
+            inter_p = _make_interaction(alice, bot=bot_fresh)
+            await cog_fresh.submit_poll(inter_p, question="Immediate poll?", options=["Yes", "No"])
+            assert len(live_fresh.sent) == 2
+            clock_fresh[0] += POLL_DURATION_SECONDS + 5
+            assert await cog_fresh.process_due_polls() == [3419]
+            assert store_fresh.get_poll(3419).ended is True
+
+        asyncio.run(run_fresh())
+    finally:
+        store_fresh.close()
+
+    # 2. Existing DB with legacy enabled=0, redirected channel, legacy sticky in other channel,
+    #    preserved counter/entries/polls/votes/bans
+    legacy_dir = tmp_path / "legacy"
+    legacy_dir.mkdir()
+    legacy_db = legacy_dir / "confessions.sqlite3"
+    seed = ConfessionsStore(legacy_db)
+    other_channel_id = 555555555555555555
+    try:
+        seed.set_next_number(4100)
+        seed.save_entry(4098, "confession", MTS_GUILD_ID, other_channel_id, 77001, 101, content="old test entry")
+        seed.save_entry(4099, "poll", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 77002, 101, content="Due live poll?")
+        seed.create_poll(4099, "Due live poll?", ["A", "B"], 1_749_999_990.0, 77002, MTS_CONFESSIONS_CHANNEL_ID)
+        seed.record_vote(4099, 202, 0, voted_at=1_749_999_000.0)
+        seed.ban_user(MTS_GUILD_ID, 888, banned_by=1, reason="legacy ban")
+        seed.set_latest_sticky(77001, 4098)
+        with seed._conn:
+            seed._conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('enabled', '0')"
+            )
+            seed._conn.execute(
+                "INSERT OR REPLACE INTO meta (key, value) VALUES ('confessions_channel_id', ?)",
+                (str(other_channel_id),),
+            )
+    finally:
+        seed.close()
+
+    store = ConfessionsStore(legacy_db)
+    clock = [1_750_000_000.0]
+    guild = FakeGuild(MTS_GUILD_ID)
+    bot = FakeBot(guilds={MTS_GUILD_ID: guild})
+    live_channel = FakeTextChannel(
+        MTS_CONFESSIONS_CHANNEL_ID,
+        "confessions",
+        guild_id=MTS_GUILD_ID,
+        guild=guild,
+        bot_channels=bot.channels,
+    )
+    other_channel = FakeTextChannel(
+        other_channel_id,
+        "old-redirect",
+        guild_id=MTS_GUILD_ID,
+        guild=guild,
+        bot_channels=bot.channels,
+    )
+    other_sticky_msg = FakeMessage(77001, channel=other_channel, view=build_sticky_view(4098))
+    other_channel.messages[other_sticky_msg.id] = other_sticky_msg
+
+    live_poll_msg = FakeMessage(
+        77002,
+        channel=live_channel,
+        embed=build_poll_embed(4099, "Due live poll?", ["A", "B"], 1_749_999_990.0),
+    )
+    live_channel.messages[live_poll_msg.id] = live_poll_msg
+
+    bot.channels[live_channel.id] = live_channel
+    bot.channels[other_channel.id] = other_channel
+    guild.channels[live_channel.id] = live_channel
+    guild.channels[other_channel.id] = other_channel
+
+    cog = Confessions(
+        bot,
+        store=store,
+        now_fn=lambda: clock[0],
+        preview_request_path=legacy_dir / "confessions_preview_request.json",
+        preview_result_path=legacy_dir / "confessions_preview_result.json",
+    )
+    bot.cogs["Confessions"] = cog
+    try:
+        assert store.get_next_number() == 4100
+        assert store.get_entry(4098) is not None
+        assert store.get_poll(4099) is not None
+        assert store.get_poll_vote_counts(4099) == [1, 0]
+        assert store.is_banned(MTS_GUILD_ID, 888) is True
+
+        async def run_legacy():
+            # Normal confession posts to LIVE #confessions (#4100), never redirected channel,
+            # and legacy sticky pointer in another channel does not break posting or edit it
+            inter1 = _make_interaction(alice, bot=bot)
+            await cog.confess.callback(cog, inter1, "After legacy DB open", None)
+            assert len(live_channel.sent) == 1
+            assert other_channel.sent == []
+            assert other_sticky_msg.edits == []
+            assert live_channel.sent[0]["embed"].title == "Anonymous Confession (#4100)"
+            assert store.get_next_number() == 4101
+            assert store.get_latest_sticky() == (live_channel.sent[0]["message"].id, 4100)
+
+            # Normal poll also posts to LIVE #confessions (#4101)
+            inter2 = _make_interaction(alice, bot=bot)
+            await cog.submit_poll(inter2, question="Live poll?", options=["One", "Two"])
+            assert len(live_channel.sent) == 2
+            assert other_channel.sent == []
+            assert live_channel.sent[1]["embed"].title == "Anonymous Confession (#4101)"
+
+            # Due legacy poll in live #confessions finalizes unconditionally
+            ended = await cog.process_due_polls()
+            assert ended == [4099]
+            assert store.get_poll(4099).ended is True
+            assert len(live_poll_msg.edits) == 1
+
+            # Reply to an entry in another channel stays in its parent's thread
+            inter3 = _make_interaction(alice, bot=bot)
+            await cog.reply.callback(cog, inter3, 4098, "Reply stays on parent thread")
+            assert other_sticky_msg.thread is not None
+            assert len(other_sticky_msg.thread.sent) == 1
+
+        asyncio.run(run_legacy())
+    finally:
+        store.close()
 
 
 # ----------------------------------------------------------------------
@@ -626,7 +797,7 @@ def test_embed_builders_formatting_and_no_metadata():
 
 
 def test_text_image_only_and_text_plus_image_confessions(tmp_path):
-    store, bot, channel, cog, _clock = _setup_cog(tmp_path, enabled=True)
+    store, bot, channel, cog, _clock = _setup_cog(tmp_path)
     alice = FakeMember(101, name="alice")
     try:
         async def run():
@@ -707,7 +878,7 @@ def test_text_image_only_and_text_plus_image_confessions(tmp_path):
 
 def test_poll_creation_voting_vote_change_and_24h_expiry(tmp_path):
     clock = [1_750_000_000.0]
-    store, bot, channel, cog, _ = _setup_cog(tmp_path, now_ref=clock, enabled=True)
+    store, bot, channel, cog, _ = _setup_cog(tmp_path, now_ref=clock)
     alice = FakeMember(101)
     bob = FakeMember(102)
     carol = FakeMember(103)
@@ -865,7 +1036,7 @@ def test_poll_tie_and_zero_vote_styling():
 
 def test_sticky_rotation_strips_old_confession_and_preserves_poll_vote_buttons(tmp_path):
     clock = [1_750_000_000.0]
-    store, bot, channel, cog, _ = _setup_cog(tmp_path, now_ref=clock, enabled=True)
+    store, bot, channel, cog, _ = _setup_cog(tmp_path, now_ref=clock)
     alice = FakeMember(101)
     try:
         async def run():
@@ -917,7 +1088,7 @@ def test_sticky_rotation_strips_old_confession_and_preserves_poll_vote_buttons(t
 
 
 def test_reply_thread_creation_reuse_and_older_confessions(tmp_path):
-    store, bot, channel, cog, _ = _setup_cog(tmp_path, enabled=True)
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
     alice = FakeMember(101)
     bob = FakeMember(102)
     try:
@@ -1019,14 +1190,23 @@ def test_dynamic_items_restart_persistence_and_lifecycle(tmp_path):
             assert b_vote.option_index == 2
             assert b_vote.custom_id == "confess:poll:3419:2"
 
-            # cog_load registers dynamic items and Delete context menu
+            m_prev = PreviewButton.__discord_ui_compiled_template__.fullmatch("preview:poll:4:0")
+            assert m_prev is not None
+            b_prev = await PreviewButton.from_custom_id(dummy_inter, dummy_btn, m_prev)
+            assert isinstance(b_prev, PreviewButton)
+            assert b_prev.tag == "poll:4:0"
+            assert b_prev.custom_id == "preview:poll:4:0"
+
+            # cog_load registers dynamic items and Delete context menu, does NOT start preview watcher for FakeBot
             await cog.cog_load()
             assert set(bot.dynamic_items) == {
                 StickyConfessButton,
                 StickyPollButton,
                 ReplyButton,
                 PollVoteButton,
+                PreviewButton,
             }
+            assert cog.check_preview_request.is_running() is False
             cm = bot.tree.get_command("Delete", type=discord.AppCommandType.message)
             assert cm is not None
             assert cm.default_permissions == discord.Permissions(manage_messages=True)
@@ -1047,7 +1227,7 @@ def test_dynamic_items_restart_persistence_and_lifecycle(tmp_path):
 
 
 def test_mod_delete_context_menu_ban_and_unban(tmp_path):
-    store, bot, channel, cog, _ = _setup_cog(tmp_path, enabled=True)
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
     alice = FakeMember(101, name="secret_alice", display_name="SecretAlice")
     bob = FakeMember(102, name="bob", display_name="Bob")
     mod = FakeMember(999, name="mod", display_name="Mod", manage_messages=True)
@@ -1147,7 +1327,7 @@ def test_mod_delete_context_menu_ban_and_unban(tmp_path):
 
 
 def test_non_mts_guild_and_dm_rejection(tmp_path):
-    store, bot, channel, cog, _ = _setup_cog(tmp_path, enabled=True)
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
     alice = FakeMember(101, manage_messages=True)
     try:
         async def run():
@@ -1190,6 +1370,7 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
                 (cog.confessadmin_status, ()),
                 (cog.confessadmin_set_counter, ("4000",)),
                 (cog.confessadmin_sync_counter, ()),
+                (cog.confessadmin_preview, ()),
             ):
                 ctx = _make_ctx(bot, cog, owner=False, command=cmd)
                 await cmd.callback(cog, ctx, *args)
@@ -1201,7 +1382,7 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
             await cog.cog_command_error(err_ctx, commands.NotOwner("not owner"))
             assert err_ctx.reply.await_count == 0
 
-            # Owner: !confessadmin (default status)
+            # Owner: !confessadmin (default status) — no enabled/test-mode fields
             ctx_root = _make_ctx(bot, cog, owner=True, command=cog.confessadmin)
             await cog.confessadmin.callback(cog, ctx_root)
             status_msg = ctx_root.reply.await_args.args[0]
@@ -1209,7 +1390,28 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
             assert str(MTS_CONFESSIONS_CHANNEL_ID) in status_msg
             assert "Active polls" in status_msg
             assert "Banned users" in status_msg
+            assert "DISABLED" not in status_msg
+            assert "ENABLED" not in status_msg
+            assert "test mode" not in status_msg.lower()
             assert _mentions_none(ctx_root.reply.await_args.kwargs["allowed_mentions"])
+
+            # Owner: unknown subcommand prints updated usage (no enable/disable/channel)
+            ctx_unknown = _make_ctx(
+                bot,
+                cog,
+                owner=True,
+                command=cog.confessadmin,
+                subcommand_passed="enable",
+            )
+            await cog.confessadmin.callback(cog, ctx_unknown, rest="enable")
+            usage_msg = ctx_unknown.reply.await_args.args[0]
+            assert usage_msg == CONFESSADMIN_USAGE
+            assert "preview" in usage_msg
+            assert "set-counter" in usage_msg
+            assert "sync-counter" in usage_msg
+            assert "!confessadmin enable" not in usage_msg
+            assert "!confessadmin disable" not in usage_msg
+            assert "!confessadmin channel" not in usage_msg
 
             # Owner: !confessadmin set-counter 4200
             ctx_set = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_set_counter)
@@ -1253,235 +1455,13 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# Cutover gate, owner test mode, and poll expiry gating
+# Manual !confessadmin sync-counter (Components V2, threads, author filter)
 # ----------------------------------------------------------------------
 
 
-def test_cutover_gate_off_by_default_blocks_everyone_on_live_channel(tmp_path):
-    clock = [1_750_000_000.0]
-    store, bot, live_channel, cog, _ = _setup_cog(tmp_path, now_ref=clock, enabled=False)
-    # Also confirm missing meta key defaults to OFF
-    with store._conn:
-        store._conn.execute("DELETE FROM meta WHERE key = 'enabled'")
-    assert store.is_enabled() is False
-    assert store.get_status_summary(MTS_GUILD_ID)["enabled"] is False
-
-    # Seed a tracked confession + due poll in live #confessions to confirm NOTHING is touched while OFF
-    live_msg = FakeMessage(20001, channel=live_channel, embed=build_confession_embed(3418, "existing"))
-    live_channel.messages[live_msg.id] = live_msg
-    store.save_entry(3418, "confession", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, live_msg.id, 101, content="existing")
-
-    live_poll_msg = FakeMessage(20002, channel=live_channel, embed=build_poll_embed(3419, "Q?", ["A", "B"], clock[0] - 10))
-    live_channel.messages[live_poll_msg.id] = live_poll_msg
-    store.save_entry(3419, "poll", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, live_poll_msg.id, 101, content="Q?")
-    store.create_poll(3419, "Q?", ["A", "B"], clock[0] - 10, live_poll_msg.id, MTS_CONFESSIONS_CHANNEL_ID)
-
-    member = FakeMember(101, name="member", manage_messages=True)
-    owner = FakeMember(1, name="Nick", manage_messages=True)
-    try:
-        async def run():
-            for is_owner, actor in ((False, member), (True, owner)):
-                bot.is_owner = AsyncMock(return_value=is_owner)
-
-                # Modals that were opened earlier before disabling
-                conf_modal = ConfessionModal(cog)
-                conf_modal.confession_label.component._value = "sneaky modal confession"
-                poll_modal = PollModal(cog)
-                poll_modal.question._value = "sneaky poll?"
-                poll_modal.options_input._value = "A\nB"
-                reply_modal = ReplyModal(cog, default_target=3418)
-                reply_modal.target_input._value = "3418"
-                reply_modal.reply_text._value = "sneaky reply"
-
-                calls = (
-                    lambda inter: cog.confess.callback(cog, inter, "hello", None),
-                    lambda inter: cog.confess.callback(cog, inter, None, None),
-                    lambda inter: cog.poll.callback(cog, inter),
-                    lambda inter: cog.reply.callback(cog, inter, 3418, "reply text"),
-                    lambda inter: cog.confess_delete.callback(cog, inter, 3418),
-                    lambda inter: cog.confess_ban.callback(cog, inter, 3418, None, "reason"),
-                    lambda inter: cog.confess_unban.callback(cog, inter, 3418, None),
-                    lambda inter: cog.delete_confession_context_menu(inter, live_msg),
-                    lambda inter: cog.handle_sticky_confess_button(inter),
-                    lambda inter: cog.handle_sticky_poll_button(inter),
-                    lambda inter: cog.handle_reply_button(inter, 3418),
-                    lambda inter: cog.handle_poll_vote(inter, 3419, 0),
-                    lambda inter: conf_modal.on_submit(inter),
-                    lambda inter: poll_modal.on_submit(inter),
-                    lambda inter: reply_modal.on_submit(inter),
-                )
-                for call in calls:
-                    inter = _make_interaction(actor, bot=bot)
-                    await call(inter)
-                    replies = _all_replies(inter)
-                    assert len(replies) == 1
-                    assert replies[0]["ephemeral"] is True
-                    assert replies[0]["content"] == GATE_BLOCKED_MESSAGE
-                    assert inter.response.modals == []
-
-            # Nothing posted, edited, deleted, voted, banned, or thread-created
-            assert live_channel.sent == []
-            assert live_msg.deleted is False
-            assert live_msg.create_thread_calls == []
-            assert live_poll_msg.edits == []
-            assert store.get_poll_vote_counts(3419) == [0, 0]
-            assert store.is_banned(MTS_GUILD_ID, 101) is False
-
-            # Poll expiry loop does NOT touch live #confessions while OFF
-            assert await cog.process_due_polls() == []
-            assert live_poll_msg.edits == []
-            assert store.get_poll(3419).ended is False
-
-        asyncio.run(run())
-    finally:
-        store.close()
-
-
-def test_owner_test_mode_channel_override_reset_and_poll_expiry_scoping(tmp_path):
-    clock = [1_750_000_000.0]
-    store, bot, live_channel, cog, _ = _setup_cog(tmp_path, now_ref=clock, enabled=False)
+def test_manual_sync_counter_components_v2_threads_author_filter_and_bounded_archived(tmp_path):
+    store, bot, live_channel, cog, _ = _setup_cog(tmp_path)
     guild = bot.get_guild(MTS_GUILD_ID)
-    test_channel_id = 555555555555555555
-    test_channel = FakeTextChannel(
-        test_channel_id,
-        "confessions-test",
-        guild_id=MTS_GUILD_ID,
-        guild=guild,
-        bot_channels=bot.channels,
-    )
-    bot.channels[test_channel_id] = test_channel
-    guild.channels[test_channel_id] = test_channel
-
-    voice_channel = FakeTextChannel(
-        666666666666666666,
-        "voice",
-        guild_id=MTS_GUILD_ID,
-        guild=guild,
-        channel_type=discord.ChannelType.voice,
-    )
-    bot.channels[voice_channel.id] = voice_channel
-
-    other_guild_channel = FakeTextChannel(
-        777777777777777777,
-        "other-server",
-        guild_id=999999999999999999,
-    )
-    bot.channels[other_guild_channel.id] = other_guild_channel
-
-    owner = FakeMember(1, name="Nick", manage_messages=True)
-    member = FakeMember(101, name="alice", manage_messages=True)
-
-    # Seed a sticky message in live #confessions and a due poll in live #confessions
-    live_sticky = FakeMessage(80001, channel=live_channel, view=build_sticky_view(3400))
-    live_channel.messages[live_sticky.id] = live_sticky
-    store.save_entry(3400, "confession", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, live_sticky.id, 101, content="live")
-    store.set_latest_sticky(live_sticky.id, 3400)
-
-    live_due_poll_msg = FakeMessage(80002, channel=live_channel, embed=build_poll_embed(3401, "Live Q?", ["A", "B"], clock[0] - 5))
-    live_channel.messages[live_due_poll_msg.id] = live_due_poll_msg
-    store.save_entry(3401, "poll", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, live_due_poll_msg.id, 101, content="Live Q?")
-    store.create_poll(3401, "Live Q?", ["A", "B"], clock[0] - 5, live_due_poll_msg.id, MTS_CONFESSIONS_CHANNEL_ID)
-
-    try:
-        async def run():
-            # Invalid channel overrides are rejected and do not mutate config
-            for bad_arg in ("not-a-channel", "12345", str(voice_channel.id), str(other_guild_channel.id)):
-                ctx_bad = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_channel)
-                await cog.confessadmin_channel.callback(cog, ctx_bad, bad_arg)
-                assert store.get_confessions_channel_id() == MTS_CONFESSIONS_CHANNEL_ID
-                assert store.get_latest_sticky() == (live_sticky.id, 3400)
-
-            # Point configured channel at test channel using <#mention> syntax -> clears sticky!
-            ctx_ch = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_channel)
-            await cog.confessadmin_channel.callback(cog, ctx_ch, f"<#{test_channel_id}>")
-            assert store.get_confessions_channel_id() == test_channel_id
-            assert store.get_latest_sticky() == (None, None)
-            assert "owner test mode" in ctx_ch.reply.await_args.args[0].lower()
-
-            # !confessadmin status shows DISABLED + Owner test mode ACTIVE + test channel
-            ctx_st = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_status)
-            await cog.confessadmin_status.callback(cog, ctx_st)
-            st_text = ctx_st.reply.await_args.args[0]
-            assert "DISABLED" in st_text
-            assert "ACTIVE" in st_text
-            assert str(test_channel_id) in st_text
-
-            # Non-owner is STILL blocked in owner test mode
-            bot.is_owner = AsyncMock(side_effect=lambda u: getattr(u, "id", None) == owner.id)
-            inter_member = _make_interaction(member, bot=bot)
-            await cog.confess.callback(cog, inter_member, "member blocked", None)
-            assert _all_replies(inter_member)[0]["content"] == GATE_BLOCKED_MESSAGE
-            assert _all_replies(inter_member)[0]["ephemeral"] is True
-            assert test_channel.sent == []
-
-            inter_member_mod = _make_interaction(member, bot=bot)
-            await cog.confess_delete.callback(cog, inter_member_mod, 3400)
-            assert _all_replies(inter_member_mod)[0]["content"] == GATE_BLOCKED_MESSAGE
-
-            # Owner CAN post confession, poll, reply, and delete in test channel
-            inter_o1 = _make_interaction(owner, bot=bot)
-            await cog.confess.callback(cog, inter_o1, "owner test confession", None)
-            assert len(test_channel.sent) == 1
-            assert live_channel.sent == []
-            assert live_sticky.edits == []  # Previous channel's sticky was never edited!
-            assert test_channel.sent[0]["embed"].title == "Anonymous Confession (#3418)"
-
-            # Even if stale sticky somehow pointed at live #confessions, _strip_previous_sticky refuses to edit it
-            store.set_latest_sticky(live_sticky.id, 3400)
-            inter_o2 = _make_interaction(owner, bot=bot)
-            await cog.submit_poll(inter_o2, question="Test poll?", options=["Yes", "No"])
-            assert len(test_channel.sent) == 2
-            assert live_sticky.edits == []
-
-            # Advance clock so test poll #3419 is due; process_due_polls finalizes test poll ONLY, skipping live #3401!
-            clock[0] += POLL_DURATION_SECONDS + 5
-            ended = await cog.process_due_polls()
-            assert ended == [3419]
-            assert store.get_poll(3419).ended is True
-            assert store.get_poll(3401).ended is False
-            assert live_due_poll_msg.edits == []
-
-            # Owner can use mod delete in test mode
-            inter_del = _make_interaction(owner, bot=bot)
-            await cog.confess_delete.callback(cog, inter_del, 3418)
-            assert store.get_entry(3418).is_deleted is True
-
-            # !confessadmin channel reset resets to live #confessions and clears sticky
-            ctx_reset = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_channel)
-            await cog.confessadmin_channel.callback(cog, ctx_reset, "reset")
-            assert store.get_confessions_channel_id() == MTS_CONFESSIONS_CHANNEL_ID
-            assert store.get_latest_sticky() == (None, None)
-
-            # Back on live channel while OFF -> owner is now blocked again
-            inter_o_blocked = _make_interaction(owner, bot=bot)
-            await cog.confess.callback(cog, inter_o_blocked, "should be blocked", None)
-            assert _all_replies(inter_o_blocked)[0]["content"] == GATE_BLOCKED_MESSAGE
-            assert live_channel.sent == []
-
-        asyncio.run(run())
-    finally:
-        store.close()
-
-
-# ----------------------------------------------------------------------
-# !confessadmin enable, disable, Components V2, thread scan, author filter
-# ----------------------------------------------------------------------
-
-
-def test_enable_syncs_live_components_v2_threads_author_filter_and_never_moves_backwards(tmp_path):
-    store, bot, live_channel, cog, _ = _setup_cog(tmp_path, enabled=False)
-    guild = bot.get_guild(MTS_GUILD_ID)
-    test_channel_id = 555555555555555555
-    test_channel = FakeTextChannel(
-        test_channel_id,
-        "confessions-test",
-        guild_id=MTS_GUILD_ID,
-        guild=guild,
-        bot_channels=bot.channels,
-    )
-    bot.channels[test_channel_id] = test_channel
-    guild.channels[test_channel_id] = test_channel
-
     old_bot = SimpleNamespace(id=OLD_CONFESSIONS_BOT_ID)
     pooper_bot = SimpleNamespace(id=POOPER_APP_ID)
     random_member = SimpleNamespace(id=987654321)
@@ -1566,38 +1546,29 @@ def test_enable_syncs_live_components_v2_threads_author_filter_and_never_moves_b
 
     try:
         async def run():
-            # Point configured channel to test_channel to verify `enable` STILL scans LIVE #confessions
-            store.set_confessions_channel_id(test_channel_id)
-            test_channel.history_messages = [
-                FakeMessage(501, author=pooper_bot, embed=build_confession_embed(100, "test only")),
-            ]
+            # Startup (cog_load) NEVER automatically scans channel history
+            await cog.cog_load()
+            assert store.get_next_number() == DEFAULT_NEXT_NUMBER
+            await cog.cog_unload()
 
-            ctx_en = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_enable)
-            await cog.confessadmin_enable.callback(cog, ctx_en)
-            assert store.is_enabled() is True
+            # Manual !confessadmin sync-counter scans Components V2 + threads + filters authors
+            ctx_sync = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_sync_counter)
+            await cog.confessadmin_sync_counter.callback(cog, ctx_sync)
             assert store.get_next_number() == 3621  # 3620 + 1; 999999 & 7777 ignored!
-            reply_text = ctx_en.reply.await_args.args[0]
+            reply_text = ctx_sync.reply.await_args.args[0]
             assert "#3620" in reply_text
             assert "#3621" in reply_text
-            assert "ENABLED" in reply_text
-
-            # !confessadmin disable turns it back OFF
-            ctx_dis = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_disable)
-            await cog.confessadmin_disable.callback(cog, ctx_dis)
-            assert store.is_enabled() is False
-            assert "DISABLED" in ctx_dis.reply.await_args.args[0]
+            assert str(MTS_CONFESSIONS_CHANNEL_ID) in reply_text
 
             # Never moves backwards below current next_number or highest stored entry + 1
-            store.save_entry(3700, "confession", MTS_GUILD_ID, test_channel_id, 60001, 1, content="test post")
-            store.set_next_number(3650)  # intentionally lower than highest entry + 1
-            ctx_en2 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_enable)
-            await cog.confessadmin_enable.callback(cog, ctx_en2)
-            assert store.is_enabled() is True
-            assert store.get_next_number() == 3701  # max(3621, 3650, 3701) = 3701
+            store.save_entry(3700, "confession", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 60001, 1, content="live post")
+            store.set_next_number(3650)
+            ctx_sync2 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_sync_counter)
+            await cog.confessadmin_sync_counter.callback(cog, ctx_sync2)
+            assert store.get_next_number() == 3701
 
-            # sync-counter also parses Components V2 + ignores member spoofs + reports scanned channel
-            store.set_confessions_channel_id(test_channel_id)
-            test_channel.history_messages = [
+            # Dict-shaped Components V2 also parsed
+            live_channel.history_messages = [
                 FakeMessage(
                     601,
                     author=old_bot,
@@ -1605,69 +1576,16 @@ def test_enable_syncs_live_components_v2_threads_author_filter_and_never_moves_b
                 ),
                 FakeMessage(602, author=random_member, content="Anonymous Reply (#999999)"),
             ]
-            ctx_sync = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_sync_counter)
-            await cog.confessadmin_sync_counter.callback(cog, ctx_sync)
+            ctx_sync3 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_sync_counter)
+            await cog.confessadmin_sync_counter.callback(cog, ctx_sync3)
             assert store.get_next_number() == 3801
-            assert str(test_channel_id) in ctx_sync.reply.await_args.args[0]
 
-        asyncio.run(run())
-    finally:
-        store.close()
-
-
-def test_enable_stays_off_on_scan_failures_and_archived_threads_are_bounded(tmp_path):
-    store, bot, live_channel, cog, _ = _setup_cog(tmp_path, enabled=False)
-    guild = bot.get_guild(MTS_GUILD_ID)
-    old_bot = SimpleNamespace(id=OLD_CONFESSIONS_BOT_ID)
-    try:
-        async def run():
-            # 1. No numbers found -> stays OFF
-            live_channel.history_messages = [
-                FakeMessage(1, author=SimpleNamespace(id=123), content="Anonymous Confession (#999999)"),
-            ]
-            ctx1 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_enable)
-            await cog.confessadmin_enable.callback(cog, ctx1)
-            assert store.is_enabled() is False
-            assert "DISABLED" in ctx1.reply.await_args.args[0]
-
-            # 2. History scan raises -> stays OFF
-            live_channel.history_error = RuntimeError("discord 500")
-            ctx2 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_enable)
-            await cog.confessadmin_enable.callback(cog, ctx2)
-            assert store.is_enabled() is False
-            assert "discord 500" in ctx2.reply.await_args.args[0]
-            live_channel.history_error = None
-
-            # 3. Active thread listing fails -> stays OFF
-            live_channel.history_messages = [
-                FakeMessage(2, author=old_bot, embed=build_confession_embed(3500, "ok")),
-            ]
-            guild.active_threads_error = RuntimeError("thread list denied")
-            ctx3 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_enable)
-            await cog.confessadmin_enable.callback(cog, ctx3)
-            assert store.is_enabled() is False
-            assert "thread list denied" in ctx3.reply.await_args.args[0]
-            guild.active_threads_error = None
-
-            # 4. Archived thread listing fails -> stays OFF
-            live_channel.archived_threads_error = RuntimeError("archived threads denied")
-            ctx4 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_enable)
-            await cog.confessadmin_enable.callback(cog, ctx4)
-            assert store.is_enabled() is False
-            assert "archived threads denied" in ctx4.reply.await_args.args[0]
-            live_channel.archived_threads_error = None
-
-            # 5. Live channel inaccessible -> stays OFF
-            bot.channels.pop(MTS_CONFESSIONS_CHANNEL_ID)
-            guild.channels.pop(MTS_CONFESSIONS_CHANNEL_ID)
-            ctx5 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_enable)
-            await cog.confessadmin_enable.callback(cog, ctx5)
-            assert store.is_enabled() is False
-            assert "DISABLED" in ctx5.reply.await_args.args[0]
-
-            # Restore channel and verify archived thread listing is bounded to SYNC_ARCHIVED_THREADS_LIMIT (50)
-            bot.channels[MTS_CONFESSIONS_CHANNEL_ID] = live_channel
-            guild.channels[MTS_CONFESSIONS_CHANNEL_ID] = live_channel
+            # Archived thread listing is bounded to SYNC_ARCHIVED_THREADS_LIMIT (50)
+            store.set_next_number(3418)
+            with store._conn:
+                store._conn.execute("DELETE FROM entries")
+            live_channel.history_messages = []
+            guild.active_thread_list = []
             archived_threads = []
             for idx in range(65):
                 archived_threads.append(
@@ -1686,14 +1604,341 @@ def test_enable_stays_off_on_scan_failures_and_archived_threads_are_bounded(tmp_
                     )
                 )
             live_channel.archived_thread_list = archived_threads
-            ctx6 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_enable)
-            await cog.confessadmin_enable.callback(cog, ctx6)
-            assert store.is_enabled() is True
+            ctx_sync4 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_sync_counter)
+            await cog.confessadmin_sync_counter.callback(cog, ctx_sync4)
             assert live_channel.archived_threads_limit_seen[-1] == SYNC_ARCHIVED_THREADS_LIMIT
-            # Threads 0..49 scanned (max = 3501 + 49 = 3550), threads 50..64 NOT scanned
             assert sum(t.history_calls for t in archived_threads[:50]) == 50
             assert sum(t.history_calls for t in archived_threads[50:]) == 0
             assert store.get_next_number() == 3551
+
+            # History error is reported cleanly without changing counter
+            live_channel.history_error = RuntimeError("discord 500")
+            ctx_err = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_sync_counter)
+            await cog.confessadmin_sync_counter.callback(cog, ctx_err)
+            assert "discord 500" in ctx_err.reply.await_args.args[0]
+            assert store.get_next_number() == 3551
+            live_channel.history_error = None
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+# ----------------------------------------------------------------------
+# Isolated preview (!confessadmin preview & local request file trigger)
+# ----------------------------------------------------------------------
+
+
+def test_preview_command_owner_only_posts_samples_to_test_channel_and_isolates_store(tmp_path):
+    clock = [1_750_000_000.0]
+    store, bot, live_channel, cog, _ = _setup_cog(
+        tmp_path,
+        now_ref=clock,
+        with_preview_channel=True,
+    )
+    preview_channel = bot.channels[PREVIEW_CHANNEL_ID]
+    alice = FakeMember(101, name="alice")
+    try:
+        # Seed live store with an existing counter & sticky to prove preview NEVER touches them
+        store.set_next_number(3900)
+        store.set_latest_sticky(88888, 3899)
+
+        async def run():
+            # Non-owner receives no response and nothing is posted
+            ctx_non_owner = _make_ctx(bot, cog, owner=False, command=cog.confessadmin_preview)
+            await cog.confessadmin_preview.callback(cog, ctx_non_owner)
+            assert ctx_non_owner.reply.await_count == 0
+            assert preview_channel.sent == []
+            assert live_channel.sent == []
+
+            # Owner runs !confessadmin preview
+            ctx_owner = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_preview)
+            await cog.confessadmin_preview.callback(cog, ctx_owner)
+
+            # Live #confessions is completely untouched
+            assert live_channel.sent == []
+
+            # Live store is completely untouched
+            assert store.get_next_number() == 3900
+            assert store.get_latest_sticky() == (88888, 3899)
+            assert store.get_highest_entry_number() is None
+            assert store.list_active_polls() == []
+
+            # Exactly 4 channel posts in Pooperscooper Support test channel:
+            # text confession (#1), image-only confession (#2), active poll (#4), ended poll (#5)
+            assert len(preview_channel.sent) == 4
+            p_text, p_img, p_active, p_ended = preview_channel.sent
+
+            # All posts marked as preview & use AllowedMentions.none()
+            for post in preview_channel.sent:
+                assert "[PREVIEW]" in post["content"]
+                assert _mentions_none(post["allowed_mentions"])
+
+            # 1. Text confession (#1) with sticky stripped after rotation
+            assert p_text["embed"].title == "Anonymous Confession (#1)"
+            assert p_text["embed"].description is not None
+            assert p_text["message"].view is None
+
+            # 2. Reply thread on #1 with auto_archive_duration=4320 and anonymous reply (#3)
+            assert p_text["message"].create_thread_calls == [
+                {
+                    "name": "Confession Replies (#1)",
+                    "auto_archive_duration": THREAD_AUTO_ARCHIVE_MINUTES,
+                }
+            ]
+            thread = p_text["message"].thread
+            assert thread is not None
+            assert len(thread.sent) == 1
+            p_reply = thread.sent[0]
+            assert "[PREVIEW]" in p_reply["content"]
+            assert p_reply["embed"].title == "Anonymous Reply (#3)"
+            assert _mentions_none(p_reply["allowed_mentions"])
+
+            # 3. Image-only confession (#2): valid PNG passed through strip_image_metadata, description=None, sticky stripped
+            assert p_img["embed"].title == "Anonymous Confession (#2)"
+            assert p_img["embed"].description is None
+            assert p_img["embed"].image.url == "attachment://preview_confession_2.png"
+            uploaded_file = p_img["file"]
+            assert isinstance(uploaded_file, discord.File)
+            assert uploaded_file.filename == "preview_confession_2.png"
+            uploaded_file.fp.seek(0)
+            png_bytes = uploaded_file.fp.read()
+            assert b"preview-metadata-to-strip" not in png_bytes
+            with Image.open(BytesIO(png_bytes)) as im:
+                assert im.format == "PNG"
+                assert "Comment" not in im.info
+            assert p_img["message"].view is None
+
+            # 4. Active poll (#4): sticky stripped, active poll vote buttons preserved
+            assert p_active["embed"].title == "Anonymous Confession (#4)"
+            assert "**Ends**" in p_active["embed"].description
+            active_btns = list(p_active["message"].view.children)
+            assert len(active_btns) == 3
+            assert all(isinstance(b, PreviewButton) and not b.item.disabled for b in active_btns)
+
+            # 5. Ended poll (#5): vote counts, green winner, keeps newest preview sticky buttons
+            assert p_ended["embed"].title == "Anonymous Confession (#5)"
+            assert "**Ended**" in p_ended["embed"].description
+            assert "5 votes" in p_ended["embed"].description
+            ended_btns = list(p_ended["message"].view.children)
+            assert len(ended_btns) == 6  # 3 ended poll buttons + 3 sticky preview buttons
+            poll_row = [b for b in ended_btns if b.row == 0]
+            sticky_row = [b for b in ended_btns if b.row == 1]
+            assert len(poll_row) == 3
+            assert len(sticky_row) == 3
+            assert all(b.item.disabled for b in poll_row)
+            assert poll_row[0].item.style == discord.ButtonStyle.success
+            assert poll_row[0].item.label == "Cats (5)"
+
+            # Preview buttons NEVER use live custom_ids and NEVER match live DynamicItem templates
+            live_templates = (
+                StickyConfessButton.__discord_ui_compiled_template__,
+                StickyPollButton.__discord_ui_compiled_template__,
+                ReplyButton.__discord_ui_compiled_template__,
+                PollVoteButton.__discord_ui_compiled_template__,
+            )
+            all_preview_buttons = [
+                *active_btns,
+                *ended_btns,
+                *list(p_reply["message"].view.children),
+            ]
+            for btn in all_preview_buttons:
+                assert isinstance(btn, PreviewButton)
+                cid = btn.custom_id
+                assert not cid.startswith("confess:")
+                assert "confess:" not in cid
+                for tmpl in live_templates:
+                    assert tmpl.fullmatch(cid) is None
+
+            # Clicking any preview button only replies privately that it is a preview,
+            # and never opens modals or modifies live store or posts to live channel
+            for btn in (sticky_row[0], sticky_row[1], sticky_row[2], active_btns[0]):
+                inter = _make_interaction(alice, bot=bot)
+                await btn.callback(inter)
+                replies = _all_replies(inter)
+                assert len(replies) == 1
+                assert replies[0]["ephemeral"] is True
+                assert replies[0]["content"] == PREVIEW_BUTTON_MESSAGE
+                assert inter.response.modals == []
+            assert live_channel.sent == []
+            assert store.get_next_number() == 3900
+
+            # Reply reports message IDs, thread ID, and Discord links
+            reply_text = ctx_owner.reply.await_args.args[0]
+            assert str(PREVIEW_CHANNEL_ID) in reply_text
+            assert str(p_text["message"].id) in reply_text
+            assert str(p_img["message"].id) in reply_text
+            assert str(p_active["message"].id) in reply_text
+            assert str(p_ended["message"].id) in reply_text
+            assert str(thread.id) in reply_text
+            assert f"https://discord.com/channels/{PREVIEW_GUILD_ID}/{PREVIEW_CHANNEL_ID}/" in reply_text
+
+            # Concurrent previews are serialized with _preview_lock
+            orig_send = preview_channel.send
+            in_flight = 0
+            max_in_flight = 0
+
+            async def tracked_send(*args, **kwargs):
+                nonlocal in_flight, max_in_flight
+                in_flight += 1
+                max_in_flight = max(max_in_flight, in_flight)
+                await asyncio.sleep(0.01)
+                try:
+                    return await orig_send(*args, **kwargs)
+                finally:
+                    in_flight -= 1
+
+            preview_channel.send = tracked_send
+            try:
+                r1, r2 = await asyncio.gather(cog.run_preview(), cog.run_preview())
+                assert r1["ok"] is True and r2["ok"] is True
+                assert max_in_flight == 1
+            finally:
+                preview_channel.send = orig_send
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_preview_refuses_wrong_destination_and_live_channel(tmp_path):
+    store, bot, live_channel, cog, _ = _setup_cog(tmp_path, with_preview_channel=False)
+    try:
+        async def run():
+            # 1. Preview channel missing
+            res_missing = await cog.run_preview()
+            assert res_missing["ok"] is False
+            assert res_missing["error"]
+            assert live_channel.sent == []
+
+            # 2. Preview channel resolves to live #confessions -> REFUSED
+            bot.channels[PREVIEW_CHANNEL_ID] = live_channel
+            res_live = await cog.run_preview()
+            assert res_live["ok"] is False
+            assert "live #confessions" in res_live["error"].lower()
+            assert live_channel.sent == []
+
+            # 3. Channel has PREVIEW_CHANNEL_ID but belongs to wrong guild (MTS guild) -> REFUSED
+            wrong_guild_ch = FakeTextChannel(
+                PREVIEW_CHANNEL_ID,
+                "wrong-guild",
+                guild_id=MTS_GUILD_ID,
+            )
+            bot.channels[PREVIEW_CHANNEL_ID] = wrong_guild_ch
+            res_wrong_guild = await cog.run_preview()
+            assert res_wrong_guild["ok"] is False
+            assert "guild" in res_wrong_guild["error"].lower()
+            assert wrong_guild_ch.sent == []
+
+            # 4. Channel has PREVIEW_CHANNEL_ID and PREVIEW_GUILD_ID but is a voice channel -> REFUSED
+            voice_ch = FakeTextChannel(
+                PREVIEW_CHANNEL_ID,
+                "voice",
+                guild_id=PREVIEW_GUILD_ID,
+                channel_type=discord.ChannelType.voice,
+            )
+            bot.channels[PREVIEW_CHANNEL_ID] = voice_ch
+            res_voice = await cog.run_preview()
+            assert res_voice["ok"] is False
+            assert "text channel" in res_voice["error"].lower()
+            assert voice_ch.sent == []
+
+            # 5. !confessadmin preview reports refusal cleanly
+            ctx = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_preview)
+            await cog.confessadmin_preview.callback(cog, ctx)
+            assert "preview failed" in ctx.reply.await_args.args[0].lower()
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_preview_local_request_file_triggers_once_rejects_stale_and_stops_on_unload(tmp_path):
+    clock = [1_750_000_000.0]
+    store, bot, live_channel, cog, _ = _setup_cog(
+        tmp_path,
+        now_ref=clock,
+        with_preview_channel=True,
+        enable_preview_watcher=True,
+    )
+    preview_channel = bot.channels[PREVIEW_CHANNEL_ID]
+    req_path = tmp_path / "confessions_preview_request.json"
+    res_path = tmp_path / "confessions_preview_result.json"
+
+    try:
+        async def run():
+            # 1. No request file -> no-op, no result file written, nothing posted
+            assert await cog.process_preview_request() is None
+            assert not res_path.exists()
+            assert preview_channel.sent == []
+
+            # 2. Fresh request file -> claimed/removed before running, runs ONCE, writes result JSON
+            req_path.write_text(
+                json.dumps({"action": "preview", "created_at": clock[0] - 15}),
+                encoding="utf-8",
+            )
+            orig_send = preview_channel.send
+            file_existed_during_send: list[bool] = []
+
+            async def spy_send(*args, **kwargs):
+                file_existed_during_send.append(req_path.exists())
+                return await orig_send(*args, **kwargs)
+
+            preview_channel.send = spy_send
+            try:
+                result = await cog.process_preview_request()
+            finally:
+                preview_channel.send = orig_send
+
+            assert result is not None and result["ok"] is True
+            assert not req_path.exists()
+            assert file_existed_during_send == [False, False, False, False]
+            assert len(preview_channel.sent) == 4
+            assert live_channel.sent == []
+
+            saved = json.loads(res_path.read_text(encoding="utf-8"))
+            assert saved["ok"] is True
+            assert saved["error"] is None
+            assert saved["thread_id"] is not None
+            assert set(saved["message_ids"].keys()) == {
+                "text_confession",
+                "image_confession",
+                "reply",
+                "active_poll",
+                "ended_poll",
+            }
+
+            # Subsequent check does NOT re-trigger
+            assert await cog.process_preview_request() is None
+            assert len(preview_channel.sent) == 4
+
+            # 3. Stale request (> 10 minutes old) -> removed, NOT posted, result says stale
+            req_path.write_text(
+                json.dumps(
+                    {
+                        "action": "preview",
+                        "created_at": clock[0] - (PREVIEW_REQUEST_MAX_AGE_SECONDS + 5),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stale_res = await cog.process_preview_request()
+            assert stale_res is not None and stale_res["ok"] is False
+            assert "stale" in stale_res["error"].lower()
+            assert not req_path.exists()
+            assert len(preview_channel.sent) == 4  # nothing new posted!
+            saved_stale = json.loads(res_path.read_text(encoding="utf-8"))
+            assert saved_stale["ok"] is False
+            assert "stale" in saved_stale["error"].lower()
+
+            # 4. Watcher loop starts on cog_load when enabled and stops on cog_unload,
+            #    and never runs preview automatically on startup
+            await cog.cog_load()
+            assert cog.check_preview_request.is_running() is True
+            assert len(preview_channel.sent) == 4
+            await cog.cog_unload()
+            await asyncio.sleep(0)
+            assert cog.check_preview_request.is_running() is False
 
         asyncio.run(run())
     finally:
@@ -1706,7 +1951,7 @@ def test_enable_stays_off_on_scan_failures_and_archived_threads_are_bounded(tmp_
 
 
 def test_confession_modal_uses_label_components_and_min_values_zero(tmp_path):
-    store, bot, channel, cog, _ = _setup_cog(tmp_path, enabled=True)
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
     alice = FakeMember(101, name="alice")
     try:
         modal = ConfessionModal(cog)
@@ -1848,7 +2093,7 @@ def test_strip_image_metadata_jpeg_png_webp_gif_and_animated_passthrough(tmp_pat
     assert strip_image_metadata(corrupt, ".jpg") == corrupt
 
     # 8. End-to-end via /confess attachment upload: animated GIF byte-identical & renamed, JPEG stripped
-    store, bot, channel, cog, _ = _setup_cog(tmp_path, enabled=True)
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
     alice = FakeMember(101, name="alice")
     try:
         async def run():
@@ -1881,7 +2126,7 @@ def test_strip_image_metadata_jpeg_png_webp_gif_and_animated_passthrough(tmp_pat
 
 
 def test_confirmations_are_ephemeral_posts_via_channel_send_and_logs_clean(tmp_path, caplog):
-    store, bot, channel, cog, _ = _setup_cog(tmp_path, enabled=True)
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
     secret_user = FakeMember(42424242, name="super_secret_submitter", display_name="SuperSecret")
     secret_text = "ultra-confidential-confession-payload"
     try:
