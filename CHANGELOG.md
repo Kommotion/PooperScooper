@@ -4,6 +4,14 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.11.1 — 2026-12-29
+
+**PooperScooper v2.11.1 🐶💩**
+
+### Changes
+- /predict now posts a teaser in #general the first time someone locks in a prediction, naming them and showing how many have joined without revealing the prediction.
+- PooperScooper's status now says "Learning the Slytherin ropes with Malfoid 🐍".
+
 ## v2.11.0 — 2026-12-28
 
 **PooperScooper v2.11.0 🐶💩**
