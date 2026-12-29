@@ -224,6 +224,16 @@ def _is_continuation_content(content: object) -> bool:
     return content.lstrip("*_ \t").startswith("(continued")
 
 
+def _build_prediction_teaser(display_name: str, count: int) -> str:
+    """Build the playful MTS #general teaser without accepting prediction text."""
+    safe_name = discord.utils.escape_mentions(discord.utils.escape_markdown(display_name))
+    count_phrase = "**1 person** is locked in so far." if count == 1 else f"**{count} people** are locked in so far."
+    return (
+        f"🔮 **{safe_name}** just sealed their 2027 prediction in the time capsule! "
+        f"{count_phrase} Drop yours with `/predict` before **11:59 PM PT on Dec 31**."
+    )
+
+
 def _member_display_name(member: object, fallback: str = "") -> str:
     if member is not None:
         name = (
@@ -653,6 +663,22 @@ class Predictions(commands.Cog):
             sent_ids.append(int(sent.id))
         return sent_ids
 
+    async def _post_submission_teaser(self, display_name: str) -> None:
+        """Best-effort teaser in MTS #general when a member locks in their first prediction."""
+        try:
+            count = self.store.count_predictions(MTS_GUILD_ID)
+            content = _build_prediction_teaser(display_name, count)
+            channel = await self._resolve_general_channel()
+            if channel is None:
+                log.warning(
+                    "Predictions teaser skipped: MTS #general channel not found for %r",
+                    display_name,
+                )
+                return
+            await channel.send(content=content, allowed_mentions=NO_MENTIONS)
+        except Exception:
+            log.exception("Predictions teaser failed for %r", display_name)
+
     async def _reply_ephemeral(
         self,
         interaction: discord.Interaction,
@@ -741,6 +767,8 @@ class Predictions(commands.Cog):
                 "It stays sealed until **Jan 1, 2027 at 12:00 PM PT**, and you can update it "
                 "anytime with `/predict` until **Dec 31, 2026 at 11:59 PM PT**.",
             )
+            if created:
+                await self._post_submission_teaser(display_name)
             return
 
         # prediction omitted: pre-reveal shows only caller's own entry; post-reveal attaches board PNG(s).

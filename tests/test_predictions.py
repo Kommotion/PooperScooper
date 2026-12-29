@@ -26,6 +26,8 @@ from cogs.predictions import (
     UNSEAL_AT,
     UNSEAL_SPEC,
     Predictions,
+    _build_prediction_teaser,
+    _is_continuation_content,
 )
 from cogs.utils.constants import DATA_DIR
 from cogs.utils.predictions_board import (
@@ -1274,3 +1276,224 @@ def test_fetch_guild_icon_bytes_and_render_board_pages_wiring(tmp_path):
         asyncio.run(run())
     finally:
         store.close()
+
+
+def test_predict_teaser_order_counts_escaping_and_edits(tmp_path):
+    store = PredictionsStore(tmp_path / "teaser.sqlite3")
+    try:
+        current = [datetime(2026, 12, 29, 15, 0, 0, tzinfo=LA)]
+        events: list[str] = []
+
+        class RecordingChannel(FakeTextChannel):
+            async def send(self, content=None, **kwargs):
+                events.append("teaser")
+                return await super().send(content=content, **kwargs)
+
+        class RecordingResponse(FakeInteractionResponse):
+            async def send_message(self, content=None, **kwargs) -> None:
+                events.append("confirm")
+                await super().send_message(content=content, **kwargs)
+
+        general = RecordingChannel(MTS_GENERAL_CHANNEL_ID, "general")
+        guild = FakeGuild(text_channels=[general])
+        bot = FakeBot(guild=guild, channels={MTS_GENERAL_CHANNEL_ID: general})
+        cog = Predictions(bot, store=store, now_fn=lambda: current[0])
+
+        def make_recording_interaction(user: FakeMember, *, guild_id: int | None = MTS_GUILD_ID):
+            inter = _make_interaction(user, guild_id=guild_id)
+            inter.response = RecordingResponse()
+            return inter
+
+        async def run():
+            secret_one = "ULTRA_SECRET_ONE_999"
+            secret_two = "ULTRA_SECRET_TWO_888"
+            alice = FakeMember(
+                1001,
+                display_name="**Alice** _@everyone_ <@123456789012345678> ~test~ `x` ||hide||",
+            )
+            bob = FakeMember(1002, display_name="Bob")
+
+            # Other server, DM, invalid input, and viewing post no teasers
+            for gid in (999999999, None):
+                await cog.predict.callback(cog, _make_interaction(bob, guild_id=gid), "Nope")
+            for bad in ("", "   ", "x" * 281):
+                await cog.predict.callback(cog, _make_interaction(bob), bad)
+            await cog.predict.callback(cog, _make_interaction(bob), None)
+            assert general.sent == []
+
+            # First submission: confirmation sent first, then one teaser with singular count
+            inter_alice = make_recording_interaction(alice)
+            await cog.predict.callback(cog, inter_alice, secret_one)
+            assert events == ["confirm", "teaser"]
+            confirm_msg = _all_replies(inter_alice)[0]
+            assert confirm_msg["ephemeral"] is True
+            assert _mentions_none(confirm_msg["allowed_mentions"])
+            assert "locked in" in confirm_msg["content"].lower()
+            assert secret_one in confirm_msg["content"]
+
+            assert len(general.sent) == 1
+            teaser_one = general.sent[0]
+            assert _mentions_none(teaser_one["allowed_mentions"])
+            t1 = teaser_one["content"]
+            assert secret_one not in t1
+            assert "1 person" in t1
+            assert "1 people" not in t1
+            assert "/predict" in t1
+            assert "11:59 PM PT" in t1
+            assert "Dec 31" in t1
+            assert r"\*\*Alice\*\*" in t1
+            assert "\\_@\u200beveryone\\_" in t1
+            assert "<@\u200b123456789012345678>" in t1
+            assert "@everyone" not in t1
+            assert "<@123456789012345678>" not in t1
+            assert r"\~test\~" in t1
+            assert r"\`x\`" in t1
+            assert r"\|\|hide\|\|" in t1
+
+            # Editing an existing prediction posts no teaser
+            events.clear()
+            inter_edit = make_recording_interaction(alice)
+            await cog.predict.callback(cog, inter_edit, "Updated secret prediction")
+            assert events == ["confirm"]
+            assert len(general.sent) == 1
+            assert "updated" in _all_replies(inter_edit)[0]["content"].lower()
+
+            # Viewing own prediction posts no teaser
+            await cog.predict.callback(cog, _make_interaction(alice), None)
+            assert len(general.sent) == 1
+
+            # Second member's first submission uses plural count and hides prediction text
+            events.clear()
+            inter_bob = make_recording_interaction(bob)
+            await cog.predict.callback(cog, inter_bob, secret_two)
+            assert events == ["confirm", "teaser"]
+            assert len(general.sent) == 2
+            teaser_two = general.sent[1]
+            assert _mentions_none(teaser_two["allowed_mentions"])
+            t2 = teaser_two["content"]
+            assert secret_two not in t2
+            assert "2 people" in t2
+            assert "2 person" not in t2
+            assert "Bob" in t2
+            assert "/predict" in t2
+            assert "11:59 PM PT" in t2
+            assert "Dec 31" in t2
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_predict_teaser_failures_do_not_affect_save_or_confirmation(tmp_path, caplog):
+    store = PredictionsStore(tmp_path / "teaser_fail.sqlite3")
+    try:
+        current = [datetime(2026, 12, 29, 16, 0, 0, tzinfo=LA)]
+        alice = FakeMember(2001, display_name="Alice")
+        bob = FakeMember(2002, display_name="Bob")
+        charlie = FakeMember(2003, display_name="Charlie")
+        secret_a = "SECRET_MISSING_CHANNEL_111"
+        secret_b = "SECRET_SEND_FAIL_222"
+        secret_c = "SECRET_COUNT_FAIL_333"
+
+        async def run():
+            with caplog.at_level(logging.WARNING, logger="cogs.predictions"):
+                # Missing MTS #general channel
+                cog_missing = Predictions(FakeBot(), store=store, now_fn=lambda: current[0])
+                inter_a = _make_interaction(alice)
+                await cog_missing.predict.callback(cog_missing, inter_a, secret_a)
+                saved_a = store.get_prediction(MTS_GUILD_ID, alice.id)
+                assert saved_a is not None and saved_a.prediction == secret_a
+                assert "locked in" in _all_replies(inter_a)[0]["content"].lower()
+
+                # Failing channel.send()
+                general = FakeTextChannel(MTS_GENERAL_CHANNEL_ID, "general")
+                general.fail = RuntimeError("discord unavailable")
+                guild = FakeGuild(text_channels=[general])
+                cog_fail = Predictions(
+                    FakeBot(guild=guild, channels={MTS_GENERAL_CHANNEL_ID: general}),
+                    store=store,
+                    now_fn=lambda: current[0],
+                )
+                inter_b = _make_interaction(bob)
+                await cog_fail.predict.callback(cog_fail, inter_b, secret_b)
+                saved_b = store.get_prediction(MTS_GUILD_ID, bob.id)
+                assert saved_b is not None and saved_b.prediction == secret_b
+                assert "locked in" in _all_replies(inter_b)[0]["content"].lower()
+
+                # Failing count_predictions()
+                general.fail = None
+                orig_count = store.count_predictions
+
+                def boom_count(_guild_id: int) -> int:
+                    raise RuntimeError("count exploded")
+
+                store.count_predictions = boom_count  # type: ignore[method-assign]
+                try:
+                    inter_c = _make_interaction(charlie)
+                    await cog_fail.predict.callback(cog_fail, inter_c, secret_c)
+                finally:
+                    store.count_predictions = orig_count  # type: ignore[method-assign]
+                saved_c = store.get_prediction(MTS_GUILD_ID, charlie.id)
+                assert saved_c is not None and saved_c.prediction == secret_c
+                assert "locked in" in _all_replies(inter_c)[0]["content"].lower()
+                assert general.sent == []
+
+            # Prediction text must never appear in logs
+            logged = "\n".join(rec.getMessage() for rec in caplog.records)
+            assert secret_a not in logged
+            assert secret_b not in logged
+            assert secret_c not in logged
+            assert "teaser" in logged.lower()
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_predict_teaser_not_detected_as_reveal_or_continuation():
+    bot_author = SimpleNamespace(id=555555, name="PooperScooper")
+    base_time = ROUNDUP_AT
+    hostile_names = [
+        ROUNDUP_SPEC.caption,
+        UNSEAL_SPEC.caption,
+        "(continued — pages 2–3 of 3)",
+        "*(continued — spoofed)*",
+    ]
+    teasers = [_build_prediction_teaser(name, idx) for idx, name in enumerate(hostile_names, start=1)]
+
+    # None of the teasers can look like a continuation or start with a reveal caption
+    for teaser in teasers:
+        assert _is_continuation_content(teaser) is False
+        assert not teaser.startswith(ROUNDUP_SPEC.caption)
+        assert not teaser.startswith(UNSEAL_SPEC.caption)
+
+    # _find_posted_reveal_in_history must not mistake any teaser for either reveal
+    messages_only_teasers = [
+        FakeMessage(
+            7000 + idx,
+            author=bot_author,
+            content=teaser,
+            created_at=base_time + timedelta(seconds=idx),
+        )
+        for idx, teaser in enumerate(teasers)
+    ]
+    assert Predictions._find_posted_reveal_in_history(messages_only_teasers, ROUNDUP_SPEC, 555555) is None
+    assert Predictions._find_posted_reveal_in_history(messages_only_teasers, UNSEAL_SPEC, 555555) is None
+
+    # A teaser posted right after a real reveal must not be pulled in as a continuation
+    messages_after_reveal = [
+        FakeMessage(
+            7100,
+            author=bot_author,
+            content=ROUNDUP_SPEC.caption,
+            created_at=base_time,
+        ),
+        FakeMessage(
+            7101,
+            author=bot_author,
+            content=_build_prediction_teaser("*(continued — spoofed)*", 3),
+            created_at=base_time + timedelta(seconds=5),
+        ),
+    ]
+    found = Predictions._find_posted_reveal_in_history(messages_after_reveal, ROUNDUP_SPEC, 555555)
+    assert found == ([7100], base_time)
