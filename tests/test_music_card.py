@@ -5,7 +5,11 @@ from __future__ import annotations
 import asyncio
 from datetime import datetime, timezone
 
+from types import SimpleNamespace
+
 import discord
+
+from PooperScooper import PooperScooper
 
 from cogs.music import (
     DEFAULT_VOLUME,
@@ -341,10 +345,13 @@ def test_youtube_share_links_keep_the_video_id():
 
 
 def test_music_presence_follows_what_is_playing():
-    watching, idle_name = music_presence([])
-    assert watching is discord.ActivityType.watching
-    assert idle_name == IDLE_STATUS_NAME
-    assert music_presence(["  ", ""])[0] is discord.ActivityType.watching
+    expected_idle = "Learning the Slytherin ropes with Malfoid 🐍"
+    assert IDLE_STATUS_NAME == expected_idle
+
+    idle_type, idle_name = music_presence([])
+    assert idle_type is discord.ActivityType.custom
+    assert idle_name == expected_idle
+    assert music_presence(["  ", ""])[0] is discord.ActivityType.custom
 
     listening, title = music_presence(["  Say My Name  "])
     assert listening is discord.ActivityType.listening
@@ -356,6 +363,72 @@ def test_music_presence_follows_what_is_playing():
     several_type, several_name = music_presence(["One", "Two"])
     assert several_type is discord.ActivityType.listening
     assert several_name == "music in 2 servers"
+
+
+def test_refresh_music_presence_uses_custom_idle_and_listening_for_music():
+    expected_idle = "Learning the Slytherin ropes with Malfoid 🐍"
+
+    async def scenario():
+        recorded = []
+
+        async def fake_change_presence(*, activity=None, **kwargs):
+            recorded.append(activity)
+
+        music = Music.__new__(Music)
+        music.bot = SimpleNamespace(change_presence=fake_change_presence)
+        titles: list[str] = []
+        music._now_playing_titles = lambda: list(titles)
+
+        await music.refresh_music_presence()
+        idle_activity = recorded[-1]
+        assert isinstance(idle_activity, discord.CustomActivity)
+        idle_payload = idle_activity.to_dict()
+        assert idle_payload["type"] == 4
+        assert idle_payload["state"] == expected_idle
+
+        titles.append("Say My Name")
+        await music.refresh_music_presence()
+        playing_activity = recorded[-1]
+        assert isinstance(playing_activity, discord.Activity)
+        assert playing_activity.type is discord.ActivityType.listening
+        assert playing_activity.name == "Say My Name"
+        assert playing_activity.to_dict()["type"] == 2
+
+        await music.refresh_music_presence(idle=True)
+        forced_idle = recorded[-1]
+        assert isinstance(forced_idle, discord.CustomActivity)
+        forced_payload = forced_idle.to_dict()
+        assert forced_payload["type"] == 4
+        assert forced_payload["state"] == expected_idle
+
+    asyncio.run(scenario())
+
+
+def test_on_ready_fallback_uses_custom_idle_status():
+    expected_idle = "Learning the Slytherin ropes with Malfoid 🐍"
+
+    async def scenario():
+        recorded = []
+
+        async def fake_change_presence(*, activity=None, **kwargs):
+            recorded.append(activity)
+
+        fake_bot = SimpleNamespace(
+            user=SimpleNamespace(name="PooperScooper", id=123),
+            get_cog=lambda name: None,
+            change_presence=fake_change_presence,
+        )
+
+        await PooperScooper.on_ready(fake_bot)
+
+        assert len(recorded) == 1
+        activity = recorded[0]
+        assert isinstance(activity, discord.CustomActivity)
+        payload = activity.to_dict()
+        assert payload["type"] == 4
+        assert payload["state"] == expected_idle
+
+    asyncio.run(scenario())
 
 
 def test_queue_cap_leaves_room_for_tracks_already_waiting():

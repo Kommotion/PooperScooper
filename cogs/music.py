@@ -65,7 +65,7 @@ FLOW_PLAYLIST_LOAD_CONCURRENCY = 4
 # Same ceiling Lavalink's ytdlp playlistLoadLimit uses. Recovery never asks for more.
 YOUTUBE_PLAYLIST_RECOVERY_LIMIT = 1000
 YTDLP_PLAYLIST_LIST_TIMEOUT_SECONDS = 90
-IDLE_STATUS_NAME = "for a missed pile of 💩"
+IDLE_STATUS_NAME = "Learning the Slytherin ropes with Malfoid 🐍"
 _YOUTUBE_VIDEO_ID = re.compile(r"^[A-Za-z0-9_-]{11}$")
 _YOUTUBE_PLAYLIST_ID = re.compile(r"^[A-Za-z0-9_-]{10,80}$")
 _SKIP_PLAYLIST_ENTRY = object()
@@ -966,7 +966,7 @@ def music_presence(titles: list[str]) -> tuple[discord.ActivityType, str]:
     names = [" ".join(str(title).split()) for title in titles]
     names = [name for name in names if name]
     if not names:
-        return discord.ActivityType.watching, IDLE_STATUS_NAME
+        return discord.ActivityType.custom, IDLE_STATUS_NAME
     if len(names) == 1:
         return discord.ActivityType.listening, names[0][:PRESENCE_NAME_LIMIT]
     return discord.ActivityType.listening, f"music in {len(names)} servers"
@@ -2098,10 +2098,12 @@ class Music(Cog):
         if bot is None:
             return
         activity_type, name = music_presence([] if idle else self._now_playing_titles())
+        if activity_type is discord.ActivityType.custom:
+            activity = discord.CustomActivity(name=name)
+        else:
+            activity = discord.Activity(type=activity_type, name=name)
         try:
-            await bot.change_presence(
-                activity=discord.Activity(type=activity_type, name=name),
-            )
+            await bot.change_presence(activity=activity)
         except discord.HTTPException:
             log.warning("Could not update the bot status")
             return

@@ -205,7 +205,7 @@ class PooperScooper(commands.AutoShardedBot):
         if music is not None:
             await music.refresh_music_presence()
         else:
-            activity = discord.Activity(name=IDLE_STATUS_NAME, type=discord.ActivityType.watching)
+            activity = discord.CustomActivity(name=IDLE_STATUS_NAME)
             await self.change_presence(activity=activity)
 
     async def close(self) -> None:
