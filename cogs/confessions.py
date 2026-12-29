@@ -2318,14 +2318,14 @@ class Confessions(commands.Cog):
         description="Submit an anonymous confession.",
     )
     @app_commands.describe(
-        text="Your anonymous confession text (optional if attaching an image, or omit both to open the popup).",
+        text="Your anonymous confession text.",
         attachment="Optional image or GIF to attach anonymously.",
     )
     @app_commands.guild_only()
     async def confess(
         self,
         interaction: discord.Interaction,
-        text: Optional[str] = None,
+        text: app_commands.Range[str, 1, 3900],
         attachment: Optional[discord.Attachment] = None,
     ) -> None:
         _cfg, _store, denied = self._resolve_user_context(interaction)
@@ -2333,8 +2333,16 @@ class Confessions(commands.Cog):
             await _safe_ephemeral(interaction, denied)
             return
 
-        if text is None and attachment is None:
-            await interaction.response.send_modal(ConfessionModal(self))
+        cleaned = text.strip() if isinstance(text, str) else ""
+        if not cleaned:
+            await _safe_ephemeral(interaction, "Please write a confession before submitting.")
+            return
+
+        if len(text) > MAX_CONFESSION_LENGTH:
+            await _safe_ephemeral(
+                interaction,
+                f"Your confession is too long ({len(text)}/{MAX_CONFESSION_LENGTH} characters).",
+            )
             return
 
         await self.submit_confession(interaction, text=text, attachment=attachment)

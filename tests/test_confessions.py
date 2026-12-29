@@ -1175,6 +1175,30 @@ def test_embed_builders_formatting_and_no_metadata():
     assert e_rep.author.name is None
 
 
+def test_confess_slash_command_payload_requires_text_with_length_limits(tmp_path):
+    store, _bot, _channel, cog, _ = _setup_cog(tmp_path)
+    try:
+        real_bot = commands.Bot(command_prefix="!", intents=discord.Intents.none())
+        payload = cog.confess.to_dict(real_bot.tree)
+        assert payload["name"] == "confess"
+        options = {opt["name"]: opt for opt in payload["options"]}
+        assert set(options.keys()) == {"text", "attachment"}
+
+        text_opt = options["text"]
+        assert text_opt["type"] == discord.AppCommandOptionType.string.value
+        assert text_opt["required"] is True
+        assert text_opt["min_length"] == 1
+        assert text_opt["max_length"] == 3900
+        assert "popup" not in text_opt["description"].lower()
+        assert "optional" not in text_opt["description"].lower()
+
+        att_opt = options["attachment"]
+        assert att_opt["type"] == discord.AppCommandOptionType.attachment.value
+        assert att_opt["required"] is False
+    finally:
+        store.close()
+
+
 def test_text_image_only_and_text_plus_image_confessions(tmp_path):
     store, bot, channel, cog, _clock = _setup_cog(tmp_path)
     alice = FakeMember(101, name="alice")
@@ -1183,6 +1207,7 @@ def test_text_image_only_and_text_plus_image_confessions(tmp_path):
             # 1. Text confession (including uncensored words and @everyone — AllowedMentions.none blocks pings)
             inter1 = _make_interaction(alice, bot=bot)
             await cog.confess.callback(cog, inter1, "fuck @everyone I drank all the ranch", None)
+            assert inter1.response.modals == []
             assert len(channel.sent) == 1
             post1 = channel.sent[0]
             assert _mentions_none(post1["allowed_mentions"])
@@ -1195,11 +1220,19 @@ def test_text_image_only_and_text_plus_image_confessions(tmp_path):
             assert _all_replies(inter1)[0]["ephemeral"] is True
             assert "#3418" in _all_replies(inter1)[0]["content"]
 
-            # 2. Image-only confession (re-uploaded bytes as fresh discord.File, NO placeholder description)
+            # 2. Image-only confession via the "Submit a confession!" button modal
+            #    (re-uploaded bytes as fresh discord.File, NO placeholder description)
             img_bytes = b"\x89PNG\r\n\x1a\nreupload-test-payload"
             att = FakeAttachment(img_bytes, filename="leaked_real_name.png", content_type="image/png")
+            inter_btn = _make_interaction(alice, bot=bot)
+            await cog.handle_sticky_confess_button(inter_btn)
+            assert len(inter_btn.response.modals) == 1
+            modal = inter_btn.response.modals[0]
+            assert isinstance(modal, ConfessionModal)
+            modal.confession_label.component._value = ""
+            modal.image_label.component._values = [att]
             inter2 = _make_interaction(alice, bot=bot)
-            await cog.confess.callback(cog, inter2, None, att)
+            await modal.on_submit(inter2)
             assert len(channel.sent) == 2
             post2 = channel.sent[1]
             assert post2["embed"].title == "Anonymous Confession (#3419)"
@@ -1212,38 +1245,90 @@ def test_text_image_only_and_text_plus_image_confessions(tmp_path):
             uploaded_file.fp.seek(0)
             assert uploaded_file.fp.read() == img_bytes
             assert store.get_entry(3419).has_image is True
+            assert _all_replies(inter2)[0]["ephemeral"] is True
+            assert "#3419" in _all_replies(inter2)[0]["content"]
 
-            # 3. Text + image confession
+            # 3. Text + image confession via /confess posts immediately without modal
             gif_bytes = b"GIF89a-animated"
             gif_att = FakeAttachment(gif_bytes, filename="reaction.gif", content_type="image/gif")
             inter3 = _make_interaction(alice, bot=bot)
             await cog.confess.callback(cog, inter3, "look at this gif", gif_att)
+            assert inter3.response.modals == []
             assert len(channel.sent) == 3
             post3 = channel.sent[2]
             assert post3["embed"].title == "Anonymous Confession (#3420)"
             assert post3["embed"].description == '"look at this gif"'
             assert post3["embed"].image.url == "attachment://confession_3420.gif"
             assert post3["file"].filename == "confession_3420.gif"
+            assert _all_replies(inter3)[0]["ephemeral"] is True
+            assert "#3420" in _all_replies(inter3)[0]["content"]
 
             # 4. Invalid file type rejected cleanly
             bad_att = FakeAttachment(b"exe", filename="virus.exe", content_type="application/octet-stream")
             inter4 = _make_interaction(alice, bot=bot)
             await cog.confess.callback(cog, inter4, "bad file", bad_att)
+            assert inter4.response.modals == []
             assert len(channel.sent) == 3
             assert "only images and gifs" in _all_replies(inter4)[0]["content"].lower()
 
             # 5. Oversized image (> 25 MB) rejected cleanly
             huge_att = FakeAttachment(b"x", filename="huge.png", content_type="image/png", size=26 * 1024 * 1024)
             inter5 = _make_interaction(alice, bot=bot)
-            await cog.confess.callback(cog, inter5, None, huge_att)
+            await cog.confess.callback(cog, inter5, "too big", huge_att)
+            assert inter5.response.modals == []
             assert len(channel.sent) == 3
             assert "25 mb" in _all_replies(inter5)[0]["content"].lower()
 
-            # 6. /confess with no args opens ConfessionModal
-            inter6 = _make_interaction(alice, bot=bot)
-            await cog.confess.callback(cog, inter6, None, None)
-            assert len(inter6.response.modals) == 1
-            assert isinstance(inter6.response.modals[0], ConfessionModal)
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_confess_slash_rejects_missing_whitespace_or_too_long_without_modal_or_counter(tmp_path):
+    store, bot, channel, cog, _clock = _setup_cog(tmp_path)
+    alice = FakeMember(101, name="alice")
+    att = FakeAttachment(b"\x89PNG\r\n\x1a\nimg", filename="pic.png", content_type="image/png")
+    try:
+        async def run():
+            start_next = store.get_next_number()
+            invalid_inputs = [
+                (None, None),
+                (None, att),
+                ("", None),
+                ("", att),
+                ("   \n\t  ", None),
+                ("   \n\t  ", att),
+            ]
+            for text_val, att_val in invalid_inputs:
+                inter = _make_interaction(alice, bot=bot)
+                await cog.confess.callback(cog, inter, text_val, att_val)
+                assert inter.response.modals == []
+                replies = _all_replies(inter)
+                assert len(replies) == 1
+                assert replies[0]["ephemeral"] is True
+                assert "write a confession" in replies[0]["content"].lower()
+                assert channel.sent == []
+                assert store.get_next_number() == start_next
+
+            for too_long in ("a" * 3901, " " + "a" * 3900 + " "):
+                inter = _make_interaction(alice, bot=bot)
+                await cog.confess.callback(cog, inter, too_long, att)
+                assert inter.response.modals == []
+                replies = _all_replies(inter)
+                assert len(replies) == 1
+                assert replies[0]["ephemeral"] is True
+                assert "too long" in replies[0]["content"].lower()
+                assert "3900" in replies[0]["content"]
+                assert channel.sent == []
+                assert store.get_next_number() == start_next
+
+            # Boundary: exactly 3900 characters succeeds without opening a modal
+            inter_ok = _make_interaction(alice, bot=bot)
+            await cog.confess.callback(cog, inter_ok, "a" * 3900, None)
+            assert inter_ok.response.modals == []
+            assert len(channel.sent) == 1
+            assert store.get_next_number() == start_next + 1
+            assert _all_replies(inter_ok)[0]["ephemeral"] is True
 
         asyncio.run(run())
     finally:
@@ -2777,7 +2862,7 @@ def test_strip_image_metadata_jpeg_png_webp_gif_and_animated_passthrough(tmp_pat
     try:
         async def run():
             att_jpg = FakeAttachment(raw_jpg, filename="iphone_secret.jpg", content_type="image/jpeg")
-            await cog.confess.callback(cog, _make_interaction(alice, bot=bot), None, att_jpg)
+            await cog.confess.callback(cog, _make_interaction(alice, bot=bot), "stripped jpeg", att_jpg)
             f_jpg = channel.sent[0]["file"]
             assert f_jpg.filename == "confession_3418.jpg"
             f_jpg.fp.seek(0)
@@ -2788,7 +2873,7 @@ def test_strip_image_metadata_jpeg_png_webp_gif_and_animated_passthrough(tmp_pat
                 assert dict(im.getexif()) == {}
 
             att_gif = FakeAttachment(raw_anim_gif, filename="my_dance.gif", content_type="image/gif")
-            await cog.confess.callback(cog, _make_interaction(alice, bot=bot), None, att_gif)
+            await cog.confess.callback(cog, _make_interaction(alice, bot=bot), "raw gif", att_gif)
             f_gif = channel.sent[1]["file"]
             assert f_gif.filename == "confession_3419.gif"
             f_gif.fp.seek(0)
