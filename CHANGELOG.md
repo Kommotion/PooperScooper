@@ -9,7 +9,7 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 **PooperScooper v2.11.0 🐶💩**
 
 ### Changes
-- /confess posts an anonymous confession to #confessions, with an optional image or GIF (text only, image only, or both).
+- /confess posts an anonymous confession to #confessions from its required text, with an optional image or GIF. The Submit a confession! button opens a form that also allows image-only posts.
 - No more censorship: confessions are posted as written, without word or profanity filters.
 - True privacy: confessions stay with PooperScooper instead of being handed to the owners of an outside bot, and PooperScooper doesn't save who wrote them.
 - The newest #confessions post has buttons to submit a confession, submit a poll, or reply.
