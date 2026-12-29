@@ -1,8 +1,9 @@
-"""SQLite persistence for anonymous confessions, polls, replies, and bans."""
+"""SQLite persistence for anonymous confessions, polls, and reply threads."""
 
 from __future__ import annotations
 
 import json
+import logging
 import sqlite3
 import time
 from collections.abc import Sequence
@@ -10,6 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from cogs.utils.constants import DATA_DIR
+
+log = logging.getLogger(__name__)
 
 DEFAULT_DB_PATH = DATA_DIR / "confessions.sqlite3"
 
@@ -76,7 +79,6 @@ CREATE TABLE IF NOT EXISTS entries (
     message_id INTEGER NOT NULL,
     thread_id INTEGER,
     parent_number INTEGER,
-    author_id INTEGER NOT NULL,
     content TEXT NOT NULL DEFAULT '',
     has_image INTEGER NOT NULL DEFAULT 0,
     created_at REAL NOT NULL,
@@ -84,6 +86,7 @@ CREATE TABLE IF NOT EXISTS entries (
 );
 
 CREATE INDEX IF NOT EXISTS idx_entries_message_id ON entries(message_id);
+CREATE INDEX IF NOT EXISTS idx_entries_thread_id ON entries(thread_id);
 
 CREATE TABLE IF NOT EXISTS polls (
     entry_number INTEGER PRIMARY KEY,
@@ -101,16 +104,6 @@ CREATE TABLE IF NOT EXISTS poll_votes (
     option_index INTEGER NOT NULL,
     voted_at REAL NOT NULL,
     PRIMARY KEY (entry_number, voter_id)
-);
-
-CREATE TABLE IF NOT EXISTS bans (
-    guild_id INTEGER NOT NULL,
-    user_id INTEGER NOT NULL,
-    banned_by INTEGER NOT NULL,
-    banned_at REAL NOT NULL,
-    reason TEXT,
-    source_number INTEGER,
-    PRIMARY KEY (guild_id, user_id)
 );
 """
 
@@ -133,7 +126,6 @@ class ConfessionEntry:
     message_id: int
     thread_id: int | None
     parent_number: int | None
-    author_id: int
     content: str
     has_image: bool
     created_at: float
@@ -155,18 +147,8 @@ class PollRecord:
     channel_id: int
 
 
-@dataclass(frozen=True)
-class BanRecord:
-    guild_id: int
-    user_id: int
-    banned_by: int
-    banned_at: float
-    reason: str | None = None
-    source_number: int | None = None
-
-
 class ConfessionsStore:
-    """Persistent WAL-mode SQLite store for anonymous confessions, polls, replies, and bans."""
+    """Persistent WAL-mode SQLite store for anonymous confessions, polls, and reply threads."""
 
     def __init__(
         self,
@@ -188,7 +170,86 @@ class ConfessionsStore:
         self._conn.execute("PRAGMA foreign_keys=ON;")
         self._conn.execute("PRAGMA busy_timeout=5000;")
         self._conn.executescript(_SCHEMA)
+        self._migrate_privacy_schema()
         self._seed_meta()
+
+    def _checkpoint_wal(self) -> None:
+        try:
+            self._conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        except sqlite3.Error:
+            log.warning("Confessions store WAL checkpoint failed", exc_info=True)
+
+    def _migrate_privacy_schema(self) -> None:
+        """Idempotently remove legacy author_id column and drop legacy bans table."""
+        entry_columns = {
+            str(row["name"])
+            for row in self._conn.execute("PRAGMA table_info(entries)").fetchall()
+        }
+        has_author_id = "author_id" in entry_columns
+        has_bans_table = (
+            self._conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'bans'"
+            ).fetchone()
+            is not None
+        )
+        if not has_author_id and not has_bans_table:
+            return
+
+        try:
+            self._conn.execute("PRAGMA secure_delete=ON;")
+        except sqlite3.Error:
+            log.warning("Confessions store could not enable secure_delete", exc_info=True)
+
+        with self._conn:
+            if has_author_id:
+                try:
+                    self._conn.execute("ALTER TABLE entries DROP COLUMN author_id")
+                except sqlite3.OperationalError:
+                    self._conn.execute(
+                        """
+                        CREATE TABLE entries_migrated (
+                            number INTEGER PRIMARY KEY,
+                            kind TEXT NOT NULL,
+                            guild_id INTEGER NOT NULL,
+                            channel_id INTEGER NOT NULL,
+                            message_id INTEGER NOT NULL,
+                            thread_id INTEGER,
+                            parent_number INTEGER,
+                            content TEXT NOT NULL DEFAULT '',
+                            has_image INTEGER NOT NULL DEFAULT 0,
+                            created_at REAL NOT NULL,
+                            deleted_at REAL
+                        )
+                        """
+                    )
+                    self._conn.execute(
+                        """
+                        INSERT INTO entries_migrated (
+                            number, kind, guild_id, channel_id, message_id,
+                            thread_id, parent_number, content,
+                            has_image, created_at, deleted_at
+                        )
+                        SELECT
+                            number, kind, guild_id, channel_id, message_id,
+                            thread_id, parent_number, content,
+                            has_image, created_at, deleted_at
+                        FROM entries
+                        """
+                    )
+                    self._conn.execute("DROP TABLE entries")
+                    self._conn.execute("ALTER TABLE entries_migrated RENAME TO entries")
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_entries_message_id ON entries(message_id)"
+                    )
+                    self._conn.execute(
+                        "CREATE INDEX IF NOT EXISTS idx_entries_thread_id ON entries(thread_id)"
+                    )
+
+            if has_bans_table:
+                self._conn.execute("DELETE FROM bans")
+                self._conn.execute("DROP TABLE bans")
+
+        self._checkpoint_wal()
 
     def _seed_meta(self) -> None:
         defaults = (
@@ -242,7 +303,6 @@ class ConfessionsStore:
             message_id=int(row["message_id"]),
             thread_id=int(row["thread_id"]) if row["thread_id"] is not None else None,
             parent_number=int(row["parent_number"]) if row["parent_number"] is not None else None,
-            author_id=int(row["author_id"]),
             content=str(row["content"] or ""),
             has_image=bool(row["has_image"]),
             created_at=float(row["created_at"]),
@@ -261,17 +321,6 @@ class ConfessionsStore:
             ended=bool(row["ended"]),
             message_id=int(row["message_id"]),
             channel_id=int(row["channel_id"]),
-        )
-
-    @staticmethod
-    def _row_to_ban(row: sqlite3.Row) -> BanRecord:
-        return BanRecord(
-            guild_id=int(row["guild_id"]),
-            user_id=int(row["user_id"]),
-            banned_by=int(row["banned_by"]),
-            banned_at=float(row["banned_at"]),
-            reason=str(row["reason"]) if row["reason"] is not None else None,
-            source_number=int(row["source_number"]) if row["source_number"] is not None else None,
         )
 
     # ------------------------------------------------------------------
@@ -349,7 +398,6 @@ class ConfessionsStore:
         guild_id: int,
         channel_id: int,
         message_id: int,
-        author_id: int,
         content: str = "",
         has_image: bool = False,
         thread_id: int | None = None,
@@ -365,10 +413,10 @@ class ConfessionsStore:
                 """
                 INSERT INTO entries (
                     number, kind, guild_id, channel_id, message_id,
-                    thread_id, parent_number, author_id, content,
+                    thread_id, parent_number, content,
                     has_image, created_at, deleted_at
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)
                 """,
                 (
                     num,
@@ -378,7 +426,6 @@ class ConfessionsStore:
                     int(message_id),
                     int(thread_id) if thread_id is not None else None,
                     int(parent_number) if parent_number is not None else None,
-                    int(author_id),
                     str(content or ""),
                     1 if has_image else 0,
                     ts,
@@ -392,7 +439,7 @@ class ConfessionsStore:
         row = self._conn.execute(
             """
             SELECT number, kind, guild_id, channel_id, message_id,
-                   thread_id, parent_number, author_id, content,
+                   thread_id, parent_number, content,
                    has_image, created_at, deleted_at
             FROM entries
             WHERE number = ?
@@ -405,7 +452,7 @@ class ConfessionsStore:
         row = self._conn.execute(
             """
             SELECT number, kind, guild_id, channel_id, message_id,
-                   thread_id, parent_number, author_id, content,
+                   thread_id, parent_number, content,
                    has_image, created_at, deleted_at
             FROM entries
             WHERE message_id = ?
@@ -413,6 +460,23 @@ class ConfessionsStore:
             (int(message_id),),
         ).fetchone()
         return self._row_to_entry(row) if row is not None else None
+
+    def is_reply_thread_for_channel(
+        self,
+        guild_id: int,
+        channel_id: int,
+        thread_id: int,
+    ) -> bool:
+        row = self._conn.execute(
+            """
+            SELECT 1
+            FROM entries
+            WHERE guild_id = ? AND channel_id = ? AND thread_id = ?
+            LIMIT 1
+            """,
+            (int(guild_id), int(channel_id), int(thread_id)),
+        ).fetchone()
+        return row is not None
 
     def set_entry_thread_id(self, number: int, thread_id: int) -> None:
         with self._conn:
@@ -485,6 +549,18 @@ class ConfessionsStore:
         ).fetchone()
         return self._row_to_poll(row) if row is not None else None
 
+    def get_poll_by_message_id(self, message_id: int) -> PollRecord | None:
+        row = self._conn.execute(
+            """
+            SELECT entry_number, question, options_json, ends_at,
+                   ended, message_id, channel_id
+            FROM polls
+            WHERE message_id = ?
+            """,
+            (int(message_id),),
+        ).fetchone()
+        return self._row_to_poll(row) if row is not None else None
+
     def record_vote(
         self,
         entry_number: int,
@@ -496,7 +572,7 @@ class ConfessionsStore:
         """Record or change a user's single anonymous vote on an active poll.
 
         Returns ``(is_new_or_changed, vote_counts_per_option)``.
-        Raises ``ValueError`` if the poll is missing, ended, or ``option_index`` is out of range.
+        Raises ``ValueError`` if the poll is missing, deleted, ended, or ``option_index`` is out of range.
         """
         num = int(entry_number)
         uid = int(voter_id)
@@ -506,6 +582,9 @@ class ConfessionsStore:
         poll = self.get_poll(num)
         if poll is None:
             raise ValueError(f"Poll #{num} does not exist.")
+        entry = self.get_entry(num)
+        if entry is not None and entry.is_deleted:
+            raise ValueError(f"Poll #{num} has been deleted.")
         if poll.ended:
             raise ValueError(f"Poll #{num} has already ended.")
         if not (0 <= idx < len(poll.options)):
@@ -600,67 +679,6 @@ class ConfessionsStore:
             return cursor.rowcount == 1
 
     # ------------------------------------------------------------------
-    # Bans
-    # ------------------------------------------------------------------
-
-    def ban_user(
-        self,
-        guild_id: int,
-        user_id: int,
-        banned_by: int,
-        reason: str | None = None,
-        source_number: int | None = None,
-        *,
-        banned_at: float | None = None,
-    ) -> BanRecord:
-        gid = int(guild_id)
-        uid = int(user_id)
-        mod_id = int(banned_by)
-        ts = float(time.time() if banned_at is None else banned_at)
-        cleaned_reason = str(reason).strip() if reason is not None and str(reason).strip() else None
-        src_num = int(source_number) if source_number is not None else None
-
-        with self._conn:
-            self._conn.execute(
-                """
-                INSERT INTO bans (guild_id, user_id, banned_by, banned_at, reason, source_number)
-                VALUES (?, ?, ?, ?, ?, ?)
-                ON CONFLICT(guild_id, user_id) DO UPDATE SET
-                    banned_by = excluded.banned_by,
-                    banned_at = excluded.banned_at,
-                    reason = excluded.reason,
-                    source_number = excluded.source_number
-                """,
-                (gid, uid, mod_id, ts, cleaned_reason, src_num),
-            )
-
-        row = self._conn.execute(
-            """
-            SELECT guild_id, user_id, banned_by, banned_at, reason, source_number
-            FROM bans
-            WHERE guild_id = ? AND user_id = ?
-            """,
-            (gid, uid),
-        ).fetchone()
-        assert row is not None
-        return self._row_to_ban(row)
-
-    def unban_user(self, guild_id: int, user_id: int) -> bool:
-        with self._conn:
-            cursor = self._conn.execute(
-                "DELETE FROM bans WHERE guild_id = ? AND user_id = ?",
-                (int(guild_id), int(user_id)),
-            )
-            return cursor.rowcount > 0
-
-    def is_banned(self, guild_id: int, user_id: int) -> bool:
-        row = self._conn.execute(
-            "SELECT 1 FROM bans WHERE guild_id = ? AND user_id = ?",
-            (int(guild_id), int(user_id)),
-        ).fetchone()
-        return row is not None
-
-    # ------------------------------------------------------------------
     # Status summary
     # ------------------------------------------------------------------
 
@@ -675,10 +693,6 @@ class ConfessionsStore:
         active_polls_row = self._conn.execute(
             "SELECT COUNT(*) AS cnt FROM polls WHERE ended = 0"
         ).fetchone()
-        bans_row = self._conn.execute(
-            "SELECT COUNT(*) AS cnt FROM bans WHERE guild_id = ?",
-            (gid,),
-        ).fetchone()
         entries_row = self._conn.execute(
             "SELECT COUNT(*) AS cnt FROM entries WHERE guild_id = ?",
             (gid,),
@@ -690,6 +704,5 @@ class ConfessionsStore:
             "latest_sticky_message_id": sticky_msg_id,
             "latest_sticky_entry_number": sticky_entry_num,
             "active_polls": int(active_polls_row["cnt"]) if active_polls_row is not None else 0,
-            "banned_users": int(bans_row["cnt"]) if bans_row is not None else 0,
             "total_entries": int(entries_row["cnt"]) if entries_row is not None else 0,
         }

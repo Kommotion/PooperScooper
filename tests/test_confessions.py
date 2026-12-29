@@ -1,4 +1,4 @@
-"""Unit tests for built-in anonymous confessions, polls, replies, and mod tools."""
+"""Unit tests for built-in anonymous confessions, polls, and reply threads."""
 
 from __future__ import annotations
 
@@ -17,6 +17,7 @@ from PIL import Image, PngImagePlugin
 import pytest
 
 import cogs.confessions as confessions_mod
+import cogs.utils.confessions_store as confessions_store_mod
 from cogs.confessions import (
     CONFESSADMIN_USAGE,
     OLD_CONFESSIONS_BOT_ID,
@@ -28,7 +29,6 @@ from cogs.confessions import (
     THREAD_AUTO_ARCHIVE_MINUTES,
     UNSUPPORTED_ADMIN_GUILD_MESSAGE,
     UNSUPPORTED_GUILD_MESSAGE,
-    UNSUPPORTED_MOD_GUILD_MESSAGE,
     ConfessionModal,
     Confessions,
     PollModal,
@@ -570,16 +570,25 @@ def test_registration_constants_and_command_shape():
     assert initial_extensions.index("cogs.confessions") == initial_extensions.index("cogs.predictions") + 1
 
     app_cmds = {cmd.name: cmd for cmd in Confessions.__cog_app_commands__}
-    assert set(app_cmds.keys()) == {
-        "confess",
+    assert set(app_cmds.keys()) == {"confess"}
+
+    # Removed slash commands, context menu, and mod/ban helpers must not exist
+    for removed_cog_attr in (
         "poll",
         "reply",
-        "confess-delete",
-        "confess-ban",
-        "confess-unban",
-    }
-    for mod_name in ("confess-delete", "confess-ban", "confess-unban"):
-        assert app_cmds[mod_name].default_permissions == discord.Permissions(manage_messages=True)
+        "confess_delete",
+        "confess_ban",
+        "confess_unban",
+        "delete_confession_context_menu",
+        "_resolve_mod_context",
+        "_delete_tracked_entry",
+    ):
+        assert not hasattr(Confessions, removed_cog_attr)
+    assert not hasattr(confessions_mod, "_has_manage_messages")
+    assert not hasattr(confessions_mod, "UNSUPPORTED_MOD_GUILD_MESSAGE")
+    assert not hasattr(confessions_store_mod, "BanRecord")
+    for removed_store_attr in ("ban_user", "unban_user", "is_banned", "_row_to_ban"):
+        assert not hasattr(ConfessionsStore, removed_store_attr)
 
     assert Confessions.confessadmin.hidden is True
     assert set(Confessions.confessadmin.all_commands.keys()) == {
@@ -626,8 +635,8 @@ def test_store_wal_mode_shared_counter_and_reopen_persistence(tmp_path):
         assert (n1, n2, n3) == (3418, 3419, 3420)
         assert store1.get_next_number() == 3421
 
-        store1.save_entry(n1, "confession", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 5001, 111, content="first")
-        store1.save_entry(n2, "poll", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 5002, 222, content="q?")
+        store1.save_entry(n1, "confession", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 5001, content="first")
+        store1.save_entry(n2, "poll", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 5002, content="q?")
         store1.create_poll(n2, "q?", ["Yes", "No"], 1_800_000_000.0, 5002, MTS_CONFESSIONS_CHANNEL_ID)
         store1.save_entry(
             n3,
@@ -635,39 +644,366 @@ def test_store_wal_mode_shared_counter_and_reopen_persistence(tmp_path):
             MTS_GUILD_ID,
             9001,
             5003,
-            333,
             content="reply text",
             thread_id=9001,
             parent_number=n1,
         )
         store1.set_latest_sticky(5002, n2)
-        store1.ban_user(MTS_GUILD_ID, 999, banned_by=1, reason="spam", source_number=n1)
 
         with pytest.raises(ValueError):
             store1.set_next_number(0)
     finally:
         store1.close()
 
-    # Reopen from disk and confirm everything persisted
+    # Reopen from disk and confirm everything persisted without author_id or bans
     store2 = ConfessionsStore(db_path)
     try:
+        cols = [r["name"] for r in store2._conn.execute("PRAGMA table_info(entries)").fetchall()]
+        assert "author_id" not in cols
+        tables = {
+            r["name"]
+            for r in store2._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert "bans" not in tables
+
         assert store2.get_next_number() == 3421
         assert store2.allocate_number() == 3421
         assert store2.get_latest_sticky() == (5002, 3419)
-        assert store2.get_entry(3418).kind == "confession"
+        entry1 = store2.get_entry(3418)
+        assert entry1 is not None and entry1.kind == "confession"
+        assert not hasattr(entry1, "author_id")
         assert store2.get_entry(3419).kind == "poll"
         assert store2.get_entry(3420).parent_number == 3418
         assert store2.get_entry_by_message_id(5003).number == 3420
         assert store2.get_poll(3419).options == ("Yes", "No")
-        assert store2.is_banned(MTS_GUILD_ID, 999) is True
         summary = store2.get_status_summary(MTS_GUILD_ID)
         assert "enabled" not in summary
+        assert "banned_users" not in summary
         assert summary["confessions_channel_id"] == MTS_CONFESSIONS_CHANNEL_ID
         assert summary["next_number"] == 3422
         assert summary["active_polls"] == 1
-        assert summary["banned_users"] == 1
     finally:
         store2.close()
+
+
+def test_store_migration_removes_author_id_and_bans_idempotently_and_preserves_data(tmp_path):
+    legacy_db = tmp_path / "legacy_privacy.sqlite3"
+    secret_author_1 = 98765432109876543
+    secret_author_2 = 87654321098765432
+    secret_banned_user = 76543210987654321
+    secret_ban_reason = "unique-legacy-ban-reason-marker"
+
+    # Build a legacy database with the old schema (author_id NOT NULL + bans table)
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.execute("PRAGMA journal_mode=WAL;")
+        conn.executescript(
+            """
+            CREATE TABLE meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+            CREATE TABLE entries (
+                number INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                thread_id INTEGER,
+                parent_number INTEGER,
+                author_id INTEGER NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                has_image INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                deleted_at REAL
+            );
+            CREATE INDEX idx_entries_message_id ON entries(message_id);
+            CREATE TABLE polls (
+                entry_number INTEGER PRIMARY KEY,
+                question TEXT NOT NULL,
+                options_json TEXT NOT NULL,
+                ends_at REAL NOT NULL,
+                ended INTEGER NOT NULL DEFAULT 0,
+                message_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL
+            );
+            CREATE TABLE poll_votes (
+                entry_number INTEGER NOT NULL,
+                voter_id INTEGER NOT NULL,
+                option_index INTEGER NOT NULL,
+                voted_at REAL NOT NULL,
+                PRIMARY KEY (entry_number, voter_id)
+            );
+            CREATE TABLE bans (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                banned_by INTEGER NOT NULL,
+                banned_at REAL NOT NULL,
+                reason TEXT,
+                source_number INTEGER,
+                PRIMARY KEY (guild_id, user_id)
+            );
+            """
+        )
+        with conn:
+            conn.executemany(
+                "INSERT INTO meta (key, value) VALUES (?, ?)",
+                (
+                    ("next_number", "4105"),
+                    ("latest_sticky_message_id", "88002"),
+                    ("latest_sticky_entry_number", "4103"),
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO entries (
+                    number, kind, guild_id, channel_id, message_id,
+                    thread_id, parent_number, author_id, content,
+                    has_image, created_at, deleted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    4102,
+                    "confession",
+                    MTS_GUILD_ID,
+                    MTS_CONFESSIONS_CHANNEL_ID,
+                    88001,
+                    99001,
+                    None,
+                    secret_author_1,
+                    "Preserved confession",
+                    1,
+                    1_750_000_000.0,
+                    None,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO entries (
+                    number, kind, guild_id, channel_id, message_id,
+                    thread_id, parent_number, author_id, content,
+                    has_image, created_at, deleted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    4103,
+                    "poll",
+                    MTS_GUILD_ID,
+                    MTS_CONFESSIONS_CHANNEL_ID,
+                    88002,
+                    None,
+                    None,
+                    secret_author_2,
+                    "Preserved poll?",
+                    0,
+                    1_750_000_100.0,
+                    None,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO entries (
+                    number, kind, guild_id, channel_id, message_id,
+                    thread_id, parent_number, author_id, content,
+                    has_image, created_at, deleted_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    4104,
+                    "reply",
+                    MTS_GUILD_ID,
+                    99001,
+                    88003,
+                    99001,
+                    4102,
+                    secret_author_2,
+                    "Preserved reply",
+                    0,
+                    1_750_000_200.0,
+                    None,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO polls (
+                    entry_number, question, options_json, ends_at,
+                    ended, message_id, channel_id
+                ) VALUES (?, ?, ?, ?, 0, ?, ?)
+                """,
+                (
+                    4103,
+                    "Preserved poll?",
+                    json.dumps(["Alpha", "Beta"]),
+                    1_750_086_500.0,
+                    88002,
+                    MTS_CONFESSIONS_CHANNEL_ID,
+                ),
+            )
+            conn.execute(
+                """
+                INSERT INTO poll_votes (entry_number, voter_id, option_index, voted_at)
+                VALUES (?, ?, ?, ?)
+                """,
+                (4103, 55501, 0, 1_750_000_150.0),
+            )
+            conn.execute(
+                """
+                INSERT INTO bans (guild_id, user_id, banned_by, banned_at, reason, source_number)
+                VALUES (?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    MTS_GUILD_ID,
+                    secret_banned_user,
+                    1,
+                    1_750_000_050.0,
+                    secret_ban_reason,
+                    4102,
+                ),
+            )
+    finally:
+        conn.close()
+
+    # Open with ConfessionsStore -> runs privacy migration
+    store = ConfessionsStore(legacy_db)
+    try:
+        cols = [r["name"] for r in store._conn.execute("PRAGMA table_info(entries)").fetchall()]
+        assert "author_id" not in cols
+        tables = {
+            r["name"]
+            for r in store._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            ).fetchall()
+        }
+        assert "bans" not in tables
+
+        # All other data preserved intact
+        assert store.get_next_number() == 4105
+        assert store.get_latest_sticky() == (88002, 4103)
+
+        e_conf = store.get_entry(4102)
+        assert e_conf is not None
+        assert e_conf.kind == "confession"
+        assert e_conf.message_id == 88001
+        assert e_conf.thread_id == 99001
+        assert e_conf.content == "Preserved confession"
+        assert e_conf.has_image is True
+        assert not hasattr(e_conf, "author_id")
+
+        e_poll = store.get_entry(4103)
+        assert e_poll is not None and e_poll.kind == "poll"
+        e_reply = store.get_entry(4104)
+        assert e_reply is not None and e_reply.parent_number == 4102
+
+        poll = store.get_poll(4103)
+        assert poll is not None
+        assert poll.question == "Preserved poll?"
+        assert poll.options == ("Alpha", "Beta")
+        assert store.get_poll_vote_counts(4103) == [1, 0]
+
+        # Existing voter can still change their single vote; second voter adds a vote
+        changed, counts = store.record_vote(4103, 55501, 1, voted_at=1_750_000_300.0)
+        assert changed is True
+        assert counts == [0, 1]
+        changed2, counts2 = store.record_vote(4103, 55502, 0, voted_at=1_750_000_310.0)
+        assert changed2 is True
+        assert counts2 == [1, 1]
+    finally:
+        store.close()
+
+    # Check raw SQLite files on disk do not retain old ban reason or author ID bytes
+    raw_bytes = b"".join(p.read_bytes() for p in tmp_path.glob("legacy_privacy.sqlite3*"))
+    assert secret_ban_reason.encode("utf-8") not in raw_bytes
+    assert secret_author_1.to_bytes(8, "big") not in raw_bytes
+    assert secret_author_2.to_bytes(8, "big") not in raw_bytes
+    assert secret_banned_user.to_bytes(8, "big") not in raw_bytes
+
+    # Reopening is completely idempotent and preserves all data
+    reopened = ConfessionsStore(legacy_db)
+    try:
+        cols2 = [r["name"] for r in reopened._conn.execute("PRAGMA table_info(entries)").fetchall()]
+        assert "author_id" not in cols2
+        assert reopened.get_next_number() == 4105
+        assert reopened.get_latest_sticky() == (88002, 4103)
+        assert reopened.get_entry(4102).content == "Preserved confession"
+        assert reopened.get_poll_vote_counts(4103) == [1, 1]
+    finally:
+        reopened.close()
+
+
+def test_store_migration_survives_checkpoint_failure(tmp_path, monkeypatch):
+    legacy_db = tmp_path / "checkpoint_fail.sqlite3"
+    conn = sqlite3.connect(legacy_db)
+    try:
+        conn.executescript(
+            """
+            CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE entries (
+                number INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL,
+                guild_id INTEGER NOT NULL,
+                channel_id INTEGER NOT NULL,
+                message_id INTEGER NOT NULL,
+                thread_id INTEGER,
+                parent_number INTEGER,
+                author_id INTEGER NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                has_image INTEGER NOT NULL DEFAULT 0,
+                created_at REAL NOT NULL,
+                deleted_at REAL
+            );
+            CREATE TABLE bans (
+                guild_id INTEGER NOT NULL,
+                user_id INTEGER NOT NULL,
+                banned_by INTEGER NOT NULL,
+                banned_at REAL NOT NULL,
+                reason TEXT,
+                source_number INTEGER,
+                PRIMARY KEY (guild_id, user_id)
+            );
+            """
+        )
+        with conn:
+            conn.execute(
+                """
+                INSERT INTO entries VALUES (1, 'confession', ?, ?, 101, NULL, NULL, 999999, 'hi', 0, 1.0, NULL)
+                """,
+                (MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID),
+            )
+    finally:
+        conn.close()
+
+    called = {"count": 0}
+    orig_checkpoint = ConfessionsStore._checkpoint_wal
+
+    def _failing_checkpoint(self):
+        called["count"] += 1
+        # Simulate sqlite3.Error inside PRAGMA wal_checkpoint without crashing startup
+        orig_exec = self._conn.execute
+
+        class _FailingConn:
+            def execute(self, sql, *args, **kwargs):
+                if "wal_checkpoint" in sql:
+                    raise sqlite3.OperationalError("database is locked")
+                return orig_exec(sql, *args, **kwargs)
+
+        real_conn = self._conn
+        self._conn = _FailingConn()
+        try:
+            orig_checkpoint(self)
+        finally:
+            self._conn = real_conn
+
+    monkeypatch.setattr(ConfessionsStore, "_checkpoint_wal", _failing_checkpoint)
+    store = ConfessionsStore(legacy_db)
+    try:
+        assert called["count"] == 1
+        cols = [r["name"] for r in store._conn.execute("PRAGMA table_info(entries)").fetchall()]
+        assert "author_id" not in cols
+        assert store.get_entry(1).content == "hi"
+    finally:
+        store.close()
 
 
 def test_fresh_store_posts_immediately_to_live_confessions_and_legacy_db_ignored(tmp_path):
@@ -694,7 +1030,7 @@ def test_fresh_store_posts_immediately_to_live_confessions_and_legacy_db_ignored
         store_fresh.close()
 
     # 2. Existing DB with legacy enabled=0, redirected channel, legacy sticky in other channel,
-    #    preserved counter/entries/polls/votes/bans
+    #    preserved counter/entries/polls/votes
     legacy_dir = tmp_path / "legacy"
     legacy_dir.mkdir()
     legacy_db = legacy_dir / "confessions.sqlite3"
@@ -702,11 +1038,10 @@ def test_fresh_store_posts_immediately_to_live_confessions_and_legacy_db_ignored
     other_channel_id = 555555555555555555
     try:
         seed.set_next_number(4100)
-        seed.save_entry(4098, "confession", MTS_GUILD_ID, other_channel_id, 77001, 101, content="old test entry")
-        seed.save_entry(4099, "poll", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 77002, 101, content="Due live poll?")
+        seed.save_entry(4098, "confession", MTS_GUILD_ID, other_channel_id, 77001, content="old test entry")
+        seed.save_entry(4099, "poll", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 77002, content="Due live poll?")
         seed.create_poll(4099, "Due live poll?", ["A", "B"], 1_749_999_990.0, 77002, MTS_CONFESSIONS_CHANNEL_ID)
         seed.record_vote(4099, 202, 0, voted_at=1_749_999_000.0)
-        seed.ban_user(MTS_GUILD_ID, 888, banned_by=1, reason="legacy ban")
         seed.set_latest_sticky(77001, 4098)
         with seed._conn:
             seed._conn.execute(
@@ -763,7 +1098,6 @@ def test_fresh_store_posts_immediately_to_live_confessions_and_legacy_db_ignored
         assert store.get_entry(4098) is not None
         assert store.get_poll(4099) is not None
         assert store.get_poll_vote_counts(4099) == [1, 0]
-        assert store.is_banned(MTS_GUILD_ID, 888) is True
 
         async def run_legacy():
             # Normal confession posts to LIVE #confessions (#4100), never redirected channel,
@@ -792,7 +1126,7 @@ def test_fresh_store_posts_immediately_to_live_confessions_and_legacy_db_ignored
 
             # Reply to an entry in another channel stays in its parent's thread
             inter3 = _make_interaction(alice, bot=bot)
-            await cog.reply.callback(cog, inter3, 4098, "Reply stays on parent thread")
+            await cog.submit_reply(inter3, target_number=4098, text="Reply stays on parent thread")
             assert other_sticky_msg.thread is not None
             assert len(other_sticky_msg.thread.sent) == 1
 
@@ -929,9 +1263,9 @@ def test_poll_creation_voting_vote_change_and_24h_expiry(tmp_path):
     carol = FakeMember(103)
     try:
         async def run():
-            # /poll opens PollModal
+            # Sticky poll button opens PollModal
             inter_open = _make_interaction(alice, bot=bot)
-            await cog.poll.callback(cog, inter_open)
+            await cog.handle_sticky_poll_button(inter_open)
             assert len(inter_open.response.modals) == 1
             assert isinstance(inter_open.response.modals[0], PollModal)
 
@@ -1143,9 +1477,9 @@ def test_reply_thread_creation_reuse_and_older_confessions(tmp_path):
             msg_old = channel.sent[0]["message"]
             await cog.submit_confession(_make_interaction(bob, bot=bot), text="Newer confession")
 
-            # /reply with reply=None opens ReplyModal prefilled with default_target
+            # Reply button opens ReplyModal prefilled with default_target
             inter_modal = _make_interaction(bob, bot=bot)
-            await cog.reply.callback(cog, inter_modal, 3418, None)
+            await cog.handle_reply_button(inter_modal, 3418)
             assert len(inter_modal.response.modals) == 1
             modal = inter_modal.response.modals[0]
             assert isinstance(modal, ReplyModal)
@@ -1153,7 +1487,7 @@ def test_reply_thread_creation_reuse_and_older_confessions(tmp_path):
 
             # First reply to older confession #3418 -> creates public thread with 3-day archive (4320)
             inter_r1 = _make_interaction(bob, bot=bot)
-            await cog.reply.callback(cog, inter_r1, 3418, "First anonymous reply!")
+            await cog.submit_reply(inter_r1, target_number=3418, text="First anonymous reply!")
             assert len(msg_old.create_thread_calls) == 1
             assert msg_old.create_thread_calls[0] == {
                 "name": "Confession Replies (#3418)",
@@ -1178,17 +1512,23 @@ def test_reply_thread_creation_reuse_and_older_confessions(tmp_path):
 
             # Second reply to #3418 reuses existing thread (no second create_thread call)
             inter_r2 = _make_interaction(alice, bot=bot)
-            await cog.reply.callback(cog, inter_r2, 3418, "Second reply in same thread")
+            await cog.submit_reply(inter_r2, target_number=3418, text="Second reply in same thread")
             assert len(msg_old.create_thread_calls) == 1
             assert len(thread.sent) == 2
             assert thread.sent[1]["embed"].title == "Anonymous Reply (#3421)"
 
             # Replying using a reply's number (#3420) resolves cleanly to parent #3418's thread
             inter_r3 = _make_interaction(bob, bot=bot)
-            await cog.reply.callback(cog, inter_r3, 3420, "Replying via reply number")
+            await cog.submit_reply(inter_r3, target_number=3420, text="Replying via reply number")
             assert len(thread.sent) == 3
             assert thread.sent[2]["embed"].title == "Anonymous Reply (#3422)"
             assert store.get_entry(3422).parent_number == 3418
+
+            # None of the created entries store author_id
+            for num in (3418, 3419, 3420, 3421, 3422):
+                entry = store.get_entry(num)
+                assert entry is not None
+                assert not hasattr(entry, "author_id")
 
         asyncio.run(run())
     finally:
@@ -1235,7 +1575,7 @@ def test_dynamic_items_restart_persistence_and_lifecycle(tmp_path):
             assert b_vote.option_index == 2
             assert b_vote.custom_id == "confess:poll:3419:2"
 
-            # cog_load registers dynamic items and Delete context menu
+            # cog_load registers dynamic items and does NOT register any Delete context menu
             await cog.cog_load()
             assert set(bot.dynamic_items) == {
                 StickyConfessButton,
@@ -1243,14 +1583,13 @@ def test_dynamic_items_restart_persistence_and_lifecycle(tmp_path):
                 ReplyButton,
                 PollVoteButton,
             }
-            cm = bot.tree.get_command("Delete", type=discord.AppCommandType.message)
-            assert cm is not None
-            assert cm.default_permissions == discord.Permissions(manage_messages=True)
+            assert bot.tree.commands == {}
+            assert bot.tree.get_command("Delete", type=discord.AppCommandType.message) is None
 
-            # cog_unload cleans them up
+            # cog_unload cleans up dynamic items
             await cog.cog_unload()
             assert bot.dynamic_items == []
-            assert bot.tree.get_command("Delete", type=discord.AppCommandType.message) is None
+            assert bot.tree.commands == {}
 
         asyncio.run(run())
     finally:
@@ -1258,99 +1597,303 @@ def test_dynamic_items_restart_persistence_and_lifecycle(tmp_path):
 
 
 # ----------------------------------------------------------------------
-# Moderation: /confess-delete, Apps > Delete, /confess-ban, /confess-unban
+# Discord-native deletion: raw delete, bulk delete, offline parent, deleted poll
 # ----------------------------------------------------------------------
 
 
-def test_mod_delete_context_menu_ban_and_unban(tmp_path):
-    store, bot, channel, cog, _ = _setup_cog(tmp_path)
-    alice = FakeMember(101, name="secret_alice", display_name="SecretAlice")
-    bob = FakeMember(102, name="bob", display_name="Bob")
-    mod = FakeMember(999, name="mod", display_name="Mod", manage_messages=True)
+def _raw_delete_event(guild_id: int | None, channel_id: int, message_id: int) -> SimpleNamespace:
+    return SimpleNamespace(guild_id=guild_id, channel_id=channel_id, message_id=message_id)
+
+
+def _raw_bulk_delete_event(
+    guild_id: int | None,
+    channel_id: int,
+    message_ids: set[int] | list[int],
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        guild_id=guild_id,
+        channel_id=channel_id,
+        message_ids=set(message_ids),
+    )
+
+
+def test_raw_delete_and_bulk_delete_mark_entries_end_polls_and_clear_sticky(tmp_path):
+    store, bot, channel, cog, _clock = _setup_cog(tmp_path)
+    alice = FakeMember(101, name="alice")
+    bob = FakeMember(102, name="bob")
     try:
         async def run():
-            # Alice posts #3418 and #3419
-            await cog.submit_confession(_make_interaction(alice, bot=bot), text="First secret")
+            # Post confession #3418, poll #3419, confession #3420 (sticky), and reply #3421 on #3418
+            await cog.submit_confession(_make_interaction(alice, bot=bot), text="Confession one")
             msg1 = channel.sent[0]["message"]
-            await cog.submit_confession(_make_interaction(alice, bot=bot), text="Second secret")
+            await cog.submit_poll(
+                _make_interaction(alice, bot=bot),
+                question="Poll two?",
+                options=["Yes", "No"],
+            )
             msg2 = channel.sent[1]["message"]
+            await cog.submit_confession(_make_interaction(bob, bot=bot), text="Sticky confession three")
+            msg3 = channel.sent[2]["message"]
+            await cog.submit_reply(_make_interaction(bob, bot=bot), target_number=3418, text="Reply four")
+            thread = msg1.thread
+            assert thread is not None
+            reply_msg = thread.sent[0]["message"]
 
-            # Non-mod cannot use /confess-delete or context menu
-            inter_no_perm = _make_interaction(bob, bot=bot, manage_messages=False)
-            await cog.confess_delete.callback(cog, inter_no_perm, 3418)
-            assert msg1.deleted is False
-            assert "manage messages" in _all_replies(inter_no_perm)[0]["content"].lower()
+            assert store.get_latest_sticky() == (msg3.id, 3420)
 
-            # Mod uses /confess-delete on #3418
-            inter_del = _make_interaction(mod, bot=bot)
-            await cog.confess_delete.callback(cog, inter_del, 3418)
-            assert msg1.deleted is True
-            assert store.get_entry(3418).is_deleted is True
-            assert "deleted #3418" in _all_replies(inter_del)[0]["content"].lower()
+            # Unrelated channel & DM delete events are ignored
+            unrelated_thread = FakeThread(777001, "General Thread", parent_id=999000)
+            bot.channels[unrelated_thread.id] = unrelated_thread
+            await cog.on_raw_message_delete(_raw_delete_event(MTS_GUILD_ID, 999000, msg1.id))
+            await cog.on_raw_message_delete(_raw_delete_event(MTS_GUILD_ID, unrelated_thread.id, reply_msg.id))
+            await cog.on_raw_message_delete(_raw_delete_event(None, MTS_CONFESSIONS_CHANNEL_ID, msg1.id))
+            await cog.on_raw_message_delete(_raw_delete_event(123456789, MTS_CONFESSIONS_CHANNEL_ID, msg1.id))
+            assert store.get_entry(3418).is_deleted is False
+            assert store.get_entry(3421).is_deleted is False
+            assert store.get_latest_sticky() == (msg3.id, 3420)
 
-            # Mod uses right-click Apps > Delete context menu on #3419
-            inter_cm = _make_interaction(mod, bot=bot)
-            await cog.delete_confession_context_menu(inter_cm, msg2)
-            assert msg2.deleted is True
+            # Single raw delete of reply #3421 inside reply thread marks ONLY reply #3421 deleted
+            await cog.on_raw_message_delete(_raw_delete_event(MTS_GUILD_ID, thread.id, reply_msg.id))
+            assert store.get_entry(3421).is_deleted is True
+            assert store.get_entry(3418).is_deleted is False
+            assert store.get_latest_sticky() == (msg3.id, 3420)
+
+            # Single raw delete of poll #3419 (not sticky) marks it deleted, ends poll, keeps sticky #3420
+            await cog.on_raw_message_delete(_raw_delete_event(MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, msg2.id))
             assert store.get_entry(3419).is_deleted is True
-            assert "deleted #3419" in _all_replies(inter_cm)[0]["content"].lower()
+            assert store.get_poll(3419).ended is True
+            assert store.get_latest_sticky() == (msg3.id, 3420)
 
-            # Context menu on an untracked message responds cleanly
-            untracked = FakeMessage(999999, channel=channel)
-            inter_cm_bad = _make_interaction(mod, bot=bot)
-            await cog.delete_confession_context_menu(inter_cm_bad, untracked)
-            assert untracked.deleted is False
-            assert "not a tracked" in _all_replies(inter_cm_bad)[0]["content"].lower()
+            # Voting on deleted poll #3419 is rejected privately
+            inter_vote = _make_interaction(alice, bot=bot)
+            await cog.handle_poll_vote(inter_vote, 3419, 0)
+            replies = _all_replies(inter_vote)
+            assert len(replies) == 1
+            assert replies[0]["ephemeral"] is True
+            assert "removed" in replies[0]["content"].lower()
+            assert store.get_poll_vote_counts(3419) == [0, 0]
 
-            # Mod bans author of #3418 by confession number — MUST NOT leak author identity!
-            inter_ban_num = _make_interaction(mod, bot=bot)
-            await cog.confess_ban.callback(cog, inter_ban_num, 3418, None, "spamming")
-            ban_reply = _all_replies(inter_ban_num)[0]["content"]
-            assert _all_replies(inter_ban_num)[0]["ephemeral"] is True
-            assert "#3418" in ban_reply
-            assert "101" not in ban_reply
-            assert "secret_alice" not in ban_reply.lower()
-            assert "secretalice" not in ban_reply.lower()
-            assert store.is_banned(MTS_GUILD_ID, alice.id) is True
+            # Bulk delete of confession #3418 and sticky confession #3420 marks both deleted & clears sticky
+            await cog.on_raw_bulk_message_delete(
+                _raw_bulk_delete_event(MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, {msg1.id, msg3.id, 9999999})
+            )
+            assert store.get_entry(3418).is_deleted is True
+            assert store.get_entry(3420).is_deleted is True
+            assert store.get_latest_sticky() == (None, None)
 
-            # Banned user (Alice) is rejected from confess, poll, reply, and buttons
-            for fn in (
-                lambda inter: cog.confess.callback(cog, inter, "blocked", None),
-                lambda inter: cog.poll.callback(cog, inter),
-                lambda inter: cog.reply.callback(cog, inter, 3418, "blocked"),
-                lambda inter: cog.handle_sticky_confess_button(inter),
-                lambda inter: cog.handle_sticky_poll_button(inter),
-                lambda inter: cog.handle_reply_button(inter, 3418),
-            ):
-                inter_b = _make_interaction(alice, bot=bot)
-                await fn(inter_b)
-                replies = _all_replies(inter_b)
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_cross_server_deletion_events_are_strictly_isolated(tmp_path):
+    mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(tmp_path)
+    alice = FakeMember(101, name="alice")
+    try:
+        mts_store.set_next_number(42)
+        support_store.set_next_number(42)
+
+        async def run():
+            # Post colliding confession #42 and poll #43 (same numbers AND same FakeTextChannel message IDs)
+            await cog.submit_confession(
+                _make_interaction(alice, bot=bot, guild_id=MTS_GUILD_ID), text="MTS #42"
+            )
+            await cog.submit_confession(
+                _make_interaction(alice, bot=bot, guild_id=SUPPORT_GUILD_ID), text="Support #42"
+            )
+            await cog.submit_poll(
+                _make_interaction(alice, bot=bot, guild_id=MTS_GUILD_ID),
+                question="MTS poll #43?",
+                options=["A", "B"],
+            )
+            await cog.submit_poll(
+                _make_interaction(alice, bot=bot, guild_id=SUPPORT_GUILD_ID),
+                question="Support poll #43?",
+                options=["X", "Y"],
+            )
+
+            mts_m42, mts_m43 = mts_channel.sent[0]["message"], mts_channel.sent[1]["message"]
+            sup_m42, sup_m43 = support_channel.sent[0]["message"], support_channel.sent[1]["message"]
+            assert mts_m42.id == sup_m42.id
+            assert mts_m43.id == sup_m43.id
+
+            # Mismatched guild/channel events are ignored by both servers
+            await cog.on_raw_message_delete(
+                _raw_delete_event(SUPPORT_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, mts_m42.id)
+            )
+            await cog.on_raw_message_delete(
+                _raw_delete_event(MTS_GUILD_ID, SUPPORT_TEST_CHANNEL_ID, sup_m42.id)
+            )
+            assert mts_store.get_entry(42).is_deleted is False
+            assert support_store.get_entry(42).is_deleted is False
+
+            # Deleting #42 and #43 in Support ONLY affects Support
+            await cog.on_raw_bulk_message_delete(
+                _raw_bulk_delete_event(SUPPORT_GUILD_ID, SUPPORT_TEST_CHANNEL_ID, {sup_m42.id, sup_m43.id})
+            )
+            assert support_store.get_entry(42).is_deleted is True
+            assert support_store.get_entry(43).is_deleted is True
+            assert support_store.get_poll(43).ended is True
+            assert support_store.get_latest_sticky() == (None, None)
+
+            assert mts_store.get_entry(42).is_deleted is False
+            assert mts_store.get_entry(43).is_deleted is False
+            assert mts_store.get_poll(43).ended is False
+            assert mts_store.get_latest_sticky() == (mts_m43.id, 43)
+
+        asyncio.run(run())
+    finally:
+        mts_store.close()
+        support_store.close()
+
+
+def test_reply_refuses_missing_parent_with_and_without_thread_and_handles_transient_errors(tmp_path):
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
+    alice = FakeMember(101, name="alice")
+    bob = FakeMember(102, name="bob")
+    try:
+        async def run():
+            # 1. Confession #3418 WITHOUT an existing thread, deleted while bot was offline
+            await cog.submit_confession(_make_interaction(alice, bot=bot), text="Deleted before any reply")
+            msg_no_thread = channel.sent[0]["message"]
+            channel.messages.pop(msg_no_thread.id)  # Simulate offline Discord deletion (no raw event)
+
+            next_before = store.get_next_number()
+            inter1 = _make_interaction(bob, bot=bot)
+            await cog.submit_reply(inter1, target_number=3418, text="Should be refused")
+            r1 = _all_replies(inter1)
+            assert len(r1) == 1 and r1[0]["ephemeral"] is True
+            assert "removed" in r1[0]["content"].lower()
+            assert store.get_entry(3418).is_deleted is True
+            assert store.get_next_number() == next_before  # No counter number consumed!
+            assert store.get_latest_sticky() == (None, None)
+
+            # 2. Confession #3419 WITH an existing reply thread, then parent deleted while offline
+            await cog.submit_confession(_make_interaction(alice, bot=bot), text="Has thread then deleted")
+            msg_with_thread = channel.sent[1]["message"]
+            await cog.submit_reply(_make_interaction(bob, bot=bot), target_number=3419, text="Initial reply")
+            thread = msg_with_thread.thread
+            assert thread is not None and len(thread.sent) == 1
+            assert store.get_entry(3419).thread_id == thread.id
+
+            # Delete parent message while leaving reply thread alive
+            channel.messages.pop(msg_with_thread.id)
+            next_before_2 = store.get_next_number()
+
+            inter2 = _make_interaction(alice, bot=bot)
+            await cog.submit_reply(inter2, target_number=3419, text="Reply after parent vanished")
+            r2 = _all_replies(inter2)
+            assert len(r2) == 1 and r2[0]["ephemeral"] is True
+            assert "removed" in r2[0]["content"].lower()
+            assert store.get_entry(3419).is_deleted is True
+            assert len(thread.sent) == 1  # Nothing posted to the orphaned thread
+            assert store.get_next_number() == next_before_2  # Counter untouched!
+
+            # 2b. Replying via a reply number when parent vanished offline is also refused
+            await cog.submit_confession(_make_interaction(alice, bot=bot), text="Parent for reply-num test")
+            msg_parent_b = channel.sent[2]["message"]
+            parent_b_num = store.get_entry_by_message_id(msg_parent_b.id).number
+            await cog.submit_reply(_make_interaction(bob, bot=bot), target_number=parent_b_num, text="Child reply")
+            child_reply_num = store.get_entry_by_message_id(msg_parent_b.thread.sent[0]["message"].id).number
+            channel.messages.pop(msg_parent_b.id)
+            next_before_2b = store.get_next_number()
+
+            inter2b = _make_interaction(alice, bot=bot)
+            await cog.submit_reply(inter2b, target_number=child_reply_num, text="Reply via child num")
+            r2b = _all_replies(inter2b)
+            assert len(r2b) == 1 and r2b[0]["ephemeral"] is True
+            assert "removed" in r2b[0]["content"].lower()
+            assert store.get_entry(parent_b_num).is_deleted is True
+            assert store.get_next_number() == next_before_2b
+
+            # 3. Transient fetch error must NOT mark entry deleted or consume counter
+            await cog.submit_confession(_make_interaction(alice, bot=bot), text="Still alive")
+            msg_alive = channel.sent[3]["message"]
+            next_before_3 = store.get_next_number()
+            orig_fetch = channel.fetch_message
+
+            async def flaky_fetch(message_id: int):
+                raise discord.HTTPException(SimpleNamespace(status=503, reason="Service Unavailable"), "transient")
+
+            msg_alive_num = store.get_entry_by_message_id(msg_alive.id).number
+            channel.fetch_message = flaky_fetch
+            try:
+                inter3 = _make_interaction(bob, bot=bot)
+                await cog.submit_reply(inter3, target_number=msg_alive_num, text="Transient test")
+                r3 = _all_replies(inter3)
+                assert len(r3) == 1 and r3[0]["ephemeral"] is True
+                assert "try again" in r3[0]["content"].lower()
+                assert store.get_entry(msg_alive_num).is_deleted is False
+                assert store.get_next_number() == next_before_3
+            finally:
+                channel.fetch_message = orig_fetch
+
+            # Once transient issue clears, replying to that same confession succeeds
+            inter4 = _make_interaction(bob, bot=bot)
+            await cog.submit_reply(inter4, target_number=msg_alive_num, text="Works now!")
+            assert store.get_entry(msg_alive_num).is_deleted is False
+            assert msg_alive.thread is not None and len(msg_alive.thread.sent) == 1
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_ending_and_voting_on_deleted_poll_behaves_safely(tmp_path, caplog):
+    clock = [1_750_000_000.0]
+    store, bot, channel, cog, _ = _setup_cog(tmp_path, now_ref=clock)
+    alice = FakeMember(101, name="alice")
+    try:
+        async def run():
+            # 1. Poll #3418 whose message is gone when fetch_message runs at expiry
+            await cog.submit_poll(
+                _make_interaction(alice, bot=bot),
+                question="Vanished before fetch?",
+                options=["Yes", "No"],
+            )
+            poll_msg_1 = channel.sent[0]["message"]
+            channel.messages.pop(poll_msg_1.id)
+
+            # 2. Poll #3419 whose message vanishes during edit() at expiry
+            await cog.submit_poll(
+                _make_interaction(alice, bot=bot),
+                question="Vanished during edit?",
+                options=["Left", "Right"],
+            )
+            poll_msg_2 = channel.sent[1]["message"]
+
+            async def edit_not_found(**kwargs):
+                raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "unknown")
+
+            poll_msg_2.edit = edit_not_found
+
+            sent_count_before = len(channel.sent)
+            clock[0] += POLL_DURATION_SECONDS + 10.0
+
+            with caplog.at_level(logging.WARNING, logger="cogs.confessions"):
+                ended = await cog.process_due_polls()
+
+            assert ended == [3418, 3419]
+            assert store.get_poll(3418).ended is True
+            assert store.get_entry(3418).is_deleted is True
+            assert store.get_poll(3419).ended is True
+            assert store.get_entry(3419).is_deleted is True
+            assert store.get_latest_sticky() == (None, None)
+            # Never reposted!
+            assert len(channel.sent) == sent_count_before
+            # Quietly handled (no warning logs for NotFound)
+            assert caplog.records == []
+
+            # Voting on either deleted poll is rejected privately
+            for poll_num in (3418, 3419):
+                inter_v = _make_interaction(alice, bot=bot)
+                await cog.handle_poll_vote(inter_v, poll_num, 0)
+                replies = _all_replies(inter_v)
                 assert len(replies) == 1
                 assert replies[0]["ephemeral"] is True
-                assert "banned" in replies[0]["content"].lower()
-                assert inter_b.response.modals == []
-
-            # Unban by confession number (without leaking identity)
-            inter_unban_num = _make_interaction(mod, bot=bot)
-            await cog.confess_unban.callback(cog, inter_unban_num, 3418, None)
-            unban_reply = _all_replies(inter_unban_num)[0]["content"]
-            assert "101" not in unban_reply
-            assert "secret_alice" not in unban_reply.lower()
-            assert store.is_banned(MTS_GUILD_ID, alice.id) is False
-
-            # Alice can confess again after unban
-            inter_ok = _make_interaction(alice, bot=bot)
-            await cog.confess.callback(cog, inter_ok, "I am back", None)
-            assert store.get_entry(3420) is not None
-
-            # Ban and unban directly by user
-            inter_ban_u = _make_interaction(mod, bot=bot)
-            await cog.confess_ban.callback(cog, inter_ban_u, None, bob, "trolling")
-            assert store.is_banned(MTS_GUILD_ID, bob.id) is True
-
-            inter_unban_u = _make_interaction(mod, bot=bot)
-            await cog.confess_unban.callback(cog, inter_unban_u, None, bob)
-            assert store.is_banned(MTS_GUILD_ID, bob.id) is False
+                assert "removed" in replies[0]["content"].lower()
+                with pytest.raises(ValueError, match="deleted"):
+                    store.record_vote(poll_num, alice.id, 0)
 
         asyncio.run(run())
     finally:
@@ -1365,29 +1908,24 @@ def test_mod_delete_context_menu_ban_and_unban(tmp_path):
 def test_non_mts_guild_and_dm_rejection(tmp_path):
     mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(tmp_path)
     alice = FakeMember(101, manage_messages=True)
-    dummy_msg = FakeMessage(55555, channel=mts_channel)
     try:
         async def run():
             for bad_gid in (None, 1234567890):
-                for call, expected_msg in (
-                    (lambda inter: cog.confess.callback(cog, inter, "hi", None), UNSUPPORTED_GUILD_MESSAGE),
-                    (lambda inter: cog.poll.callback(cog, inter), UNSUPPORTED_GUILD_MESSAGE),
-                    (lambda inter: cog.reply.callback(cog, inter, 3418, "hi"), UNSUPPORTED_GUILD_MESSAGE),
-                    (lambda inter: cog.handle_sticky_confess_button(inter), UNSUPPORTED_GUILD_MESSAGE),
-                    (lambda inter: cog.handle_sticky_poll_button(inter), UNSUPPORTED_GUILD_MESSAGE),
-                    (lambda inter: cog.handle_reply_button(inter, 3418), UNSUPPORTED_GUILD_MESSAGE),
-                    (lambda inter: cog.handle_poll_vote(inter, 3418, 0), UNSUPPORTED_GUILD_MESSAGE),
-                    (lambda inter: cog.confess_delete.callback(cog, inter, 3418), UNSUPPORTED_MOD_GUILD_MESSAGE),
-                    (lambda inter: cog.delete_confession_context_menu(inter, dummy_msg), UNSUPPORTED_MOD_GUILD_MESSAGE),
-                    (lambda inter: cog.confess_ban.callback(cog, inter, 3418, None, None), UNSUPPORTED_MOD_GUILD_MESSAGE),
-                    (lambda inter: cog.confess_unban.callback(cog, inter, 3418, None), UNSUPPORTED_MOD_GUILD_MESSAGE),
+                for call in (
+                    lambda inter: cog.confess.callback(cog, inter, "hi", None),
+                    lambda inter: cog.submit_poll(inter, question="q?", options=["a", "b"]),
+                    lambda inter: cog.submit_reply(inter, target_number=3418, text="hi"),
+                    lambda inter: cog.handle_sticky_confess_button(inter),
+                    lambda inter: cog.handle_sticky_poll_button(inter),
+                    lambda inter: cog.handle_reply_button(inter, 3418),
+                    lambda inter: cog.handle_poll_vote(inter, 3418, 0),
                 ):
                     inter = _make_interaction(alice, bot=bot, guild_id=bad_gid)
                     await call(inter)
                     replies = _all_replies(inter)
                     assert len(replies) == 1
                     assert replies[0]["ephemeral"] is True
-                    assert replies[0]["content"] == expected_msg
+                    assert replies[0]["content"] == UNSUPPORTED_GUILD_MESSAGE
                     assert "menaces to sobriety" not in replies[0]["content"].lower()
                     assert "pooperscooper support" not in replies[0]["content"].lower()
                     assert inter.response.modals == []
@@ -1426,7 +1964,7 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
             await cog.cog_command_error(err_ctx, commands.NotOwner("not owner"))
             assert err_ctx.reply.await_count == 0
 
-            # Owner: !confessadmin (default status) — includes server & channel, no enabled/test-mode fields
+            # Owner: !confessadmin (default status) — includes server & channel, no enabled/bans/test-mode fields
             ctx_root = _make_ctx(bot, cog, owner=True, command=cog.confessadmin)
             await cog.confessadmin.callback(cog, ctx_root)
             status_msg = ctx_root.reply.await_args.args[0]
@@ -1434,7 +1972,8 @@ def test_confessadmin_status_set_counter_sync_counter_and_owner_gate(tmp_path):
             assert "#3418" in status_msg
             assert str(MTS_CONFESSIONS_CHANNEL_ID) in status_msg
             assert "Active polls" in status_msg
-            assert "Banned users" in status_msg
+            assert "Banned users" not in status_msg
+            assert "bans" not in CONFESSADMIN_USAGE.lower()
             assert "DISABLED" not in status_msg
             assert "ENABLED" not in status_msg
             assert "test mode" not in status_msg.lower()
@@ -1606,7 +2145,7 @@ def test_manual_sync_counter_components_v2_threads_author_filter_and_bounded_arc
             assert str(MTS_CONFESSIONS_CHANNEL_ID) in reply_text
 
             # Never moves backwards below current next_number or highest stored entry + 1
-            store.save_entry(3700, "confession", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 60001, 1, content="live post")
+            store.save_entry(3700, "confession", MTS_GUILD_ID, MTS_CONFESSIONS_CHANNEL_ID, 60001, content="live post")
             store.set_next_number(3650)
             ctx_sync2 = _make_ctx(bot, cog, owner=True, command=cog.confessadmin_sync_counter)
             await cog.confessadmin_sync_counter.callback(cog, ctx_sync2)
@@ -1746,7 +2285,7 @@ def test_support_guild_full_flow_and_mts_isolation(tmp_path):
             assert inter_r_btn.response.modals[0].target_input.default == "1"
 
             inter_rs = _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID)
-            await cog.reply.callback(cog, inter_rs, 1, "Support thread reply")
+            await cog.submit_reply(inter_rs, target_number=1, text="Support thread reply")
             support_parent_msg = support_channel.sent[0]["message"]
             assert support_parent_msg.thread is not None
             assert support_parent_msg.thread.parent_id == SUPPORT_TEST_CHANNEL_ID
@@ -1758,7 +2297,7 @@ def test_support_guild_full_flow_and_mts_isolation(tmp_path):
 
             # 5. Replying to MTS #3418 from Support guild fails cleanly (does not cross-lookup MTS DB)
             inter_cross = _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID)
-            await cog.reply.callback(cog, inter_cross, 3418, "cross-server attempt")
+            await cog.submit_reply(inter_cross, target_number=3418, text="cross-server attempt")
             assert "couldn't find confession #3418" in _all_replies(inter_cross)[0]["content"].lower()
             assert mts_channel.sent[0]["message"].thread is None
 
@@ -1768,12 +2307,10 @@ def test_support_guild_full_flow_and_mts_isolation(tmp_path):
         support_store.close()
 
 
-def test_same_confession_number_isolated_across_reply_delete_context_menu_and_ban(tmp_path):
+def test_same_confession_number_isolated_across_reply_and_raw_delete(tmp_path):
     mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(tmp_path)
     mts_author = FakeMember(201, name="mts_author")
     support_author = FakeMember(301, name="support_author")
-    mts_mod = FakeMember(901, name="mts_mod", manage_messages=True)
-    support_mod = FakeMember(902, name="support_mod", manage_messages=True)
     try:
         # Force both servers to allocate the exact same confession number (#42 and #43)
         # Note: both FakeTextChannels also assign identical message IDs (10001, 10002),
@@ -1803,11 +2340,10 @@ def test_same_confession_number_isolated_across_reply_delete_context_menu_and_ba
             assert mts_msg_43.id == sup_msg_43.id
 
             # 1. Reply to #42 in Support ONLY touches Support's #42 thread
-            await cog.reply.callback(
-                cog,
+            await cog.submit_reply(
                 _make_interaction(support_author, bot=bot, guild_id=SUPPORT_GUILD_ID),
-                42,
-                "Reply in Support only",
+                target_number=42,
+                text="Reply in Support only",
             )
             assert sup_msg_42.thread is not None
             assert len(sup_msg_42.thread.sent) == 1
@@ -1815,49 +2351,21 @@ def test_same_confession_number_isolated_across_reply_delete_context_menu_and_ba
             assert support_store.get_entry(44).guild_id == SUPPORT_GUILD_ID
             assert mts_store.get_entry(44) is None
 
-            # 2. Ban by number #42 in Support ONLY bans support_author in Support
-            inter_ban = _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID)
-            await cog.confess_ban.callback(cog, inter_ban, 42, None, "test ban")
-            assert support_store.is_banned(SUPPORT_GUILD_ID, support_author.id) is True
-            assert support_store.is_banned(SUPPORT_GUILD_ID, mts_author.id) is False
-            assert mts_store.is_banned(MTS_GUILD_ID, support_author.id) is False
-            assert mts_store.is_banned(MTS_GUILD_ID, mts_author.id) is False
-
-            # support_author is blocked in Support, but can still post in MTS!
-            inter_blocked = _make_interaction(support_author, bot=bot, guild_id=SUPPORT_GUILD_ID)
-            await cog.confess.callback(cog, inter_blocked, "blocked in support", None)
-            assert "banned" in _all_replies(inter_blocked)[0]["content"].lower()
-
-            inter_allowed_mts = _make_interaction(support_author, bot=bot, guild_id=MTS_GUILD_ID)
-            await cog.confess.callback(cog, inter_allowed_mts, "allowed in MTS", None)
-            assert len(mts_channel.sent) == 3
-
-            # 3. Unban by number #42 in MTS does NOT affect Support's ban on #42
-            inter_mts_unban = _make_interaction(mts_mod, bot=bot, guild_id=MTS_GUILD_ID)
-            await cog.confess_unban.callback(cog, inter_mts_unban, 42, None)
-            assert "not currently banned" in _all_replies(inter_mts_unban)[0]["content"].lower()
-            assert support_store.is_banned(SUPPORT_GUILD_ID, support_author.id) is True
-
-            # Unban by number #42 in Support unbans support_author in Support
-            inter_sup_unban = _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID)
-            await cog.confess_unban.callback(cog, inter_sup_unban, 42, None)
-            assert support_store.is_banned(SUPPORT_GUILD_ID, support_author.id) is False
-
-            # 4. /confess-delete #42 in Support ONLY deletes Support's #42
-            inter_del = _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID)
-            await cog.confess_delete.callback(cog, inter_del, 42)
-            assert sup_msg_42.deleted is True
+            # 2. Raw delete on #42 in Support ONLY marks Support's #42 deleted
+            await cog.on_raw_message_delete(
+                _raw_delete_event(SUPPORT_GUILD_ID, SUPPORT_TEST_CHANNEL_ID, sup_msg_42.id)
+            )
             assert support_store.get_entry(42).is_deleted is True
-            assert mts_msg_42.deleted is False
             assert mts_store.get_entry(42).is_deleted is False
 
-            # 5. Context-menu Delete on #43 in Support ONLY deletes Support's #43
-            inter_cm = _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID)
-            await cog.delete_confession_context_menu(inter_cm, sup_msg_43)
-            assert sup_msg_43.deleted is True
+            # 3. Raw delete on #43 in Support ONLY marks Support's #43 deleted and clears Support sticky
+            await cog.on_raw_message_delete(
+                _raw_delete_event(SUPPORT_GUILD_ID, SUPPORT_TEST_CHANNEL_ID, sup_msg_43.id)
+            )
             assert support_store.get_entry(43).is_deleted is True
-            assert mts_msg_43.deleted is False
+            assert support_store.get_latest_sticky() == (None, None)
             assert mts_store.get_entry(43).is_deleted is False
+            assert mts_store.get_latest_sticky() == (mts_msg_43.id, 43)
 
         asyncio.run(run())
     finally:
@@ -1865,7 +2373,7 @@ def test_same_confession_number_isolated_across_reply_delete_context_menu_and_ba
         support_store.close()
 
 
-def test_bans_sticky_rotation_poll_votes_and_expiry_isolated(tmp_path):
+def test_sticky_rotation_poll_votes_and_expiry_isolated(tmp_path):
     clock = [1_750_000_000.0]
     mts_store, support_store, bot, mts_channel, support_channel, cog, _ = _setup_dual_cog(
         tmp_path,
@@ -1873,8 +2381,6 @@ def test_bans_sticky_rotation_poll_votes_and_expiry_isolated(tmp_path):
     )
     alice = FakeMember(101, name="alice")
     bob = FakeMember(102, name="bob")
-    mts_mod = FakeMember(901, name="mts_mod", manage_messages=True)
-    support_mod = FakeMember(902, name="support_mod", manage_messages=True)
     try:
         mts_store.set_next_number(50)
         support_store.set_next_number(50)
@@ -1975,28 +2481,6 @@ def test_bans_sticky_rotation_poll_votes_and_expiry_isolated(tmp_path):
             await cog.process_due_polls()
             assert support_store.get_poll(999).ended is True
             assert len(mts_fake_target.edits) == mts_edits_before
-
-            # 7. Independent user bans in MTS vs Support
-            await cog.confess_ban.callback(
-                cog, _make_interaction(mts_mod, bot=bot, guild_id=MTS_GUILD_ID), None, bob, "mts only"
-            )
-            await cog.confess_ban.callback(
-                cog, _make_interaction(support_mod, bot=bot, guild_id=SUPPORT_GUILD_ID), None, alice, "support only"
-            )
-            assert mts_store.is_banned(MTS_GUILD_ID, bob.id) is True
-            assert mts_store.is_banned(MTS_GUILD_ID, alice.id) is False
-            assert support_store.is_banned(SUPPORT_GUILD_ID, alice.id) is True
-            assert support_store.is_banned(SUPPORT_GUILD_ID, bob.id) is False
-
-            # Alice can still confess in MTS; Bob can still confess in Support
-            await cog.confess.callback(
-                cog, _make_interaction(alice, bot=bot, guild_id=MTS_GUILD_ID), "Alice ok in MTS", None
-            )
-            await cog.confess.callback(
-                cog, _make_interaction(bob, bot=bot, guild_id=SUPPORT_GUILD_ID), "Bob ok in Support", None
-            )
-            assert len(mts_channel.sent) == 3
-            assert len(support_channel.sent) == 4
 
         asyncio.run(run())
     finally:
@@ -2341,13 +2825,20 @@ def test_confirmations_are_ephemeral_posts_via_channel_send_and_logs_clean(tmp_p
                 assert all(r.get("ephemeral") is True for r in _all_replies(inter_p))
                 assert all("embed" not in r for r in _all_replies(inter_p))
 
-                # Reply via /reply -> posted to thread.send, confirmation ephemeral
+                # Reply via submit_reply -> posted to thread.send, confirmation ephemeral
                 inter_r = _make_interaction(secret_user, bot=bot)
-                await cog.reply.callback(cog, inter_r, 3418, "secret reply text")
+                await cog.submit_reply(inter_r, target_number=3418, text="secret reply text")
                 thread = channel.sent[0]["message"].thread
                 assert thread is not None and len(thread.sent) == 1
                 assert all(r.get("ephemeral") is True for r in _all_replies(inter_r))
                 assert all("embed" not in r for r in _all_replies(inter_r))
+
+                # Verify none of the DB rows store the submitter's user ID
+                cols = [r["name"] for r in store._conn.execute("PRAGMA table_info(entries)").fetchall()]
+                assert "author_id" not in cols
+                raw_db = b"".join(p.read_bytes() for p in tmp_path.glob("confessions.sqlite3*"))
+                assert str(secret_user.id).encode("utf-8") not in raw_db
+                assert secret_user.id.to_bytes(8, "big") not in raw_db
 
                 # Force a channel.send failure and verify logs do not leak author or confession text
                 orig_send = channel.send
@@ -2597,13 +3088,13 @@ def test_local_trigger_posts_real_samples_once_rotates_sticky_and_isolates_mts(t
             assert len(active_views) == 1
             assert support_store.get_latest_sticky() == (poll_msg.id, 4)
 
-            # Support DB consumed counter (1..4 -> next 5) and stored bot.user.id privately as author_id
+            # Support DB consumed counter (1..4 -> next 5) and stored NO author_id
             assert support_store.get_next_number() == 5
             for num in (1, 2, 3, 4):
                 entry = support_store.get_entry(num)
                 assert entry is not None
                 assert entry.guild_id == SUPPORT_GUILD_ID
-                assert entry.author_id == bot.user.id
+                assert not hasattr(entry, "author_id")
             assert support_store.get_entry(1).thread_id == thread.id
             assert support_store.get_entry(2).has_image is True
             assert support_store.get_entry(3).parent_number == 1
