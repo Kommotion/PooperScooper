@@ -5,8 +5,13 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
+import os
 import sqlite3
+import subprocess
+import tempfile
+import threading
 from io import BytesIO
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -18,8 +23,10 @@ import pytest
 
 import cogs.confessions as confessions_mod
 import cogs.utils.confessions_store as confessions_store_mod
+import cogs.utils.confessions_video as confessions_video_mod
 from cogs.confessions import (
     CONFESSADMIN_USAGE,
+    MAX_IMAGE_BYTES,
     OLD_CONFESSIONS_BOT_ID,
     POLL_DURATION_SECONDS,
     SYNC_ARCHIVED_THREADS_LIMIT,
@@ -31,6 +38,8 @@ from cogs.confessions import (
     UNSUPPORTED_GUILD_MESSAGE,
     ConfessionModal,
     Confessions,
+    ImageTooLargeError,
+    InvalidImageError,
     PollModal,
     PollVoteButton,
     ReplyButton,
@@ -45,6 +54,18 @@ from cogs.confessions import (
     build_sticky_view,
     random_confession_colour,
     strip_image_metadata,
+    validate_and_clean_image,
+)
+from cogs.utils.confessions_video import (
+    MAX_VIDEO_BYTES,
+    CleanedVideo,
+    VideoProcessingError,
+    VideoTimeoutError,
+    VideoTooLargeError,
+    VideoUnavailableError,
+    clean_video_bytes,
+    clean_video_bytes_async,
+    find_ffmpeg_binary,
 )
 from cogs.utils.confessions_store import (
     DEFAULT_DB_PATH,
@@ -72,22 +93,41 @@ def _mentions_none(allowed: discord.AllowedMentions | None) -> bool:
     )
 
 
+def _make_valid_png_bytes(
+    size: tuple[int, int] = (8, 8),
+    color: tuple[int, int, int, int] = (88, 101, 242, 255),
+) -> bytes:
+    buf = BytesIO()
+    Image.new("RGBA", size, color).save(buf, format="PNG")
+    return buf.getvalue()
+
+
+def _make_valid_animated_gif_bytes() -> bytes:
+    buf = BytesIO()
+    f1 = Image.new("RGB", (6, 6), (255, 0, 0))
+    f2 = Image.new("RGB", (6, 6), (0, 255, 0))
+    f1.save(buf, format="GIF", save_all=True, append_images=[f2], duration=100, loop=0)
+    return buf.getvalue()
+
+
 class FakeAttachment:
     def __init__(
         self,
-        data: bytes = b"\x89PNG\r\n\x1a\nfakepng",
+        data: bytes | None = None,
         *,
         filename: str = "my_personal_photo_nick.png",
         content_type: str | None = "image/png",
         size: int | None = None,
     ) -> None:
-        self._data = data
+        self._data = _make_valid_png_bytes() if data is None else data
         self.filename = filename
         self.content_type = content_type
-        self.size = len(data) if size is None else size
+        self.size = len(self._data) if size is None else size
         self.url = f"https://cdn.discordapp.com/attachments/secret/{filename}"
+        self.read_calls = 0
 
     async def read(self) -> bytes:
+        self.read_calls += 1
         return self._data
 
 
@@ -309,11 +349,14 @@ class FakeGuild:
         channels: dict[int, object] | None = None,
         active_thread_list: list[FakeThread] | None = None,
         active_threads_error: Exception | None = None,
+        filesize_limit: int | None = None,
     ) -> None:
         self.id = guild_id
         self.channels: dict[int, object] = dict(channels or {})
         self.active_thread_list: list[FakeThread] = list(active_thread_list or [])
         self.active_threads_error = active_threads_error
+        if filesize_limit is not None:
+            self.filesize_limit = filesize_limit
 
     def get_channel(self, channel_id: int):
         return self.channels.get(int(channel_id))
@@ -1195,6 +1238,8 @@ def test_confess_slash_command_payload_requires_text_with_length_limits(tmp_path
         att_opt = options["attachment"]
         assert att_opt["type"] == discord.AppCommandOptionType.attachment.value
         assert att_opt["required"] is False
+        assert "video" in att_opt["description"].lower()
+        assert len(att_opt["description"]) <= 100
     finally:
         store.close()
 
@@ -1222,7 +1267,7 @@ def test_text_image_only_and_text_plus_image_confessions(tmp_path):
 
             # 2. Image-only confession via the "Submit a confession!" button modal
             #    (re-uploaded bytes as fresh discord.File, NO placeholder description)
-            img_bytes = b"\x89PNG\r\n\x1a\nreupload-test-payload"
+            img_bytes = _make_valid_png_bytes((10, 6), (20, 180, 90, 255))
             att = FakeAttachment(img_bytes, filename="leaked_real_name.png", content_type="image/png")
             inter_btn = _make_interaction(alice, bot=bot)
             await cog.handle_sticky_confess_button(inter_btn)
@@ -1243,13 +1288,15 @@ def test_text_image_only_and_text_plus_image_confessions(tmp_path):
             assert uploaded_file.filename == "confession_3419.png"
             assert "leaked_real_name" not in uploaded_file.filename
             uploaded_file.fp.seek(0)
-            assert uploaded_file.fp.read() == img_bytes
+            with Image.open(BytesIO(uploaded_file.fp.read())) as uploaded_im:
+                assert uploaded_im.format == "PNG"
+                assert uploaded_im.size == (10, 6)
             assert store.get_entry(3419).has_image is True
             assert _all_replies(inter2)[0]["ephemeral"] is True
             assert "#3419" in _all_replies(inter2)[0]["content"]
 
             # 3. Text + image confession via /confess posts immediately without modal
-            gif_bytes = b"GIF89a-animated"
+            gif_bytes = _make_valid_animated_gif_bytes()
             gif_att = FakeAttachment(gif_bytes, filename="reaction.gif", content_type="image/gif")
             inter3 = _make_interaction(alice, bot=bot)
             await cog.confess.callback(cog, inter3, "look at this gif", gif_att)
@@ -1260,16 +1307,18 @@ def test_text_image_only_and_text_plus_image_confessions(tmp_path):
             assert post3["embed"].description == '"look at this gif"'
             assert post3["embed"].image.url == "attachment://confession_3420.gif"
             assert post3["file"].filename == "confession_3420.gif"
+            post3["file"].fp.seek(0)
+            assert post3["file"].fp.read() == gif_bytes
             assert _all_replies(inter3)[0]["ephemeral"] is True
             assert "#3420" in _all_replies(inter3)[0]["content"]
 
             # 4. Invalid file type rejected cleanly
-            bad_att = FakeAttachment(b"exe", filename="virus.exe", content_type="application/octet-stream")
+            bad_att = FakeAttachment(b"MZ\x90\x00exe", filename="virus.exe", content_type="application/octet-stream")
             inter4 = _make_interaction(alice, bot=bot)
             await cog.confess.callback(cog, inter4, "bad file", bad_att)
             assert inter4.response.modals == []
             assert len(channel.sent) == 3
-            assert "only images and gifs" in _all_replies(inter4)[0]["content"].lower()
+            assert "only images, gifs, and videos" in _all_replies(inter4)[0]["content"].lower()
 
             # 5. Oversized image (> 25 MB) rejected cleanly
             huge_att = FakeAttachment(b"x", filename="huge.png", content_type="image/png", size=26 * 1024 * 1024)
@@ -1287,7 +1336,7 @@ def test_text_image_only_and_text_plus_image_confessions(tmp_path):
 def test_confess_slash_rejects_missing_whitespace_or_too_long_without_modal_or_counter(tmp_path):
     store, bot, channel, cog, _clock = _setup_cog(tmp_path)
     alice = FakeMember(101, name="alice")
-    att = FakeAttachment(b"\x89PNG\r\n\x1a\nimg", filename="pic.png", content_type="image/png")
+    att = FakeAttachment(_make_valid_png_bytes(), filename="pic.png", content_type="image/png")
     try:
         async def run():
             start_next = store.get_next_number()
@@ -2732,13 +2781,18 @@ def test_confession_modal_uses_label_components_and_min_values_zero(tmp_path):
         assert conf_label["component"]["style"] == discord.TextStyle.paragraph.value
         assert conf_label["component"]["required"] is False
 
-        # FileUpload has explicit min_values=0, max_values=1, required=False
+        # FileUpload has explicit min_values=0, max_values=1, required=False and updated video label
+        upload_label = top_components[1]
+        assert "video" in upload_label["label"].lower()
+        assert len(upload_label["label"]) <= 45
+        assert "video" in conf_label["component"]["placeholder"].lower()
+        assert len(conf_label["component"]["placeholder"]) <= 100
         upload = modal.image_label.component
         assert isinstance(upload, discord.ui.FileUpload)
         assert upload.min_values == 0
         assert upload.max_values == 1
         assert upload.required is False
-        assert top_components[1]["component"]["min_values"] == 0
+        assert upload_label["component"]["min_values"] == 0
 
         # Submitting ConfessionModal reads text from wrapped component's .value and strips image metadata
         async def run():
@@ -2852,9 +2906,25 @@ def test_strip_image_metadata_jpeg_png_webp_gif_and_animated_passthrough(tmp_pat
     raw_apng = apng_buf.getvalue()
     assert strip_image_metadata(raw_apng, ".png") == raw_apng
 
-    # 7. Unreadable/corrupt bytes fall back to original bytes
-    corrupt = b"not-a-valid-image-at-all"
-    assert strip_image_metadata(corrupt, ".jpg") == corrupt
+    # 7. Unreadable/corrupt/empty/unsupported/disguised/oversized bytes MUST be rejected
+    with pytest.raises(InvalidImageError):
+        strip_image_metadata(b"", ".png")
+    with pytest.raises(InvalidImageError):
+        strip_image_metadata(b"not-a-valid-image-at-all", ".jpg")
+    with pytest.raises(InvalidImageError):
+        strip_image_metadata(b"MZ\x90\x00" + b"\x00" * 64, ".png")
+    with pytest.raises(InvalidImageError):
+        strip_image_metadata(b"PK\x03\x04" + b"\x00" * 64, ".jpg")
+    bmp_buf = BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(bmp_buf, format="BMP")
+    with pytest.raises(InvalidImageError):
+        strip_image_metadata(bmp_buf.getvalue(), ".png")
+    # Truncated animated GIF fails frame decoding
+    with pytest.raises(InvalidImageError):
+        strip_image_metadata(raw_anim_gif[:-12], ".gif")
+    # Re-encoded output exceeding limit raises ImageTooLargeError rather than returning original bytes
+    with pytest.raises(ImageTooLargeError):
+        validate_and_clean_image(raw_png, max_bytes=len(clean_png) - 1)
 
     # 8. End-to-end via /confess attachment upload: animated GIF byte-identical & renamed, JPEG stripped
     store, bot, channel, cog, _ = _setup_cog(tmp_path)
@@ -2878,6 +2948,128 @@ def test_strip_image_metadata_jpeg_png_webp_gif_and_animated_passthrough(tmp_pat
             assert f_gif.filename == "confession_3419.gif"
             f_gif.fp.seek(0)
             assert f_gif.fp.read() == raw_anim_gif
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_validate_and_clean_image_mpo_reencodes_primary_frame_and_rejects_corrupt(tmp_path):
+    # 1. Valid multi-picture JPEG (MPO) with EXIF orientation, author/camera EXIF, comment, ICC
+    primary = Image.new("RGB", (12, 4), (10, 20, 200))
+    secondary = Image.new("RGB", (12, 4), (200, 20, 10))
+    exif = Image.Exif()
+    exif[274] = 6  # Orientation: Rotate 90 CW -> 12x4 becomes 4x12
+    exif[305] = "iPhone 16 Pro"
+    exif[315] = "SecretMpoAuthor"
+    mpo_buf = BytesIO()
+    primary.save(
+        mpo_buf,
+        format="MPO",
+        save_all=True,
+        append_images=[secondary],
+        exif=exif.tobytes(),
+        comment=b"secret-mpo-comment",
+        icc_profile=b"fake-mpo-icc",
+    )
+    raw_mpo = mpo_buf.getvalue()
+    assert raw_mpo.startswith(b"\xff\xd8\xff")
+    assert b"SecretMpoAuthor" in raw_mpo
+    assert b"secret-mpo-comment" in raw_mpo
+    assert b"fake-mpo-icc" in raw_mpo
+    assert b"MPF\x00" in raw_mpo
+    with Image.open(BytesIO(raw_mpo)) as raw_im:
+        assert raw_im.format == "MPO"
+        assert raw_im.n_frames == 2
+        assert raw_im.is_animated is True
+        primary_frame_size = raw_im.mpinfo[0xB002][0]["Size"]
+
+    cleaned_mpo, ext = validate_and_clean_image(raw_mpo)
+    assert ext == ".jpg"
+    for leaked in (
+        b"SecretMpoAuthor",
+        b"iPhone",
+        b"secret-mpo-comment",
+        b"fake-mpo-icc",
+        b"MPF\x00",
+    ):
+        assert leaked not in cleaned_mpo
+
+    with Image.open(BytesIO(cleaned_mpo)) as out_im:
+        assert out_im.format == "JPEG"
+        assert int(getattr(out_im, "n_frames", 1) or 1) == 1
+        assert bool(getattr(out_im, "is_animated", False)) is False
+        assert out_im.size == (4, 12)
+        assert dict(out_im.getexif()) == {}
+        assert "comment" not in out_im.info
+        assert "icc_profile" not in out_im.info
+        assert "mp" not in out_im.info
+        r, g, b = out_im.getpixel((2, 6))
+        assert b > r and b > g
+
+    # 2. Phone-style MPO with smaller grayscale secondary frame (e.g. gain/depth map)
+    gain_map_buf = BytesIO()
+    Image.new("RGB", (32, 16), (20, 180, 40)).save(
+        gain_map_buf,
+        format="MPO",
+        save_all=True,
+        append_images=[Image.new("L", (16, 8), 128)],
+        exif=exif.tobytes(),
+    )
+    cleaned_gain, gain_ext = validate_and_clean_image(gain_map_buf.getvalue())
+    assert gain_ext == ".jpg"
+    assert b"SecretMpoAuthor" not in cleaned_gain
+    with Image.open(BytesIO(cleaned_gain)) as out_gain:
+        assert out_gain.format == "JPEG"
+        assert int(getattr(out_gain, "n_frames", 1) or 1) == 1
+        assert out_gain.size == (16, 32)
+        assert dict(out_gain.getexif()) == {}
+
+    # 3. Corrupt MPOs MUST be rejected
+    truncated_mpo = raw_mpo[: primary_frame_size - 10]
+    with Image.open(BytesIO(truncated_mpo)) as corrupt_im:
+        assert corrupt_im.format == "MPO"
+    with pytest.raises(InvalidImageError):
+        validate_and_clean_image(truncated_mpo)
+
+    corrupt_scan_mpo = (
+        raw_mpo[: primary_frame_size - 40]
+        + b"\xff\x00" * 10
+        + raw_mpo[primary_frame_size - 20 :]
+    )
+    with pytest.raises(InvalidImageError):
+        validate_and_clean_image(corrupt_scan_mpo)
+
+    with pytest.raises(InvalidImageError):
+        validate_and_clean_image(raw_mpo[:64])
+
+    # 4. End-to-end /confess upload accepts valid MPO as .jpg and rejects corrupt MPO privately
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
+    alice = FakeMember(101, name="alice")
+    try:
+        async def run():
+            att_ok = FakeAttachment(raw_mpo, filename="IMG_1234.jpg", content_type="image/jpeg")
+            await cog.confess.callback(cog, _make_interaction(alice, bot=bot), "phone photo", att_ok)
+            assert len(channel.sent) == 1
+            uploaded = channel.sent[0]["file"]
+            assert uploaded.filename == "confession_3418.jpg"
+            uploaded.fp.seek(0)
+            uploaded_bytes = uploaded.fp.read()
+            assert b"SecretMpoAuthor" not in uploaded_bytes
+            assert b"MPF\x00" not in uploaded_bytes
+            with Image.open(BytesIO(uploaded_bytes)) as im:
+                assert im.format == "JPEG"
+                assert int(getattr(im, "n_frames", 1) or 1) == 1
+                assert im.size == (4, 12)
+
+            bad_inter = _make_interaction(alice, bot=bot)
+            att_bad = FakeAttachment(truncated_mpo, filename="IMG_corrupt.jpg", content_type="image/jpeg")
+            await cog.confess.callback(cog, bad_inter, "bad mpo", att_bad)
+            replies = _all_replies(bad_inter)
+            assert len(replies) == 1
+            assert replies[0]["ephemeral"] is True
+            assert len(channel.sent) == 1
+            assert store.get_next_number() == 3419
 
         asyncio.run(run())
     finally:
@@ -3525,3 +3717,872 @@ def test_local_trigger_watcher_defaults_on_for_autosharded_bot_and_subclass(tmp_
         finally:
             mts_store.close()
             sup_store.close()
+
+
+
+# ----------------------------------------------------------------------
+# Strict image validation & video support (mp4 / mov / webm)
+# ----------------------------------------------------------------------
+
+
+def _require_ffmpeg_tools() -> tuple[str, str]:
+    ffmpeg_bin = find_ffmpeg_binary("ffmpeg")
+    ffprobe_bin = find_ffmpeg_binary("ffprobe")
+    if not ffmpeg_bin or not ffprobe_bin:
+        pytest.skip("ffmpeg/ffprobe not installed in this environment")
+    return ffmpeg_bin, ffprobe_bin
+
+
+def _run_ffmpeg_test_cmd(args: list[str]) -> subprocess.CompletedProcess[bytes]:
+    kwargs: dict = {
+        "stdin": subprocess.DEVNULL,
+        "capture_output": True,
+        "timeout": 20.0,
+        "check": True,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = int(getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    return subprocess.run(args, **kwargs)
+
+
+def _probe_bytes(data: bytes, demuxer: str) -> dict:
+    _, ffprobe_bin = _require_ffmpeg_tools()
+    with tempfile.TemporaryDirectory(prefix="test_probe_") as td:
+        fp = Path(td) / "probe.bin"
+        fp.write_bytes(data)
+        cmd = [
+            ffprobe_bin,
+            "-v",
+            "error",
+            "-protocol_whitelist",
+            "file",
+            "-f",
+            demuxer,
+        ]
+        if demuxer == "mov":
+            cmd.extend(["-enable_drefs", "0"])
+        cmd.extend(["-show_format", "-show_streams", "-show_chapters", "-of", "json", str(fp)])
+        res = _run_ffmpeg_test_cmd(cmd)
+        return json.loads(res.stdout.decode("utf-8"))
+
+
+def _generate_mp4_bytes(
+    *,
+    with_audio: bool = True,
+    with_extras: bool = False,
+    rotation: int | None = None,
+    faststart: bool = False,
+) -> bytes:
+    ffmpeg_bin, _ = _require_ffmpeg_tools()
+    with tempfile.TemporaryDirectory(prefix="test_mp4_") as td:
+        p = Path(td)
+        base_out = p / "base.mp4"
+        if with_extras:
+            srt = p / "sub.srt"
+            srt.write_text("1\n00:00:00,000 --> 00:00:00,400\nSecretSubtitleLine\n", encoding="utf-8")
+            ffmeta = p / "meta.txt"
+            ffmeta.write_text(
+                ";FFMETADATA1\n"
+                "title=SecretGlobalTitle\n"
+                "artist=SecretSubmitterName\n"
+                "location=+37.7749-122.4194/\n\n"
+                "[CHAPTER]\n"
+                "TIMEBASE=1/1000\n"
+                "START=0\n"
+                "END=400\n"
+                "title=SecretChapterName\n",
+                encoding="utf-8",
+            )
+            cover = p / "cover.jpg"
+            _run_ffmpeg_test_cmd(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=yellow:s=32x32:d=0.1",
+                    "-frames:v",
+                    "1",
+                    str(cover),
+                ]
+            )
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x48:d=0.4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=0.4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=880:d=0.4",
+                "-i",
+                str(srt),
+                "-i",
+                str(cover),
+                "-f",
+                "ffmetadata",
+                "-i",
+                str(ffmeta),
+                "-map",
+                "0:v:0",
+                "-map",
+                "1:a:0",
+                "-map",
+                "2:a:0",
+                "-map",
+                "3:s:0",
+                "-map",
+                "4:v:0",
+                "-map_metadata",
+                "5",
+                "-map_chapters",
+                "5",
+                "-metadata:s:v:0",
+                "handler_name=SecretVideoHandler",
+                "-c:v:0",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a:0",
+                "aac",
+                "-c:a:1",
+                "aac",
+                "-c:s:0",
+                "mov_text",
+                "-c:v:1",
+                "copy",
+                "-disposition:v:1",
+                "attached_pic",
+            ]
+        else:
+            cmd = [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=red:s=64x48:d=0.4",
+            ]
+            if with_audio:
+                cmd.extend(["-f", "lavfi", "-i", "sine=f=440:d=0.4"])
+            cmd.extend(["-c:v", "libx264", "-pix_fmt", "yuv420p"])
+            if with_audio:
+                cmd.extend(["-c:a", "aac"])
+            cmd.extend(["-metadata", "title=SecretTitle"])
+        if faststart:
+            cmd.extend(["-movflags", "+faststart"])
+        cmd.append(str(base_out))
+        _run_ffmpeg_test_cmd(cmd)
+
+        if rotation is not None:
+            rot_out = p / "rot.mp4"
+            _run_ffmpeg_test_cmd(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-display_rotation",
+                    str(rotation),
+                    "-i",
+                    str(base_out),
+                    "-c",
+                    "copy",
+                    "-metadata",
+                    "title=SecretRotatedTitle",
+                    str(rot_out),
+                ]
+            )
+            return rot_out.read_bytes()
+        return base_out.read_bytes()
+
+
+def _generate_mov_bytes(*, audio_codec: str = "aac", rotation: int | None = None) -> bytes:
+    ffmpeg_bin, _ = _require_ffmpeg_tools()
+    with tempfile.TemporaryDirectory(prefix="test_mov_") as td:
+        p = Path(td)
+        base_out = p / "base.mov"
+        _run_ffmpeg_test_cmd(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=green:s=64x48:d=0.4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=0.4",
+                "-c:v",
+                "libx264",
+                "-pix_fmt",
+                "yuv420p",
+                "-c:a",
+                audio_codec,
+                "-metadata",
+                "title=SecretMovTitle",
+                "-f",
+                "mov",
+                str(base_out),
+            ]
+        )
+        if rotation is not None:
+            rot_out = p / "rot.mov"
+            _run_ffmpeg_test_cmd(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-display_rotation",
+                    str(rotation),
+                    "-i",
+                    str(base_out),
+                    "-c",
+                    "copy",
+                    "-metadata",
+                    "title=SecretMovRotated",
+                    "-f",
+                    "mov",
+                    str(rot_out),
+                ]
+            )
+            return rot_out.read_bytes()
+        return base_out.read_bytes()
+
+
+def _generate_webm_bytes() -> bytes:
+    ffmpeg_bin, _ = _require_ffmpeg_tools()
+    with tempfile.TemporaryDirectory(prefix="test_webm_") as td:
+        out = Path(td) / "clip.webm"
+        _run_ffmpeg_test_cmd(
+            [
+                ffmpeg_bin,
+                "-y",
+                "-f",
+                "lavfi",
+                "-i",
+                "color=c=blue:s=64x48:d=0.4",
+                "-f",
+                "lavfi",
+                "-i",
+                "sine=f=440:d=0.4",
+                "-c:v",
+                "libvpx",
+                "-c:a",
+                "libopus",
+                "-metadata",
+                "title=SecretWebmTitle",
+                str(out),
+            ]
+        )
+        return out.read_bytes()
+
+
+def _generate_audio_only_mp4_bytes(*, with_cover_art: bool = False) -> bytes:
+    ffmpeg_bin, _ = _require_ffmpeg_tools()
+    with tempfile.TemporaryDirectory(prefix="test_audio_") as td:
+        p = Path(td)
+        out = p / "audio.mp4"
+        if with_cover_art:
+            cover = p / "cover.jpg"
+            _run_ffmpeg_test_cmd(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "color=c=purple:s=32x32:d=0.1",
+                    "-frames:v",
+                    "1",
+                    str(cover),
+                ]
+            )
+            _run_ffmpeg_test_cmd(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=f=440:d=0.4",
+                    "-i",
+                    str(cover),
+                    "-map",
+                    "0:a:0",
+                    "-map",
+                    "1:v:0",
+                    "-c:a",
+                    "aac",
+                    "-c:v",
+                    "copy",
+                    "-disposition:v:0",
+                    "attached_pic",
+                    "-f",
+                    "mp4",
+                    str(out),
+                ]
+            )
+        else:
+            _run_ffmpeg_test_cmd(
+                [
+                    ffmpeg_bin,
+                    "-y",
+                    "-f",
+                    "lavfi",
+                    "-i",
+                    "sine=f=440:d=0.4",
+                    "-c:a",
+                    "aac",
+                    "-f",
+                    "mp4",
+                    str(out),
+                ]
+            )
+        return out.read_bytes()
+
+
+def test_invalid_and_disguised_images_rejected_privately_without_counter(tmp_path, monkeypatch, caplog):
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
+    alice = FakeMember(101, name="secret_alice", display_name="SecretAlice")
+
+    bmp_buf = BytesIO()
+    Image.new("RGB", (8, 8), (10, 20, 30)).save(bmp_buf, format="BMP")
+    bmp_bytes = bmp_buf.getvalue()
+
+    real_png = _make_valid_png_bytes((12, 12), (255, 0, 128, 255))
+    real_anim_gif = _make_valid_animated_gif_bytes()
+    real_anim_webp_buf = BytesIO()
+    Image.new("RGB", (6, 6), (255, 0, 0)).save(
+        real_anim_webp_buf,
+        format="WEBP",
+        save_all=True,
+        append_images=[Image.new("RGB", (6, 6), (0, 0, 255))],
+        duration=100,
+        loop=0,
+    )
+    real_anim_webp = real_anim_webp_buf.getvalue()
+
+    bad_cases = [
+        ("disguised_pe_secret.png", "image/png", b"MZ\x90\x00" + b"\x00" * 128),
+        ("disguised_elf_secret.jpg", "image/jpeg", b"\x7fELF" + b"\x00" * 128),
+        ("disguised_zip_secret.gif", "image/gif", b"PK\x03\x04" + b"\x00" * 128),
+        ("disguised_bmp_secret.png", "image/png", bmp_bytes),
+        ("truncated_png_secret.png", "image/png", real_png[:24]),
+        ("truncated_gif_secret.gif", "image/gif", real_anim_gif[:-12]),
+        ("empty_secret.png", "image/png", b""),
+    ]
+
+    try:
+        async def run():
+            start_next = store.get_next_number()
+            with caplog.at_level(logging.DEBUG, logger="cogs.confessions"):
+                for fname, ctype, payload in bad_cases:
+                    inter = _make_interaction(alice, bot=bot)
+                    att = FakeAttachment(payload, filename=fname, content_type=ctype)
+                    await cog.confess.callback(cog, inter, "bad image test", att)
+                    replies = _all_replies(inter)
+                    assert len(replies) == 1
+                    assert replies[0]["ephemeral"] is True
+                    assert channel.sent == []
+                    assert store.get_next_number() == start_next
+
+                # Re-encoded output exceeding MAX_IMAGE_BYTES is rejected privately (never posts original!)
+                noisy = Image.effect_noise((64, 64), 100).convert("RGB")
+                low_q_buf = BytesIO()
+                noisy.save(low_q_buf, format="JPEG", quality=10)
+                low_q_jpg = low_q_buf.getvalue()
+                reencoded_jpg, _ = validate_and_clean_image(low_q_jpg)
+                assert len(reencoded_jpg) > len(low_q_jpg)
+
+                monkeypatch.setattr(confessions_mod, "MAX_IMAGE_BYTES", len(low_q_jpg))
+                inter_big = _make_interaction(alice, bot=bot)
+                att_big = FakeAttachment(low_q_jpg, filename="reencode_bloat_secret.jpg", content_type="image/jpeg")
+                await cog.confess.callback(cog, inter_big, "too big after reencode", att_big)
+                replies_big = _all_replies(inter_big)
+                assert len(replies_big) == 1
+                assert replies_big[0]["ephemeral"] is True
+                assert "too large" in replies_big[0]["content"].lower()
+                assert channel.sent == []
+                assert store.get_next_number() == start_next
+                monkeypatch.undo()
+
+            # Logs never leak user identity or original filenames
+            joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+            assert str(alice.id) not in joined_logs
+            assert alice.name not in joined_logs
+            assert "secret.png" not in joined_logs
+            assert "reencode_bloat_secret" not in joined_logs
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+    # Valid animated WebP & GIF still pass cleanly and stay byte-identical
+    assert strip_image_metadata(real_anim_gif, ".gif") == real_anim_gif
+    assert strip_image_metadata(real_anim_webp, ".webp") == real_anim_webp
+
+
+def test_video_clean_mp4_mov_webm_metadata_streams_and_rotation():
+    # 1. MP4 with metadata, chapters, subtitle, extra audio, and cover art
+    complex_mp4 = _generate_mp4_bytes(with_audio=True, with_extras=True)
+    cleaned_mp4 = clean_video_bytes(complex_mp4)
+    assert cleaned_mp4.ext == ".mp4"
+    assert cleaned_mp4.format_name == "mp4"
+    # +faststart places moov before mdat
+    assert cleaned_mp4.data.index(b"moov") < cleaned_mp4.data.index(b"mdat")
+    for secret in (
+        b"SecretGlobalTitle",
+        b"SecretSubmitterName",
+        b"+37.7749",
+        b"SecretChapterName",
+        b"SecretSubtitleLine",
+        b"SecretVideoHandler",
+    ):
+        assert secret not in cleaned_mp4.data
+    probe_mp4 = _probe_bytes(cleaned_mp4.data, "mov")
+    assert probe_mp4.get("chapters") == []
+    assert [(s["codec_type"], s["codec_name"]) for s in probe_mp4["streams"]] == [
+        ("video", "h264"),
+        ("audio", "aac"),
+    ]
+    fmt_tags = probe_mp4["format"].get("tags") or {}
+    assert "title" not in fmt_tags
+    assert "artist" not in fmt_tags
+    assert "location" not in fmt_tags
+
+    # 2. Rotation preservation on MP4 (Display Matrix rotation == 90)
+    rot_mp4 = _generate_mp4_bytes(with_audio=False, rotation=90)
+    cleaned_rot_mp4 = clean_video_bytes(rot_mp4)
+    assert cleaned_rot_mp4.ext == ".mp4"
+    assert b"SecretRotatedTitle" not in cleaned_rot_mp4.data
+    probe_rot_mp4 = _probe_bytes(cleaned_rot_mp4.data, "mov")
+    assert len(probe_rot_mp4["streams"]) == 1
+    side_data = probe_rot_mp4["streams"][0].get("side_data_list") or []
+    assert any(
+        sd.get("side_data_type") == "Display Matrix" and sd.get("rotation") == 90
+        for sd in side_data
+    )
+
+    # 3. MOV with MP4-compatible codecs (H.264 + AAC) + rotation -> remuxes to MP4 preserving rotation
+    rot_mov = _generate_mov_bytes(audio_codec="aac", rotation=90)
+    cleaned_rot_mov = clean_video_bytes(rot_mov)
+    assert cleaned_rot_mov.ext == ".mp4"
+    assert cleaned_rot_mov.format_name == "mp4"
+    assert b"SecretMovRotated" not in cleaned_rot_mov.data
+    probe_rot_mov = _probe_bytes(cleaned_rot_mov.data, "mov")
+    side_data_mov = probe_rot_mov["streams"][0].get("side_data_list") or []
+    assert any(
+        sd.get("side_data_type") == "Display Matrix" and sd.get("rotation") == 90
+        for sd in side_data_mov
+    )
+
+    # 4. MOV with MOV-only PCM audio -> stays MOV and strips metadata
+    pcm_mov = _generate_mov_bytes(audio_codec="pcm_s16le")
+    cleaned_pcm_mov = clean_video_bytes(pcm_mov)
+    assert cleaned_pcm_mov.ext == ".mov"
+    assert cleaned_pcm_mov.format_name == "mov"
+    assert b"SecretMovTitle" not in cleaned_pcm_mov.data
+    probe_pcm_mov = _probe_bytes(cleaned_pcm_mov.data, "mov")
+    assert [(s["codec_type"], s["codec_name"]) for s in probe_pcm_mov["streams"]] == [
+        ("video", "h264"),
+        ("audio", "pcm_s16le"),
+    ]
+
+    # 5. WebM stays WebM and strips metadata
+    raw_webm = _generate_webm_bytes()
+    cleaned_webm = clean_video_bytes(raw_webm)
+    assert cleaned_webm.ext == ".webm"
+    assert cleaned_webm.format_name == "webm"
+    assert b"SecretWebmTitle" not in cleaned_webm.data
+    probe_webm = _probe_bytes(cleaned_webm.data, "matroska")
+    assert [(s["codec_type"], s["codec_name"]) for s in probe_webm["streams"]] == [
+        ("video", "vp8"),
+        ("audio", "opus"),
+    ]
+
+
+def test_video_rejects_disguised_audio_only_and_malformed_files(tmp_path):
+    faststart_mp4 = _generate_mp4_bytes(with_audio=False, faststart=True)
+    raw_webm = _generate_webm_bytes()
+    audio_only_mp4 = _generate_audio_only_mp4_bytes(with_cover_art=False)
+    cover_art_only_mp4 = _generate_audio_only_mp4_bytes(with_cover_art=True)
+
+    rejected_payloads = [
+        ("pe_exec.mp4", "video/mp4", b"MZ\x90\x00" + b"\x00" * 256),
+        ("elf_exec.mov", "video/quicktime", b"\x7fELF" + b"\x00" * 256),
+        ("zip_archive.webm", "video/webm", b"PK\x03\x04" + b"\x00" * 256),
+        (
+            "hls_playlist.mp4",
+            "video/mp4",
+            b"#EXTM3U\n#EXT-X-VERSION:3\n#EXTINF:1.0,\nhttp://127.0.0.1/secret.ts\n",
+        ),
+        (
+            "concat_playlist.mp4",
+            "video/mp4",
+            b"ffconcat version 1.0\nfile '/etc/passwd'\n",
+        ),
+        ("audio_only.mp4", "video/mp4", audio_only_mp4),
+        ("cover_art_only.mp4", "video/mp4", cover_art_only_mp4),
+        ("truncated.mp4", "video/mp4", faststart_mp4[: len(faststart_mp4) // 2]),
+        ("truncated.webm", "video/webm", raw_webm[: len(raw_webm) // 2]),
+        ("garbage.mp4", "video/mp4", b"\x00\x00\x00\x18ftypisom" + b"\xff" * 64),
+    ]
+
+    for _name, _ctype, payload in rejected_payloads:
+        with pytest.raises(VideoProcessingError):
+            clean_video_bytes(payload)
+
+    # Also verify end-to-end rejection via /confess without posting or consuming counter
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
+    alice = FakeMember(101, name="alice")
+    try:
+        async def run():
+            start_next = store.get_next_number()
+            for fname, ctype, payload in rejected_payloads:
+                inter = _make_interaction(alice, bot=bot)
+                att = FakeAttachment(payload, filename=fname, content_type=ctype)
+                await cog.confess.callback(cog, inter, "bad video attempt", att)
+                replies = _all_replies(inter)
+                assert len(replies) == 1
+                assert replies[0]["ephemeral"] is True
+                assert channel.sent == []
+                assert store.get_next_number() == start_next
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_video_size_limits_reported_actual_guild_and_cleaned_output(tmp_path, monkeypatch):
+    valid_mp4 = _generate_mp4_bytes(with_audio=True)
+    cleaned_sample = clean_video_bytes(valid_mp4)
+
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
+    guild = bot.get_guild(MTS_GUILD_ID)
+    alice = FakeMember(101, name="alice")
+    try:
+        async def run():
+            start_next = store.get_next_number()
+
+            # 1. Reported size > 25 MB rejected before reading attachment or consuming counter
+            guild.filesize_limit = 50 * 1024 * 1024  # Tier 2 guild: still capped at 25 MB!
+            huge_reported = FakeAttachment(
+                valid_mp4,
+                filename="huge.mp4",
+                content_type="video/mp4",
+                size=26 * 1024 * 1024,
+            )
+            inter1 = _make_interaction(alice, bot=bot)
+            await cog.confess.callback(cog, inter1, "too huge", huge_reported)
+            assert huge_reported.read_calls == 0
+            assert "25 mb" in _all_replies(inter1)[0]["content"].lower()
+            assert channel.sent == []
+            assert store.get_next_number() == start_next
+
+            # 2. Guild filesize_limit (< 25 MB) rejects reported oversized video before read
+            guild.filesize_limit = 10 * 1024 * 1024
+            over_guild_reported = FakeAttachment(
+                valid_mp4,
+                filename="over_guild.mp4",
+                content_type="video/mp4",
+                size=12 * 1024 * 1024,
+            )
+            inter2 = _make_interaction(alice, bot=bot)
+            await cog.confess.callback(cog, inter2, "over guild", over_guild_reported)
+            assert over_guild_reported.read_calls == 0
+            assert "10 mb" in _all_replies(inter2)[0]["content"].lower()
+            assert channel.sent == []
+            assert store.get_next_number() == start_next
+
+            # 3. Lying reported size (small reported, actual bytes > guild limit) rejected before ffmpeg
+            guild.filesize_limit = len(valid_mp4) - 10
+            lying_att = FakeAttachment(
+                valid_mp4,
+                filename="lying.mp4",
+                content_type="video/mp4",
+                size=100,
+            )
+            inter3 = _make_interaction(alice, bot=bot)
+            await cog.confess.callback(cog, inter3, "lying size", lying_att)
+            assert lying_att.read_calls == 1
+            assert "too large" in _all_replies(inter3)[0]["content"].lower()
+            assert channel.sent == []
+            assert store.get_next_number() == start_next
+
+            # 4. Input fits within guild limit, but cleaned output exceeds guild limit -> rejected!
+            guild.filesize_limit = len(valid_mp4) + 50
+
+            async def _bloated_clean(data: bytes, *, max_bytes: int, semaphore=None, **kwargs):
+                raise VideoTooLargeError("That video is too large after processing.")
+
+            monkeypatch.setattr(confessions_mod, "clean_video_bytes_async", _bloated_clean)
+            bloat_att = FakeAttachment(
+                valid_mp4,
+                filename="bloat.mp4",
+                content_type="video/mp4",
+                size=len(valid_mp4),
+            )
+            inter4 = _make_interaction(alice, bot=bot)
+            await cog.confess.callback(cog, inter4, "bloated output", bloat_att)
+            assert "too large" in _all_replies(inter4)[0]["content"].lower()
+            assert channel.sent == []
+            assert store.get_next_number() == start_next
+
+            # Also verify clean_video_bytes itself rejects when remuxed output exceeds max_bytes
+            with pytest.raises(VideoTooLargeError):
+                clean_video_bytes(valid_mp4, max_bytes=len(cleaned_sample.data) - 1)
+
+        asyncio.run(run())
+    finally:
+        store.close()
+
+
+def test_video_failure_paths_missing_ffmpeg_failure_timeout_cleanup_and_hardening(tmp_path, monkeypatch):
+    valid_mp4 = _generate_mp4_bytes(with_audio=True)
+
+    # 1. Fallback to FFMPEG_FALLBACK_DIR when shutil.which returns None
+    fake_bin_dir = tmp_path / "fake_ffmpeg_bin"
+    fake_bin_dir.mkdir()
+    fake_ffmpeg = fake_bin_dir / ("ffmpeg.exe" if os.name == "nt" else "ffmpeg")
+    fake_ffmpeg.write_bytes(b"stub")
+    monkeypatch.setattr(confessions_video_mod.shutil, "which", lambda _name: None)
+    monkeypatch.setattr(confessions_video_mod, "FFMPEG_FALLBACK_DIR", fake_bin_dir)
+    assert find_ffmpeg_binary("ffmpeg") == str(fake_ffmpeg)
+    assert find_ffmpeg_binary("ffprobe") is None
+
+    # 2. Missing ffmpeg/ffprobe rejects privately and never posts original bytes
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
+    alice = FakeMember(101, name="alice")
+    try:
+        async def run_missing():
+            start_next = store.get_next_number()
+            inter = _make_interaction(alice, bot=bot)
+            att = FakeAttachment(valid_mp4, filename="clip.mp4", content_type="video/mp4")
+            await cog.confess.callback(cog, inter, "missing ffmpeg test", att)
+            replies = _all_replies(inter)
+            assert len(replies) == 1
+            assert replies[0]["ephemeral"] is True
+            assert "unavailable" in replies[0]["content"].lower()
+            assert channel.sent == []
+            assert store.get_next_number() == start_next
+
+        asyncio.run(run_missing())
+    finally:
+        store.close()
+
+    # Restore real binary discovery for hardening/failure/timeout checks
+    monkeypatch.undo()
+
+    # 3. Verify hardened subprocess flags + temp dir cleanup on success, error, and timeout
+    recorded_calls: list[tuple[list[str], dict]] = []
+    created_tmpdirs: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+    real_run = subprocess.run
+
+    def _tracking_mkdtemp(*args, **kwargs):
+        d = real_mkdtemp(*args, **kwargs)
+        created_tmpdirs.append(Path(d))
+        return d
+
+    def _spy_run(cmd, **kwargs):
+        recorded_calls.append((list(cmd), dict(kwargs)))
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(confessions_video_mod.tempfile, "mkdtemp", _tracking_mkdtemp)
+    monkeypatch.setattr(confessions_video_mod.subprocess, "run", _spy_run)
+
+    cleaned = clean_video_bytes(valid_mp4)
+    assert cleaned.ext == ".mp4"
+    assert len(created_tmpdirs) == 1
+    assert not created_tmpdirs[0].exists()
+    assert len(recorded_calls) == 2
+
+    probe_cmd, probe_kwargs = recorded_calls[0]
+    ffmpeg_cmd, ffmpeg_kwargs = recorded_calls[1]
+    assert isinstance(probe_cmd, list) and probe_kwargs["shell"] is False
+    assert probe_kwargs["stdin"] is subprocess.DEVNULL
+    assert "-protocol_whitelist" in probe_cmd and "file" in probe_cmd
+    assert "-f" in probe_cmd and "mov" in probe_cmd
+    assert "-enable_drefs" in probe_cmd and "0" in probe_cmd
+
+    assert isinstance(ffmpeg_cmd, list) and ffmpeg_kwargs["shell"] is False
+    assert ffmpeg_kwargs["stdin"] is subprocess.DEVNULL
+    assert "-nostdin" in ffmpeg_cmd
+    assert "-protocol_whitelist" in ffmpeg_cmd and "file" in ffmpeg_cmd
+    assert "-enable_drefs" in ffmpeg_cmd
+    assert "-map_metadata" in ffmpeg_cmd and "-map_metadata:s" in ffmpeg_cmd
+    assert "-map_chapters" in ffmpeg_cmd
+    assert "+bitexact" in ffmpeg_cmd
+    assert "+faststart" in ffmpeg_cmd
+    if os.name == "nt":
+        assert ffmpeg_kwargs.get("creationflags") == getattr(subprocess, "CREATE_NO_WINDOW", 0)
+        assert ffmpeg_kwargs.get("startupinfo") is not None
+
+    # 4. ffmpeg non-zero exit cleans up temp dir and raises VideoProcessingError
+    def _failing_ffmpeg(cmd, **kwargs):
+        if "ffmpeg" in Path(cmd[0]).name.lower():
+            return subprocess.CompletedProcess(cmd, returncode=1, stdout=b"", stderr=b"remux boom")
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(confessions_video_mod.subprocess, "run", _failing_ffmpeg)
+    created_tmpdirs.clear()
+    with pytest.raises(VideoProcessingError):
+        clean_video_bytes(valid_mp4)
+    assert len(created_tmpdirs) == 1
+    assert not created_tmpdirs[0].exists()
+
+    # 5. ffmpeg timeout cleans up temp dir and raises VideoTimeoutError
+    def _timeout_ffmpeg(cmd, **kwargs):
+        if "ffmpeg" in Path(cmd[0]).name.lower():
+            raise subprocess.TimeoutExpired(cmd=cmd, timeout=1.0)
+        return real_run(cmd, **kwargs)
+
+    monkeypatch.setattr(confessions_video_mod.subprocess, "run", _timeout_ffmpeg)
+    created_tmpdirs.clear()
+    with pytest.raises(VideoTimeoutError):
+        clean_video_bytes(valid_mp4)
+    assert len(created_tmpdirs) == 1
+    assert not created_tmpdirs[0].exists()
+
+
+def test_video_concurrency_semaphore_held_across_cancellation(monkeypatch):
+    first_started = threading.Event()
+    release_first = threading.Event()
+    second_started = threading.Event()
+    call_count = 0
+
+    def _blocking_clean(data: bytes, **kwargs) -> CleanedVideo:
+        nonlocal call_count
+        call_count += 1
+        my_id = call_count
+        if my_id == 1:
+            first_started.set()
+            release_first.wait(timeout=5.0)
+            return CleanedVideo(data=b"one", ext=".mp4", format_name="mp4")
+        second_started.set()
+        return CleanedVideo(data=b"two", ext=".mp4", format_name="mp4")
+
+    monkeypatch.setattr(confessions_video_mod, "clean_video_bytes", _blocking_clean)
+
+    async def run():
+        sem = asyncio.Semaphore(1)
+        task1 = asyncio.create_task(clean_video_bytes_async(b"a", semaphore=sem))
+        # Wait until worker thread #1 is actively running
+        for _ in range(100):
+            if first_started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert first_started.is_set()
+
+        # Cancel awaiting task #1 while its worker thread is still blocked
+        task1.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task1
+
+        # Start task #2; semaphore MUST still be held because worker #1 hasn't finished!
+        task2 = asyncio.create_task(clean_video_bytes_async(b"b", semaphore=sem))
+        await asyncio.sleep(0.05)
+        assert not second_started.is_set()
+        assert not task2.done()
+
+        # Release worker #1 -> semaphore releases -> task #2 runs and completes
+        release_first.set()
+        res2 = await asyncio.wait_for(task2, timeout=5.0)
+        assert res2.data == b"two"
+        assert second_started.is_set()
+
+    asyncio.run(run())
+
+
+def test_video_posting_via_slash_confess_and_modal_including_video_only_and_log_hygiene(tmp_path, caplog):
+    raw_mp4 = _generate_mp4_bytes(with_audio=True, with_extras=True)
+    raw_webm = _generate_webm_bytes()
+
+    store, bot, channel, cog, _ = _setup_cog(tmp_path)
+    secret_user = FakeMember(777888999, name="nick_secret_user", display_name="NickSecretDisplay")
+    try:
+        async def run():
+            with caplog.at_level(logging.DEBUG, logger="cogs.confessions"):
+                # 1. /confess with text + MP4 (even with generic filename & octet-stream MIME!)
+                mp4_att = FakeAttachment(
+                    raw_mp4,
+                    filename="nick_home_video_private.bin",
+                    content_type="application/octet-stream",
+                )
+                inter1 = _make_interaction(secret_user, bot=bot)
+                await cog.confess.callback(cog, inter1, "check out this clip", mp4_att)
+                assert inter1.response.modals == []
+                assert len(channel.sent) == 1
+                post1 = channel.sent[0]
+                assert _mentions_none(post1["allowed_mentions"])
+                assert post1["embed"].title == "Anonymous Confession (#3418)"
+                assert post1["embed"].description == '"check out this clip"'
+                # Video MUST NOT call embed.set_image(...)
+                assert post1["embed"].image.url is None
+                uploaded1 = post1["file"]
+                assert isinstance(uploaded1, discord.File)
+                assert uploaded1.filename == "confession_3418.mp4"
+                assert "nick_home_video_private" not in uploaded1.filename
+                uploaded1.fp.seek(0)
+                cleaned_mp4_bytes = uploaded1.fp.read()
+                assert b"SecretGlobalTitle" not in cleaned_mp4_bytes
+                assert store.get_entry(3418).has_image is True
+                assert _all_replies(inter1)[0]["ephemeral"] is True
+                assert "#3418" in _all_replies(inter1)[0]["content"]
+
+                # 2. Modal video-only confession (empty text + WebM) -> same message, no embed image, has_image=True
+                inter_btn = _make_interaction(secret_user, bot=bot)
+                await cog.handle_sticky_confess_button(inter_btn)
+                assert len(inter_btn.response.modals) == 1
+                modal = inter_btn.response.modals[0]
+                assert isinstance(modal, ConfessionModal)
+                webm_att = FakeAttachment(
+                    raw_webm,
+                    filename="my_secret_recording.webm",
+                    content_type="video/webm",
+                )
+                modal.confession_label.component._value = ""
+                modal.image_label.component._values = [webm_att]
+                inter2 = _make_interaction(secret_user, bot=bot)
+                await modal.on_submit(inter2)
+                assert len(channel.sent) == 2
+                post2 = channel.sent[1]
+                assert post2["embed"].title == "Anonymous Confession (#3419)"
+                assert post2["embed"].description is None
+                assert post2["embed"].image.url is None
+                uploaded2 = post2["file"]
+                assert isinstance(uploaded2, discord.File)
+                assert uploaded2.filename == "confession_3419.webm"
+                assert "my_secret_recording" not in uploaded2.filename
+                uploaded2.fp.seek(0)
+                assert b"SecretWebmTitle" not in uploaded2.fp.read()
+                assert store.get_entry(3419).has_image is True
+                assert _all_replies(inter2)[0]["ephemeral"] is True
+                assert "#3419" in _all_replies(inter2)[0]["content"]
+
+                # 3. /confess with video but empty text is STILL rejected and never opens a modal
+                next_before = store.get_next_number()
+                inter3 = _make_interaction(secret_user, bot=bot)
+                await cog.confess.callback(cog, inter3, "   ", mp4_att)
+                assert inter3.response.modals == []
+                assert len(channel.sent) == 2
+                assert store.get_next_number() == next_before
+                assert _all_replies(inter3)[0]["ephemeral"] is True
+
+            # Verify neither submitter identity nor original filenames appear in logs
+            joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+            assert str(secret_user.id) not in joined_logs
+            assert secret_user.name not in joined_logs
+            assert secret_user.display_name not in joined_logs
+            assert "nick_home_video_private" not in joined_logs
+            assert "my_secret_recording" not in joined_logs
+
+        asyncio.run(run())
+    finally:
+        store.close()

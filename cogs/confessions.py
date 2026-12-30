@@ -37,6 +37,17 @@ from cogs.utils.confessions_store import (
     GuildConfessionsConfig,
     PollRecord,
 )
+from cogs.utils.confessions_video import (
+    ALLOWED_VIDEO_EXTENSIONS,
+    MAX_CONCURRENT_VIDEO_JOBS,
+    MAX_VIDEO_BYTES,
+    VIDEO_CONTENT_TYPE_TO_EXT,
+    VideoProcessingError,
+    VideoTooLargeError,
+    clean_video_bytes_async,
+    format_size_limit,
+    sniff_video_container,
+)
 from cogs.utils.constants import DATA_DIR
 
 log = logging.getLogger(__name__)
@@ -61,6 +72,7 @@ TEST_REQUEST_MAX_AGE_SECONDS = 600.0
 TEST_POLL_INTERVAL_SECONDS = 5
 
 ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
+ALLOWED_MEDIA_EXTENSIONS = ALLOWED_IMAGE_EXTENSIONS + ALLOWED_VIDEO_EXTENSIONS
 _CONTENT_TYPE_TO_EXT: dict[str, str] = {
     "image/png": ".png",
     "image/jpeg": ".jpg",
@@ -74,6 +86,12 @@ _EXT_TO_PIL_FORMAT: dict[str, str] = {
     ".jpeg": "JPEG",
     ".webp": "WEBP",
     ".gif": "GIF",
+}
+_PIL_FORMAT_TO_EXT: dict[str, str] = {
+    "PNG": ".png",
+    "JPEG": ".jpg",
+    "GIF": ".gif",
+    "WEBP": ".webp",
 }
 
 _EMBED_NUMBER_RE = re.compile(r"Anonymous (?:Confession|Reply) \(#(\d+)\)")
@@ -437,13 +455,13 @@ class ConfessionModal(discord.ui.Modal, title="Submit a confession"):
         text="Confession",
         component=discord.ui.TextInput(
             style=discord.TextStyle.paragraph,
-            placeholder="Type your anonymous confession here (optional if uploading an image)...",
+            placeholder="Type your anonymous confession (optional if attaching an image/video)...",
             required=False,
             max_length=MAX_CONFESSION_LENGTH,
         ),
     )
     image_label = discord.ui.Label(
-        text="Image or GIF (optional)",
+        text="Image, GIF, or video (optional)",
         component=discord.ui.FileUpload(required=False, min_values=0, max_values=1),
     )
 
@@ -562,6 +580,18 @@ def _extract_guild_id(interaction: discord.Interaction) -> int | None:
     return int(gid) if gid is not None else None
 
 
+class InvalidImageError(ValueError):
+    """Raised when an uploaded image fails content validation or re-encoding."""
+
+    def __init__(self, user_message: str) -> None:
+        super().__init__(user_message)
+        self.user_message = user_message
+
+
+class ImageTooLargeError(InvalidImageError):
+    """Raised when an image exceeds the allowed byte limit before or after cleaning."""
+
+
 def _detect_image_extension(attachment: Any) -> str | None:
     filename = str(getattr(attachment, "filename", None) or "").strip().lower()
     for ext in ALLOWED_IMAGE_EXTENSIONS:
@@ -571,25 +601,91 @@ def _detect_image_extension(attachment: Any) -> str | None:
     return _CONTENT_TYPE_TO_EXT.get(content_type)
 
 
-def strip_image_metadata(data: bytes, ext: str) -> bytes:
-    """Strip EXIF/XMP/ICC/comment metadata from still images while preserving orientation.
+def _detect_video_extension(attachment: Any) -> str | None:
+    filename = str(getattr(attachment, "filename", None) or "").strip().lower()
+    for ext in ALLOWED_VIDEO_EXTENSIONS:
+        if filename.endswith(ext):
+            return ext
+    content_type = str(getattr(attachment, "content_type", None) or "").split(";")[0].strip().lower()
+    return VIDEO_CONTENT_TYPE_TO_EXT.get(content_type)
 
-    Animated GIF, animated WebP, and APNG images are returned unchanged.
-    If Pillow cannot decode the input, the original bytes are returned unchanged.
+
+def _detect_attachment_hint(attachment: Any) -> str | None:
+    """Return 'video', 'image', or None from untrusted metadata for early sizing & error phrasing."""
+    if _detect_video_extension(attachment) is not None:
+        return "video"
+    if _detect_image_extension(attachment) is not None:
+        return "image"
+    return None
+
+
+def _sniff_image_format(data: bytes) -> str | None:
+    """Identify supported image format strictly from file header magic bytes."""
+    if len(data) < 12:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "PNG"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "JPEG"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return "GIF"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "WEBP"
+    return None
+
+
+def validate_and_clean_image(
+    data: bytes,
+    *,
+    max_bytes: int = MAX_IMAGE_BYTES,
+) -> tuple[bytes, str]:
+    """Validate image bytes by content and strip metadata from still images.
+
+    Raises InvalidImageError (or ImageTooLargeError) on invalid, corrupt, disguised,
+    unsupported, or oversized input/output. Valid animated GIF/WebP/APNG images are
+    frame-verified and returned unchanged. Multi-picture JPEG (MPO) images have only
+    their primary frame re-encoded as a still JPEG.
     """
+    invalid_msg = (
+        "That file isn't a valid image or GIF. "
+        "Supported formats: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`."
+    )
     if not data:
-        return data
-    norm_ext = str(ext or "").strip().lower()
-    target_format = _EXT_TO_PIL_FORMAT.get(norm_ext)
+        raise InvalidImageError("The uploaded image file was empty.")
+    if len(data) > max_bytes:
+        raise ImageTooLargeError(
+            f"That image is too large. Maximum file size is {format_size_limit(max_bytes)}."
+        )
+
+    sniffed_fmt = _sniff_image_format(data)
+    if sniffed_fmt is None:
+        raise InvalidImageError(invalid_msg)
+
     try:
         with Image.open(BytesIO(data)) as img:
-            if bool(getattr(img, "is_animated", False)) or int(getattr(img, "n_frames", 1) or 1) > 1:
-                return data
+            actual_fmt = (img.format or "").upper()
+            is_mpo = actual_fmt == "MPO" and sniffed_fmt == "JPEG"
+            target_fmt = "JPEG" if is_mpo else actual_fmt
+            if target_fmt not in _PIL_FORMAT_TO_EXT or target_fmt != sniffed_fmt:
+                raise InvalidImageError(invalid_msg)
 
-            fmt = target_format or (img.format or "").upper()
-            if fmt not in {"PNG", "JPEG", "WEBP", "GIF"}:
-                return data
+            canonical_ext = _PIL_FORMAT_TO_EXT[target_fmt]
+            n_frames = int(getattr(img, "n_frames", 1) or 1)
+            is_animated = (not is_mpo) and (
+                bool(getattr(img, "is_animated", False)) or n_frames > 1
+            )
 
+            if is_animated:
+                if target_fmt not in {"GIF", "WEBP", "PNG"}:
+                    raise InvalidImageError(invalid_msg)
+                for frame_idx in range(n_frames):
+                    img.seek(frame_idx)
+                    img.load()
+                return data, canonical_ext
+
+            if is_mpo:
+                img.seek(0)
+            img.load()
             transposed = ImageOps.exif_transpose(img)
             if transposed is None:
                 transposed = img
@@ -600,7 +696,7 @@ def strip_image_metadata(data: bytes, ext: str) -> bytes:
             save_kwargs: dict[str, Any] = {}
             out_img = transposed
 
-            if fmt == "JPEG":
+            if target_fmt == "JPEG":
                 if out_img.mode in {"RGBA", "LA", "PA"}:
                     background = Image.new("RGB", out_img.size, (255, 255, 255))
                     rgba = out_img.convert("RGBA")
@@ -609,27 +705,46 @@ def strip_image_metadata(data: bytes, ext: str) -> bytes:
                 elif out_img.mode not in {"RGB", "L", "CMYK"}:
                     out_img = out_img.convert("RGB")
                 save_kwargs["quality"] = 95
-            elif fmt == "PNG":
+            elif target_fmt == "PNG":
                 if out_img.mode == "P" and transparency is not None:
                     save_kwargs["transparency"] = transparency
-            elif fmt == "WEBP":
+            elif target_fmt == "WEBP":
                 if out_img.mode == "P":
                     out_img = out_img.convert("RGBA" if transparency is not None else "RGB")
                 elif out_img.mode not in {"RGB", "RGBA", "L", "LA"}:
                     out_img = out_img.convert("RGBA" if "A" in out_img.mode else "RGB")
                 save_kwargs["quality"] = 95
-            elif fmt == "GIF":
+            elif target_fmt == "GIF":
                 if out_img.mode == "P" and transparency is not None:
                     save_kwargs["transparency"] = transparency
 
             out = BytesIO()
-            out_img.save(out, format=fmt, **save_kwargs)
+            out_img.save(out, format=target_fmt, **save_kwargs)
             cleaned_bytes = out.getvalue()
-            if len(cleaned_bytes) > MAX_IMAGE_BYTES:
-                return data
-            return cleaned_bytes
-    except Exception:
-        return data
+            if not cleaned_bytes:
+                raise InvalidImageError(invalid_msg)
+            if len(cleaned_bytes) > max_bytes:
+                raise ImageTooLargeError(
+                    f"That image is too large after processing. "
+                    f"Maximum file size is {format_size_limit(max_bytes)}."
+                )
+            return cleaned_bytes, canonical_ext
+    except InvalidImageError:
+        raise
+    except Exception as exc:
+        raise InvalidImageError(invalid_msg) from exc
+
+
+def strip_image_metadata(data: bytes, ext: str = "") -> bytes:
+    """Validate an image by content and strip EXIF/XMP/ICC/comment metadata from still images.
+
+    Animated GIF, animated WebP, and APNG images are frame-verified and returned unchanged.
+    Raises InvalidImageError (ValueError) if the input is invalid, unsupported, corrupt,
+    or exceeds the 25 MB limit before or after re-encoding.
+    """
+    _ = ext
+    cleaned_bytes, _canonical_ext = validate_and_clean_image(data, max_bytes=MAX_IMAGE_BYTES)
+    return cleaned_bytes
 
 
 class _InMemoryAttachment:
@@ -845,6 +960,7 @@ class Confessions(commands.Cog):
         self._post_locks: dict[int, asyncio.Lock] = {
             gid: asyncio.Lock() for gid in SUPPORTED_GUILDS
         }
+        self._video_semaphore = asyncio.Semaphore(MAX_CONCURRENT_VIDEO_JOBS)
         self._test_sample_lock = asyncio.Lock()
         self._test_request_path = Path(
             TEST_REQUEST_PATH if test_request_path is None else test_request_path
@@ -1208,6 +1324,34 @@ class Confessions(commands.Cog):
     # Core submission handlers
     # ------------------------------------------------------------------
 
+    def _effective_video_max_bytes(
+        self,
+        cfg: GuildConfessionsConfig,
+        channel: Any | None = None,
+    ) -> int:
+        candidates: list[Any] = []
+        if channel is not None:
+            ch_guild = getattr(channel, "guild", None)
+            if ch_guild is not None:
+                candidates.append(ch_guild)
+        bot_guild = self._guild(cfg.guild_id)
+        if bot_guild is not None:
+            candidates.append(bot_guild)
+        for guild in candidates:
+            limit = getattr(guild, "filesize_limit", None)
+            if isinstance(limit, int) and not isinstance(limit, bool) and limit > 0:
+                return min(MAX_VIDEO_BYTES, limit)
+        return MAX_VIDEO_BYTES
+
+    @staticmethod
+    def _video_size_error(effective_limit: int, *, after_processing: bool = False) -> str:
+        limit_label = format_size_limit(effective_limit)
+        if after_processing:
+            return f"That video is too large after processing. Maximum file size is {limit_label}."
+        if effective_limit < MAX_VIDEO_BYTES:
+            return f"That video is too large for this server. Maximum file size is {limit_label}."
+        return f"That video is too large. Maximum file size is {limit_label}."
+
     async def _post_confession_core(
         self,
         cfg: GuildConfessionsConfig,
@@ -1220,7 +1364,7 @@ class Confessions(commands.Cog):
     ) -> tuple[ConfessionEntry | None, str | None]:
         cleaned = (text or "").strip()
         if not cleaned and attachment is None:
-            return None, "Please write a confession or attach an image/GIF."
+            return None, "Please write a confession or attach an image, GIF, or video."
 
         if len(cleaned) > MAX_CONFESSION_LENGTH:
             return (
@@ -1228,39 +1372,94 @@ class Confessions(commands.Cog):
                 f"Your confession is too long ({len(cleaned)}/{MAX_CONFESSION_LENGTH} characters).",
             )
 
-        image_bytes: bytes | None = None
-        image_ext: str | None = None
+        target_channel: Any | None = channel
+        media_bytes: bytes | None = None
+        media_ext: str | None = None
+        media_kind: str | None = None  # "image" or "video"
+
         if attachment is not None:
-            image_ext = _detect_image_extension(attachment)
-            if image_ext is None:
-                return (
-                    None,
-                    "Only images and GIFs are supported (`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`).",
-                )
+            hint = _detect_attachment_hint(attachment)
+            if target_channel is None and self._guild(cfg.guild_id) is None:
+                target_channel = await self._resolve_confessions_channel(cfg)
+            video_max_bytes = self._effective_video_max_bytes(cfg, target_channel)
+
             reported_size = getattr(attachment, "size", None)
-            if isinstance(reported_size, int) and reported_size > MAX_IMAGE_BYTES:
-                return None, "That image is too large. Maximum file size is 25 MB."
+            if isinstance(reported_size, int) and not isinstance(reported_size, bool):
+                if hint == "video" and reported_size > video_max_bytes:
+                    return None, self._video_size_error(video_max_bytes)
+                if hint == "image" and reported_size > MAX_IMAGE_BYTES:
+                    return None, "That image is too large. Maximum file size is 25 MB."
+                if reported_size > MAX_IMAGE_BYTES:
+                    return None, "That file is too large. Maximum file size is 25 MB."
 
             if on_before_attachment_read is not None:
                 await on_before_attachment_read()
 
             try:
                 raw = await attachment.read()
-                image_bytes = bytes(raw)
+                raw_bytes = bytes(raw)
             except Exception:
-                log.exception("Failed reading confession image attachment")
-                return None, "Couldn't download your image attachment. Please try again."
+                log.exception("Failed reading confession media attachment")
+                return None, "Couldn't download your attachment. Please try again."
 
-            if not image_bytes:
-                return None, "The uploaded image file was empty."
-            if len(image_bytes) > MAX_IMAGE_BYTES:
-                return None, "That image is too large. Maximum file size is 25 MB."
+            if not raw_bytes:
+                if hint == "video":
+                    return None, "The uploaded video file was empty."
+                if hint == "image":
+                    return None, "The uploaded image file was empty."
+                return None, "The uploaded file was empty."
 
-            image_bytes = await asyncio.to_thread(strip_image_metadata, image_bytes, image_ext)
+            if _sniff_image_format(raw_bytes) is not None:
+                if len(raw_bytes) > MAX_IMAGE_BYTES:
+                    return None, "That image is too large. Maximum file size is 25 MB."
+                try:
+                    media_bytes, media_ext = await asyncio.to_thread(
+                        validate_and_clean_image,
+                        raw_bytes,
+                        max_bytes=MAX_IMAGE_BYTES,
+                    )
+                except InvalidImageError as exc:
+                    return None, exc.user_message
+                media_kind = "image"
+            elif sniff_video_container(raw_bytes) is not None:
+                if len(raw_bytes) > video_max_bytes:
+                    return None, self._video_size_error(video_max_bytes)
+                try:
+                    cleaned_video = await clean_video_bytes_async(
+                        raw_bytes,
+                        max_bytes=video_max_bytes,
+                        semaphore=self._video_semaphore,
+                    )
+                except VideoTooLargeError:
+                    return None, self._video_size_error(video_max_bytes, after_processing=True)
+                except VideoProcessingError as exc:
+                    return None, exc.user_message
+                if len(cleaned_video.data) > video_max_bytes:
+                    return None, self._video_size_error(video_max_bytes, after_processing=True)
+                media_bytes = cleaned_video.data
+                media_ext = cleaned_video.ext
+                media_kind = "video"
+            else:
+                if hint == "image":
+                    return (
+                        None,
+                        "That file isn't a valid image or GIF. "
+                        "Supported formats: `.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`.",
+                    )
+                if hint == "video":
+                    return (
+                        None,
+                        "That file isn't a valid video. "
+                        "Supported formats: `.mp4`, `.mov`, `.webm`.",
+                    )
+                return (
+                    None,
+                    "Only images, GIFs, and videos are supported "
+                    "(`.png`, `.jpg`, `.jpeg`, `.gif`, `.webp`, `.mp4`, `.mov`, `.webm`).",
+                )
 
-        target_channel = (
-            channel if channel is not None else await self._resolve_confessions_channel(cfg)
-        )
+        if target_channel is None:
+            target_channel = await self._resolve_confessions_channel(cfg)
         if target_channel is None:
             return (
                 None,
@@ -1271,19 +1470,19 @@ class Confessions(commands.Cog):
             prev_msg_id, prev_entry_num = store.get_latest_sticky()
             number = store.allocate_number()
 
-            image_filename: str | None = None
+            media_filename: str | None = None
             send_kwargs: dict[str, Any] = {
                 "allowed_mentions": NO_MENTIONS,
                 "view": build_sticky_view(number),
             }
-            if image_bytes is not None and image_ext is not None:
-                image_filename = f"confession_{number}{image_ext}"
-                send_kwargs["file"] = discord.File(BytesIO(image_bytes), filename=image_filename)
+            if media_bytes is not None and media_ext is not None:
+                media_filename = f"confession_{number}{media_ext}"
+                send_kwargs["file"] = discord.File(BytesIO(media_bytes), filename=media_filename)
 
             embed = build_confession_embed(
                 number,
                 cleaned or None,
-                image_filename=image_filename,
+                image_filename=media_filename if media_kind == "image" else None,
             )
             send_kwargs["embed"] = embed
 
@@ -1300,7 +1499,7 @@ class Confessions(commands.Cog):
                 channel_id=cfg.channel_id,
                 message_id=int(sent.id),
                 content=cleaned,
-                has_image=image_filename is not None,
+                has_image=media_filename is not None,
                 created_at=self._now(),
             )
             store.set_latest_sticky(int(sent.id), number)
@@ -2319,7 +2518,7 @@ class Confessions(commands.Cog):
     )
     @app_commands.describe(
         text="Your anonymous confession text.",
-        attachment="Optional image or GIF to attach anonymously.",
+        attachment="Optional image, GIF, or video (MP4, MOV, WebM) to attach anonymously.",
     )
     @app_commands.guild_only()
     async def confess(
