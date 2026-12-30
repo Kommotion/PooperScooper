@@ -3405,6 +3405,285 @@ def test_local_trigger_posts_real_samples_once_rotates_sticky_and_isolates_mts(t
         support_store.close()
 
 
+def test_local_trigger_video_sample_posts_once_cleans_metadata_rotates_sticky_and_isolates_mts(
+    tmp_path, monkeypatch, caplog
+):
+    _require_ffmpeg_tools()
+    (
+        mts_store,
+        support_store,
+        bot,
+        mts_channel,
+        support_channel,
+        cog,
+        clock,
+        req_path,
+        res_path,
+    ) = _setup_dual_cog_with_trigger(tmp_path)
+
+    for forbidden_method in (
+        "allocate_number",
+        "save_entry",
+        "create_poll",
+        "set_latest_sticky",
+        "get_latest_sticky",
+        "get_entry",
+        "get_next_number",
+    ):
+        def _boom(*args, _name=forbidden_method, **kwargs):
+            raise AssertionError(f"MTS store method {_name} must never be called by video_sample")
+
+        setattr(mts_store, forbidden_method, _boom)
+
+    generated_raw: list[bytes] = []
+    real_generator = confessions_mod._generate_sample_video_with_metadata
+    recorded_gen_calls: list[tuple[list[str], dict]] = []
+    created_tmpdirs: list[Path] = []
+    real_mkdtemp = tempfile.mkdtemp
+    real_run = subprocess.run
+
+    def _spy_generator() -> bytes:
+        def _track_mkdtemp(*args, **kwargs):
+            d = real_mkdtemp(*args, **kwargs)
+            created_tmpdirs.append(Path(d))
+            return d
+
+        def _track_run(cmd, **kwargs):
+            recorded_gen_calls.append((list(cmd), dict(kwargs)))
+            return real_run(cmd, **kwargs)
+
+        with monkeypatch.context() as m:
+            m.setattr(confessions_mod.tempfile, "mkdtemp", _track_mkdtemp)
+            m.setattr(confessions_mod.subprocess, "run", _track_run)
+            data = real_generator()
+        generated_raw.append(data)
+        return data
+
+    monkeypatch.setattr(confessions_mod, "_generate_sample_video_with_metadata", _spy_generator)
+
+    try:
+        async def run():
+            # Seed a prior Support confession so we verify sticky button rotation
+            prior_entry, prior_err = await cog._post_confession_core(
+                confessions_mod.SUPPORT_CONFIG,
+                support_store,
+                text="Prior sticky message before video_sample.",
+                attachment=None,
+                channel=support_channel,
+            )
+            assert prior_err is None and prior_entry is not None
+            assert len(support_channel.sent) == 1
+            prior_msg = support_channel.sent[0]["message"]
+            assert prior_msg.view is not None
+            assert support_store.get_latest_sticky() == (prior_msg.id, 1)
+
+            req_path.write_text(
+                json.dumps({"action": "video_sample", "created_at": clock[0] - 5.0}),
+                encoding="utf-8",
+            )
+
+            with caplog.at_level(logging.DEBUG, logger="cogs.confessions"):
+                result = await cog.process_test_request()
+
+            # Single-use request claiming + deletion
+            assert not req_path.exists()
+            assert list(tmp_path.glob("*.claimed.*")) == []
+            assert await cog.process_test_request() is None
+
+            # Verify generator used safe subprocess args, timeout, hidden console, and cleaned temp dir
+            assert len(generated_raw) == 1
+            assert len(created_tmpdirs) == 1
+            assert not created_tmpdirs[0].exists()
+            assert len(recorded_gen_calls) == 1
+            gen_cmd, gen_kwargs = recorded_gen_calls[0]
+            assert isinstance(gen_cmd, list)
+            assert gen_kwargs["shell"] is False
+            assert gen_kwargs["stdin"] is subprocess.DEVNULL
+            assert gen_kwargs["timeout"] > 0
+            if os.name == "nt":
+                assert gen_kwargs.get("creationflags") == getattr(
+                    subprocess, "CREATE_NO_WINDOW", 0
+                )
+                assert gen_kwargs.get("startupinfo") is not None
+
+            # Verify identifying metadata really existed in the generated MP4
+            raw_mp4 = generated_raw[0]
+            for secret_str in (
+                "Sample Private Video Title",
+                "Sample Private Author",
+                "+37.7749-122.4194/",
+            ):
+                assert secret_str.encode("utf-8") in raw_mp4
+            raw_probe = _probe_bytes(raw_mp4, "mov")
+            raw_tags = raw_probe["format"].get("tags") or {}
+            assert raw_tags.get("title") == "Sample Private Video Title"
+            assert raw_tags.get("artist") == "Sample Private Author"
+            assert raw_tags.get("location") == "+37.7749-122.4194/"
+            raw_vstream = next(s for s in raw_probe["streams"] if s["codec_type"] == "video")
+            assert raw_vstream["codec_name"] == "h264"
+            assert raw_vstream["pix_fmt"] == "yuv420p"
+            assert raw_vstream["width"] % 2 == 0 and raw_vstream["height"] % 2 == 0
+            assert 1.5 <= float(raw_probe["format"]["duration"]) <= 2.5
+
+            # Verify result payload and file structure
+            assert result is not None
+            assert result["ok"] is True
+            assert result["error"] is None
+            assert result["guild_id"] == SUPPORT_GUILD_ID
+            assert result["channel_id"] == SUPPORT_TEST_CHANNEL_ID
+            assert result["thread_id"] is None
+            assert list(result["message_ids"].keys()) == ["video_confession"]
+            assert list(result["message_links"].keys()) == ["video_confession"]
+            assert result["confession_numbers"] == {"video_confession": 2}
+            assert res_path.is_file()
+            assert json.loads(res_path.read_text(encoding="utf-8")) == result
+
+            # Exactly one new post in Support #test-channel, zero in MTS
+            assert len(support_channel.sent) == 2
+            assert mts_channel.sent == []
+
+            video_post = support_channel.sent[1]
+            video_msg = video_post["message"]
+            assert result["message_ids"]["video_confession"] == video_msg.id
+            assert result["message_links"]["video_confession"] == (
+                f"https://discord.com/channels/{SUPPORT_GUILD_ID}/{SUPPORT_TEST_CHANNEL_ID}/{video_msg.id}"
+            )
+            assert video_post["content"] is None
+            assert _mentions_none(video_post["allowed_mentions"])
+            assert video_post["embed"].title == "Anonymous Confession (#2)"
+            assert video_post["embed"].description is not None
+            assert video_post["embed"].image.url is None
+
+            # Sticky buttons rotated off prior message #1 onto video message #2
+            assert prior_msg.view is None
+            assert video_msg.view is not None
+            assert [item.custom_id for item in video_msg.view.children] == [
+                "confess:submit",
+                "confess:poll_open",
+                "confess:reply:2",
+            ]
+            assert support_store.get_latest_sticky() == (video_msg.id, 2)
+            assert support_store.get_next_number() == 3
+            assert support_store.get_entry(2).has_image is True
+
+            # Uploaded MP4 has metadata stripped and anonymized filename
+            uploaded = video_post["file"]
+            assert isinstance(uploaded, discord.File)
+            assert uploaded.filename == "confession_2.mp4"
+            assert "sample_private_upload" not in uploaded.filename
+            uploaded.fp.seek(0)
+            cleaned_bytes = uploaded.fp.read()
+            for secret_str in (
+                "Sample Private Video Title",
+                "Sample Private Author",
+                "+37.7749-122.4194/",
+            ):
+                assert secret_str.encode("utf-8") not in cleaned_bytes
+            cleaned_probe = _probe_bytes(cleaned_bytes, "mov")
+            cleaned_tags = cleaned_probe["format"].get("tags") or {}
+            assert "title" not in cleaned_tags
+            assert "artist" not in cleaned_tags
+            assert "location" not in cleaned_tags
+
+            joined_logs = "\n".join(rec.getMessage() for rec in caplog.records)
+            res_text = res_path.read_text(encoding="utf-8")
+            for leak in (
+                "sample_private_upload",
+                "Sample Private Video Title",
+                "Sample Private Author",
+                "+37.7749-122.4194/",
+                str(bot.user.id),
+            ):
+                assert leak not in joined_logs
+                assert leak not in res_text
+
+        asyncio.run(run())
+
+        verify_mts = ConfessionsStore(tmp_path / "confessions.sqlite3")
+        try:
+            assert verify_mts.get_next_number() == DEFAULT_NEXT_NUMBER
+            assert verify_mts.get_latest_sticky() == (None, None)
+            assert verify_mts.get_highest_entry_number() is None
+            assert verify_mts.list_active_polls() == []
+        finally:
+            verify_mts.close()
+    finally:
+        mts_store.close()
+        support_store.close()
+
+
+def test_local_trigger_video_sample_failure_and_stale_post_nothing(tmp_path, monkeypatch):
+    (
+        mts_store,
+        support_store,
+        _bot,
+        mts_channel,
+        support_channel,
+        cog,
+        clock,
+        req_path,
+        res_path,
+    ) = _setup_dual_cog_with_trigger(tmp_path)
+    try:
+        async def run():
+            # 1. Stale video_sample request is removed and posts nothing
+            req_path.write_text(
+                json.dumps(
+                    {
+                        "action": "video_sample",
+                        "created_at": clock[0] - (TEST_REQUEST_MAX_AGE_SECONDS + 10.0),
+                    }
+                ),
+                encoding="utf-8",
+            )
+            stale_res = await cog.process_test_request()
+            assert not req_path.exists()
+            assert stale_res is not None
+            assert stale_res["ok"] is False
+            assert "stale" in stale_res["error"].lower()
+            assert support_channel.sent == []
+            assert mts_channel.sent == []
+
+            # 2. Missing ffmpeg reports failure in result and posts nothing
+            monkeypatch.setattr(confessions_mod, "find_ffmpeg_binary", lambda _name: None)
+            req_path.write_text(
+                json.dumps({"action": "video_sample", "created_at": clock[0]}),
+                encoding="utf-8",
+            )
+            missing_res = await cog.process_test_request()
+            assert not req_path.exists()
+            assert missing_res is not None
+            assert missing_res["ok"] is False
+            assert missing_res["message_ids"] == {}
+            assert missing_res["message_links"] == {}
+            assert missing_res["confession_numbers"] == {}
+            assert "ffmpeg" in missing_res["error"].lower()
+            assert json.loads(res_path.read_text(encoding="utf-8")) == missing_res
+            assert support_channel.sent == []
+            assert mts_channel.sent == []
+            assert support_store.get_next_number() == SUPPORT_DEFAULT_NEXT_NUMBER
+            assert mts_store.get_next_number() == DEFAULT_NEXT_NUMBER
+
+            # 3. Wrong destination is refused for video_sample as well
+            monkeypatch.undo()
+            cog._resolve_confessions_channel = AsyncMock(return_value=mts_channel)
+            req_path.write_text(
+                json.dumps({"action": "video_sample", "created_at": clock[0]}),
+                encoding="utf-8",
+            )
+            bad_dest = await cog.process_test_request()
+            assert not req_path.exists()
+            assert bad_dest is not None
+            assert bad_dest["ok"] is False
+            assert mts_channel.sent == []
+            assert support_channel.sent == []
+
+        asyncio.run(run())
+    finally:
+        mts_store.close()
+        support_store.close()
+
+
 def test_local_trigger_ignores_stale_and_invalid_requests(tmp_path):
     (
         mts_store,

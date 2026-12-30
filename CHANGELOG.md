@@ -4,6 +4,16 @@ This is the first versioned changelog for PooperScooper, covering about Oct 14�
 
 ## Unreleased
 
+## v2.11.2 — 2026-12-29
+
+**PooperScooper v2.11.2 🐶💩**
+
+### Changes
+- Confessions now accept MP4, MOV, and WebM videos up to 25 MB on /confess and the Submit a confession! form.
+
+### Background
+- Uploads are checked to make sure they're real images or videos, and videos are rebuilt without metadata.
+
 ## v2.11.1 — 2026-12-29
 
 **PooperScooper v2.11.1 🐶💩**

@@ -7,8 +7,11 @@ import inspect
 import json
 import logging
 import math
+import os
 import random
 import re
+import subprocess
+import tempfile
 import time
 from collections.abc import Awaitable, Callable, Mapping, Sequence
 from io import BytesIO
@@ -39,12 +42,16 @@ from cogs.utils.confessions_store import (
 )
 from cogs.utils.confessions_video import (
     ALLOWED_VIDEO_EXTENSIONS,
+    FFMPEG_TIMEOUT_SECONDS,
     MAX_CONCURRENT_VIDEO_JOBS,
     MAX_VIDEO_BYTES,
     VIDEO_CONTENT_TYPE_TO_EXT,
     VideoProcessingError,
     VideoTooLargeError,
+    _cleanup_temp_dir,
+    _subprocess_window_kwargs,
     clean_video_bytes_async,
+    find_ffmpeg_binary,
     format_size_limit,
     sniff_video_container,
 )
@@ -70,6 +77,10 @@ TEST_REQUEST_PATH = DATA_DIR / "confessions_test_request.json"
 TEST_RESULT_PATH = DATA_DIR / "confessions_test_result.json"
 TEST_REQUEST_MAX_AGE_SECONDS = 600.0
 TEST_POLL_INTERVAL_SECONDS = 5
+TEST_SAMPLE_VIDEO_TITLE = "Sample Private Video Title"
+TEST_SAMPLE_VIDEO_AUTHOR = "Sample Private Author"
+TEST_SAMPLE_VIDEO_LOCATION = "+37.7749-122.4194/"
+TEST_SAMPLE_VIDEO_FILENAME = "sample_private_upload.mp4"
 
 ALLOWED_IMAGE_EXTENSIONS = (".png", ".jpg", ".jpeg", ".gif", ".webp")
 ALLOWED_MEDIA_EXTENSIONS = ALLOWED_IMAGE_EXTENSIONS + ALLOWED_VIDEO_EXTENSIONS
@@ -769,6 +780,96 @@ def _generate_sample_png_with_metadata() -> bytes:
     raw_buf = BytesIO()
     img.save(raw_buf, format="PNG", pnginfo=pnginfo)
     return raw_buf.getvalue()
+
+
+def _generate_sample_video_with_metadata() -> bytes:
+    """Generate a tiny playable H.264 MP4 carrying identifying metadata for test verification."""
+    ffmpeg_bin = find_ffmpeg_binary("ffmpeg")
+    if not ffmpeg_bin:
+        raise VideoProcessingError(
+            "ffmpeg is not available to generate the sample video.",
+            code="ffmpeg_unavailable",
+        )
+
+    metadata_pairs = (
+        ("title", TEST_SAMPLE_VIDEO_TITLE),
+        ("artist", TEST_SAMPLE_VIDEO_AUTHOR),
+        ("location", TEST_SAMPLE_VIDEO_LOCATION),
+    )
+    window_kwargs = _subprocess_window_kwargs()
+    tmpdir = Path(tempfile.mkdtemp(prefix="pooperscooper_sample_vid_"))
+    try:
+        try:
+            os.chmod(tmpdir, 0o700)
+        except OSError:
+            pass
+
+        out_path = tmpdir / "sample.mp4"
+        cmd: list[str] = [
+            ffmpeg_bin,
+            "-nostdin",
+            "-y",
+            "-v",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            "color=c=0x5865F2:s=160x120:d=2:r=15",
+            "-c:v",
+            "libx264",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart+use_metadata_tags",
+        ]
+        for key, val in metadata_pairs:
+            cmd.extend(["-metadata", f"{key}={val}"])
+        cmd.extend(["-f", "mp4", str(out_path)])
+
+        try:
+            proc = subprocess.run(
+                cmd,
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                timeout=FFMPEG_TIMEOUT_SECONDS,
+                shell=False,
+                check=False,
+                **window_kwargs,
+            )
+        except subprocess.TimeoutExpired as exc:
+            raise VideoProcessingError(
+                "Generating the sample video timed out.",
+                code="sample_video_timeout",
+            ) from exc
+        except OSError as exc:
+            raise VideoProcessingError(
+                f"Could not start ffmpeg to generate the sample video: {type(exc).__name__}",
+                code="sample_video_start_failed",
+            ) from exc
+
+        if proc.returncode != 0 or not out_path.is_file():
+            stderr_text = (proc.stderr or b"").decode("utf-8", errors="replace").strip()
+            detail = f": {stderr_text}" if stderr_text else ""
+            raise VideoProcessingError(
+                f"ffmpeg failed to generate the sample video (rc={proc.returncode}){detail}",
+                code="sample_video_failed",
+            )
+
+        data = out_path.read_bytes()
+        if not data:
+            raise VideoProcessingError(
+                "Generated sample video file was empty.",
+                code="sample_video_empty",
+            )
+        for key, val in metadata_pairs:
+            if val.encode("utf-8") not in data:
+                raise VideoProcessingError(
+                    f"Generated sample video is missing expected {key} metadata.",
+                    code="sample_video_missing_metadata",
+                )
+        return data
+    finally:
+        _cleanup_temp_dir(tmpdir)
 
 
 def _command_is_confessadmin(command: object) -> bool:
@@ -2199,11 +2300,8 @@ class Confessions(commands.Cog):
             )
         return None
 
-    async def run_test_samples(self) -> dict[str, Any]:
-        """Post real sample confession, image confession, reply thread, and poll to Support #test-channel.
-
-        Uses only the Support test store and Support #test-channel; never touches the MTS store or channel.
-        """
+    async def _run_test_action(self, action: str) -> dict[str, Any]:
+        """Run an isolated test-sample action in Support #test-channel under the test sample lock."""
         async with self._test_sample_lock:
             message_ids: dict[str, int] = {}
             message_links: dict[str, str] = {}
@@ -2239,6 +2337,36 @@ class Confessions(commands.Cog):
                 return f"https://discord.com/channels/{SUPPORT_GUILD_ID}/{cid}/{mid}"
 
             try:
+                if action == "video_sample":
+                    try:
+                        raw_mp4 = await asyncio.to_thread(_generate_sample_video_with_metadata)
+                    except VideoProcessingError as exc:
+                        log.warning("Confessions sample video generation failed: %s", exc.code)
+                        return _result(ok=False, error=exc.user_message)
+                    video_attachment = _InMemoryAttachment(
+                        raw_mp4,
+                        filename=TEST_SAMPLE_VIDEO_FILENAME,
+                        content_type="video/mp4",
+                    )
+                    video_entry, err = await self._post_confession_core(
+                        SUPPORT_CONFIG,
+                        support_store,
+                        text="Test video confession sample — verifying playback, metadata stripping, and sticky buttons.",
+                        attachment=video_attachment,
+                        channel=channel,
+                    )
+                    if err is not None or video_entry is None:
+                        return _result(
+                            ok=False,
+                            error=err or "Failed posting sample video confession.",
+                        )
+                    message_ids["video_confession"] = video_entry.message_id
+                    message_links["video_confession"] = _link(
+                        SUPPORT_TEST_CHANNEL_ID, video_entry.message_id
+                    )
+                    confession_numbers["video_confession"] = video_entry.number
+                    return _result(ok=True)
+
                 # 1. Text confession
                 text_entry, err = await self._post_confession_core(
                     SUPPORT_CONFIG,
@@ -2315,6 +2443,20 @@ class Confessions(commands.Cog):
 
             return _result(ok=True)
 
+    async def run_test_samples(self) -> dict[str, Any]:
+        """Post real sample confession, image confession, reply thread, and poll to Support #test-channel.
+
+        Uses only the Support test store and Support #test-channel; never touches the MTS store or channel.
+        """
+        return await self._run_test_action("sample")
+
+    async def run_test_video_sample(self) -> dict[str, Any]:
+        """Post one sample video confession to Support #test-channel through the real upload pipeline.
+
+        Uses only the Support test store and Support #test-channel; never touches the MTS store or channel.
+        """
+        return await self._run_test_action("video_sample")
+
     def _write_test_result(self, payload: dict[str, Any]) -> None:
         self._test_result_path.parent.mkdir(parents=True, exist_ok=True)
         tmp_path = self._test_result_path.with_name(f"{self._test_result_path.name}.tmp")
@@ -2366,9 +2508,10 @@ class Confessions(commands.Cog):
         except Exception as exc:
             return _fail(f"Invalid test request JSON: {exc}")
 
-        if not isinstance(data, dict) or data.get("action") != "sample":
+        action = data.get("action") if isinstance(data, dict) else None
+        if not isinstance(data, dict) or action not in {"sample", "video_sample"}:
             return _fail(
-                "Invalid test request: expected {'action': 'sample', 'created_at': <timestamp>}."
+                "Invalid test request: expected {'action': 'sample'|'video_sample', 'created_at': <timestamp>}."
             )
 
         created_at = data.get("created_at")
@@ -2386,7 +2529,10 @@ class Confessions(commands.Cog):
                 f"{int(TEST_REQUEST_MAX_AGE_SECONDS)}s limit)."
             )
 
-        result = await self.run_test_samples()
+        if action == "video_sample":
+            result = await self.run_test_video_sample()
+        else:
+            result = await self.run_test_samples()
         self._write_test_result(result)
         return result
 
